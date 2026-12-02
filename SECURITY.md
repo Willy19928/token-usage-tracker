@@ -9,7 +9,7 @@
 - 不上傳用量資料、沒有遙測。對外連線只有自動檢查更新與 Claude Code 額度兩種（後者預設關閉），見下面兩點。
 - 自動檢查更新只向 GitHub 查詢最新版本號，可以關閉。只有使用者明確選擇版本後才會下載；更新檔必須與發佈頁 SHA256SUMS 相符，且只接受本專案 GitHub 發佈頁的下載網址。替換前會備份程式、所有帳本與額度紀錄，新版沒有正常啟動時自動還原。
 - Claude Code 額度只有在使用者於「額度」頁（或 `config.json` 的 `claude_usage_api`）開啟後才會連線：每 5 分鐘查詢 `https://api.anthropic.com/api/oauth/usage` 與 `https://api.anthropic.com/api/oauth/profile`，登入快到期時向 `https://platform.claude.com/v1/oauth/token` 更新登入。
-- Claude Code 的登入檔（`~/.claude/.credentials.json` 或 `$CLAUDE_CONFIG_DIR/.credentials.json`）只在開啟 Claude Code 額度後才會讀取；更新登入時以原子寫入把新權杖寫回原檔，其他欄位保持不變。權杖只送往上述 Anthropic 端點，不寫入日誌，也不另外保存。關閉後不再讀寫這個檔案。
+- Claude Code 的登入檔（`~/.claude/.credentials.json` 或 `$CLAUDE_CONFIG_DIR/.credentials.json`）只在開啟 Claude Code 額度後才會讀取；更新登入時以原子寫入把新權杖寫回原檔，其他欄位保持不變；原檔被其他程式占用而無法寫入時，新登入暫存在同一資料夾的 `.credentials.pending.json`，寫回原檔後即刪除。權杖只送往上述 Anthropic 端點，不寫入日誌，除此暫存檔外不另外保存。關閉後不再讀寫這個檔案。
 - Codex 的 `auth.json` 只取用身分資訊（電子郵件、帳號 ID、方案）來辨識帳號，不取用也不保存其中的權杖。
 - Antigravity 額度只向 `127.0.0.1` 上 Antigravity 自己的語言伺服器查詢；探索檔 `~/.gemini/antigravity/daemon/hub_*.json` 中的本機 CSRF 權杖只用於這些本機請求。
 - 讀取 Antigravity 對話資料庫時使用唯讀模式。
