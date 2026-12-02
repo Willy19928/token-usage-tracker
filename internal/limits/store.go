@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -80,6 +81,8 @@ type Account struct {
 type Store struct {
 	db   *sql.DB
 	path string
+	// usageAccounts counts changes to which account used Codex in each minute.
+	usageAccounts atomic.Uint64
 }
 
 const schema = `
@@ -186,6 +189,10 @@ func Open(directory string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 func (s *Store) Path() string { return s.path }
+
+// UsageAccountsRevision changes whenever the account that used Codex in some
+// minute is recorded or reassigned, so totals derived from it can be cached.
+func (s *Store) UsageAccountsRevision() uint64 { return s.usageAccounts.Load() }
 
 func sqliteURI(path, rawQuery string) string {
 	if absolute, err := filepath.Abs(path); err == nil {
@@ -342,16 +349,23 @@ func (s *Store) retireLimits(ctx context.Context, provider, account string, curr
 
 // Windows lists a provider's windows, most recent reset first. Codex and
 // Antigravity move the reset time on an early reset, so a window overlapped by
-// a later window of the same limit ended when that one began.
+// a later window of the same limit ended when that one began. Only a window on
+// the same plan can end one, and never before that one was first seen: a
+// window that contradicts the readings like that was read under the wrong
+// account, not reset into. It may begin before the earlier window was last
+// seen, though: a conversation still running can report the old window for
+// minutes after the reset.
 func (s *Store) Windows(ctx context.Context, provider string, limit int) ([]Window, error) {
 	tolerance := int64(resetTolerance.Seconds())
 	rows, err := s.db.QueryContext(ctx, `SELECT w.provider,w.account,w.plan,w.limit_key,w.label,w.window_minutes,w.resets_at,
 		w.first_seen,w.last_seen,w.max_percent,w.last_percent,w.started_at,
 		CASE WHEN w.ended_at>0 THEN w.ended_at ELSE COALESCE((SELECT MIN(n.resets_at-n.window_minutes*60) FROM windows n
 			WHERE n.provider=w.provider AND n.account=w.account AND n.limit_key=w.limit_key AND n.window_minutes>0
-			AND n.resets_at>w.resets_at+? AND n.resets_at-n.window_minutes*60<w.resets_at-?),0) END
+			AND n.resets_at>w.resets_at+? AND n.resets_at-n.window_minutes*60<w.resets_at-?
+			AND n.resets_at-n.window_minutes*60>=w.first_seen-?
+			AND (n.plan=w.plan OR n.plan='' OR w.plan='')),0) END
 		FROM windows w WHERE w.provider=? ORDER BY w.resets_at DESC, w.started_at DESC, w.limit_key LIMIT ?`,
-		tolerance, tolerance, provider, limit)
+		tolerance, tolerance, tolerance, provider, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -369,7 +383,8 @@ func (s *Store) Windows(ctx context.Context, provider string, limit int) ([]Wind
 			w.StartedAt = time.Unix(started, 0).UTC()
 		}
 		if ended > 0 {
-			w.EndedAt = time.Unix(ended, 0).UTC()
+			// Reported resets drift by seconds; a window ran when first seen.
+			w.EndedAt = time.Unix(max(ended, first), 0).UTC()
 		}
 		out = append(out, w)
 	}
@@ -588,7 +603,11 @@ func (s *Store) adoptHistory(ctx context.Context, account, anchorKey string, res
 		Codex, account, tolerance); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.usageAccounts.Add(1)
+	return nil
 }
 
 // recordUsageAccounts notes which account used Codex in each minute (Unix
@@ -608,7 +627,11 @@ func (s *Store) recordUsageAccounts(ctx context.Context, home string, minutes ma
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.usageAccounts.Add(1)
+	return nil
 }
 
 // TimeRange is a half-open span of time.
@@ -668,6 +691,15 @@ func abs64(value int64) int64 {
 // RecordAccount notes that account was signed in at observedAt within scope
 // (a Codex home, for example) and keeps its latest email and plan.
 func (s *Store) RecordAccount(ctx context.Context, provider, scope string, account Account, observedAt time.Time) error {
+	return s.RecordAccountChange(ctx, provider, scope, account, observedAt, time.Time{})
+}
+
+// RecordAccountChange is RecordAccount for a sign-in whose file was last
+// written at changedAt. When the account differs from the one before, the
+// switch is logged at changedAt rather than when it was noticed, provided it
+// falls after the previous entry and no later than observedAt: a restored
+// file can keep an old modification time, which must not rewrite history.
+func (s *Store) RecordAccountChange(ctx context.Context, provider, scope string, account Account, observedAt, changedAt time.Time) error {
 	if account.ID == "" {
 		return nil
 	}
@@ -685,16 +717,103 @@ func (s *Store) RecordAccount(ctx context.Context, provider, scope string, accou
 		return err
 	}
 	var current string
-	err = tx.QueryRowContext(ctx, `SELECT account FROM account_log WHERE provider=? AND scope=? ORDER BY observed_at DESC LIMIT 1`,
-		provider, scope).Scan(&current)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && current != account.ID) {
+	var previous int64
+	err = tx.QueryRowContext(ctx, `SELECT account,observed_at FROM account_log WHERE provider=? AND scope=? ORDER BY observed_at DESC LIMIT 1`,
+		provider, scope).Scan(&current, &previous)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
 		_, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO account_log(provider,scope,observed_at,account) VALUES(?,?,?,?)`,
 			provider, scope, at, account.ID)
+	case err == nil && current != account.ID:
+		switched := at
+		if changed := changedAt.Unix(); !changedAt.IsZero() && changed > previous && changed <= at {
+			switched = changed
+		}
+		_, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO account_log(provider,scope,observed_at,account) VALUES(?,?,?,?)`,
+			provider, scope, switched, account.ID)
 	}
 	if err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// accountSwitches lists the accounts signed in within scope after after and
+// no later than until, in order.
+func (s *Store) accountSwitches(ctx context.Context, provider, scope string, after, until time.Time) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT account FROM account_log WHERE provider=? AND scope=? AND observed_at>? AND observed_at<=?
+		ORDER BY observed_at`, provider, scope, after.Unix(), until.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var account string
+		if err := rows.Scan(&account); err != nil {
+			return nil, err
+		}
+		out = append(out, account)
+	}
+	return out, rows.Err()
+}
+
+// accountPlan returns the plan last recorded for an account, or "".
+func (s *Store) accountPlan(ctx context.Context, provider, id string) (string, error) {
+	var plan string
+	err := s.db.QueryRowContext(ctx, `SELECT plan FROM accounts WHERE provider=? AND id=?`, provider, id).Scan(&plan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return plan, err
+}
+
+// ownsReset reports whether account has used a window of key that resets at
+// reset. Readings at 0% are left out: their reset slides with the clock, so
+// two untouched accounts can report the same one.
+func (s *Store) ownsReset(ctx context.Context, provider, account, key string, reset time.Time) (bool, error) {
+	r, tolerance := reset.Unix(), int64(resetTolerance.Seconds())
+	var found int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM windows WHERE provider=? AND account=? AND limit_key=? AND resets_at BETWEEN ? AND ?
+		UNION ALL SELECT 1 FROM latest WHERE provider=? AND account=? AND limit_key=? AND used_percent>0 AND resets_at BETWEEN ? AND ? LIMIT 1`,
+		provider, account, key, r-tolerance, r+tolerance, provider, account, key, r-tolerance, r+tolerance).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// retireLatest drops an account's current readings under prefix that a
+// complete reading taken at at no longer reports. Their windows are kept as
+// they are: a limit missing from one reading has not necessarily reset.
+func (s *Store) retireLatest(ctx context.Context, provider, account, prefix string, current map[string]bool, at time.Time) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT limit_key FROM latest WHERE provider=? AND account=? AND observed_at<?`,
+		provider, account, at.Unix())
+	if err != nil {
+		return err
+	}
+	var gone []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			rows.Close()
+			return err
+		}
+		if strings.HasPrefix(key, prefix) && !current[key] {
+			gone = append(gone, key)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, key := range gone {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM latest WHERE provider=? AND account=? AND limit_key=? AND observed_at<?`,
+			provider, account, key, at.Unix()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // AccountAt returns the account signed in within scope at t, or "" before any

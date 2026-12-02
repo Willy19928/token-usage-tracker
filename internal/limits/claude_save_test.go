@@ -1,0 +1,222 @@
+package limits
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// claudeTokenServer rotates refresh tokens the way the real endpoint does: a
+// refresh token works once, and using it again is refused.
+type claudeTokenServer struct {
+	*httptest.Server
+	refreshes int
+}
+
+func newClaudeTokenServer(t *testing.T) *claudeTokenServer {
+	t.Helper()
+	s := &claudeTokenServer{}
+	used := map[string]bool{}
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			var body map[string]string
+			data, _ := io.ReadAll(r.Body)
+			json.Unmarshal(data, &body)
+			if used[body["refresh_token"]] {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, `{"error":"invalid_grant","error_description":"refresh token `+body["refresh_token"]+` was revoked"}`)
+				return
+			}
+			used[body["refresh_token"]] = true
+			s.refreshes++
+			fmt.Fprintf(w, `{"access_token":"access-%d","refresh_token":"refresh-%d","expires_in":28800}`, s.refreshes, s.refreshes)
+		case "/usage":
+			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer access-") {
+				http.Error(w, "stale token", http.StatusUnauthorized)
+				return
+			}
+			fmt.Fprint(w, `{"five_hour":{"utilization":5,"resets_at":"2026-11-08T10:00:00Z"}}`)
+		case "/profile":
+			fmt.Fprint(w, `{"account":{"uuid":"u1","has_claude_pro":true}}`)
+		}
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func writeClaudeLogin(t *testing.T, dir, refresh string, expires time.Time) {
+	t.Helper()
+	data, _ := json.Marshal(map[string]any{
+		"claudeAiOauth": map[string]any{"accessToken": "access-for-" + refresh, "refreshToken": refresh, "expiresAt": expires.UnixMilli(), "subscriptionType": "pro"},
+		"otherTool":     map[string]any{"keep": true},
+	})
+	if err := os.WriteFile(filepath.Join(dir, ".credentials.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func savedClaudeRefresh(t *testing.T, dir string) string {
+	t.Helper()
+	var saved struct {
+		OAuth     map[string]any `json:"claudeAiOauth"`
+		OtherTool map[string]any `json:"otherTool"`
+	}
+	data, err := os.ReadFile(filepath.Join(dir, ".credentials.json"))
+	if err != nil || json.Unmarshal(data, &saved) != nil || saved.OtherTool == nil || saved.OAuth["subscriptionType"] != "pro" {
+		t.Fatalf("credentials = %s, %v", data, err)
+	}
+	refresh, _ := saved.OAuth["refreshToken"].(string)
+	return refresh
+}
+
+// failCredentialWrites makes replacing the credentials file fail as it does
+// while another program holds it open, and overwriting it too when inPlace.
+func failCredentialWrites(t *testing.T, inPlace bool) (restore func()) {
+	t.Helper()
+	busy := errors.New("Access is denied.")
+	previousRename, previousOverwrite, previousDelay := renameFile, overwriteFile, credentialRetryDelay
+	renameFile = func(from, to string) error {
+		if filepath.Base(to) == ".credentials.json" {
+			return &os.LinkError{Op: "rename", Old: from, New: to, Err: busy}
+		}
+		return os.Rename(from, to)
+	}
+	if inPlace {
+		overwriteFile = func(string, []byte) error { return busy }
+	}
+	credentialRetryDelay = 0
+	restore = func() {
+		renameFile, overwriteFile, credentialRetryDelay = previousRename, previousOverwrite, previousDelay
+	}
+	t.Cleanup(restore)
+	return restore
+}
+
+func leftoverFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, entry := range entries {
+		if entry.Name() != ".credentials.json" {
+			out = append(out, entry.Name())
+		}
+	}
+	return out
+}
+
+// The refresh revokes the old refresh token, so a credentials file that
+// cannot be replaced must not lose the new login.
+func TestClaudeRefreshSurvivesABusyCredentialsFile(t *testing.T) {
+	now := time.Date(2026, 11, 8, 6, 0, 0, 0, time.UTC)
+	newCollector := func(t *testing.T, dir string, server *claudeTokenServer) *ClaudeCollector {
+		return &ClaudeCollector{Store: openTestStore(t), ConfigDir: dir, Now: func() time.Time { return now },
+			UsageURL: server.URL + "/usage", TokenURL: server.URL + "/token", Profile: server.URL + "/profile"}
+	}
+
+	t.Run("overwritten in place", func(t *testing.T) {
+		dir, server := t.TempDir(), newClaudeTokenServer(t)
+		writeClaudeLogin(t, dir, "refresh-0", now.Add(time.Minute))
+		failCredentialWrites(t, false)
+		if err := newCollector(t, dir, server).Collect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := savedClaudeRefresh(t, dir); got != "refresh-1" {
+			t.Fatalf("saved refresh token = %q", got)
+		}
+		if left := leftoverFiles(t, dir); len(left) != 0 {
+			t.Fatalf("files left beside the credentials: %v", left)
+		}
+	})
+
+	t.Run("kept aside until the file is free", func(t *testing.T) {
+		dir, server := t.TempDir(), newClaudeTokenServer(t)
+		writeClaudeLogin(t, dir, "refresh-0", now.Add(time.Minute))
+		restore := failCredentialWrites(t, true)
+		collector := newCollector(t, dir, server)
+		if err := collector.Collect(context.Background()); err != nil {
+			t.Fatalf("collect while the file is busy: %v", err)
+		}
+		if got := savedClaudeRefresh(t, dir); got != "refresh-0" {
+			t.Fatalf("busy file was changed: %q", got)
+		}
+		if left := leftoverFiles(t, dir); len(left) != 1 || left[0] != claudePendingName {
+			t.Fatalf("files beside the credentials: %v", left)
+		}
+		// Still busy: the kept login is used, and the revoked token never is.
+		if err := collector.Collect(context.Background()); err != nil || server.refreshes != 1 {
+			t.Fatalf("second pass: %v, refreshes %d", err, server.refreshes)
+		}
+		restore()
+		if err := collector.Collect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := savedClaudeRefresh(t, dir); got != "refresh-1" || server.refreshes != 1 {
+			t.Fatalf("saved refresh token = %q after %d refreshes", got, server.refreshes)
+		}
+		if left := leftoverFiles(t, dir); len(left) != 0 {
+			t.Fatalf("files left beside the credentials: %v", left)
+		}
+	})
+
+	t.Run("a newer login wins over the kept one", func(t *testing.T) {
+		dir, server := t.TempDir(), newClaudeTokenServer(t)
+		writeClaudeLogin(t, dir, "refresh-0", now.Add(time.Minute))
+		restore := failCredentialWrites(t, true)
+		collector := newCollector(t, dir, server)
+		if err := collector.Collect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		restore()
+		// The user signs in again before the kept login could be saved.
+		writeClaudeLogin(t, dir, "signed-in-again", now.Add(6*time.Hour))
+		if err := collector.Collect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := savedClaudeRefresh(t, dir); got != "signed-in-again" {
+			t.Fatalf("the newer login was overwritten: %q", got)
+		}
+		if left := leftoverFiles(t, dir); len(left) != 0 {
+			t.Fatalf("files left beside the credentials: %v", left)
+		}
+	})
+}
+
+// A refused refresh names the OAuth error, never anything else of the reply.
+func TestClaudeRefreshErrorNamesOnlyTheCode(t *testing.T) {
+	now := time.Date(2026, 11, 8, 6, 0, 0, 0, time.UTC)
+	dir, server := t.TempDir(), newClaudeTokenServer(t)
+	writeClaudeLogin(t, dir, "refresh-0", now.Add(time.Minute))
+	collector := &ClaudeCollector{Store: openTestStore(t), ConfigDir: dir, Now: func() time.Time { return now },
+		UsageURL: server.URL + "/usage", TokenURL: server.URL + "/token", Profile: server.URL + "/profile"}
+	if _, err := collector.accessToken(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	// Put the used-up token back, as a lost save would have left it.
+	writeClaudeLogin(t, dir, "refresh-0", now.Add(time.Minute))
+	_, err := collector.accessToken(context.Background(), true)
+	if err == nil || err.Error() != "claude token refresh: HTTP 400 (invalid_grant)" {
+		t.Fatalf("error = %v", err)
+	}
+	for body, want := range map[string]string{
+		`{"error":{"type":"invalid_request_error","message":"secret detail"}}`: "invalid_request_error",
+		`{"error":"Bad Token abc"}`: "",
+		`not json`:                  "",
+	} {
+		if got := oauthErrorCode([]byte(body)); got != want {
+			t.Errorf("oauthErrorCode(%s) = %q, want %q", body, got, want)
+		}
+	}
+}

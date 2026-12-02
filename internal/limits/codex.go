@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -77,8 +78,10 @@ func (c *CodexCollector) Collect(ctx context.Context) error {
 	}
 	tracked, _ := time.Parse(time.RFC3339, since)
 	for _, home := range homes {
-		if account, ok := codexAccount(home); ok {
-			if err := c.Store.RecordAccount(ctx, Codex, home, account, now); err != nil {
+		if account, changed, ok := codexAccount(home); ok {
+			// Codex can write a new account's first snapshot before this pass
+			// notices the switch; the file's write time is when it happened.
+			if err := c.Store.RecordAccountChange(ctx, Codex, home, account, now, changed); err != nil {
 				return err
 			}
 		}
@@ -86,7 +89,7 @@ func (c *CodexCollector) Collect(ctx context.Context) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := c.collectFile(ctx, home, path, tracked); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := c.collectFile(ctx, home, path, tracked, now); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		}
@@ -94,7 +97,7 @@ func (c *CodexCollector) Collect(ctx context.Context) error {
 	return nil
 }
 
-func (c *CodexCollector) collectFile(ctx context.Context, home, path string, tracked time.Time) error {
+func (c *CodexCollector) collectFile(ctx context.Context, home, path string, tracked, now time.Time) error {
 	info, err := usage.StatRollout(path)
 	if err != nil {
 		return err
@@ -117,25 +120,46 @@ func (c *CodexCollector) collectFile(ctx context.Context, home, path string, tra
 	defer reader.Close()
 	buffered := bufio.NewReaderSize(reader, 256<<10)
 	committed := offset
-	var minutes []usageMinute
+	var snapshots []codexSnapshot
+	var starts []int64
 	for {
 		line, consumed, complete, err := readRecord(buffered)
 		if !complete {
 			break
 		}
-		committed += consumed
 		if line != nil {
-			minute, ok, err := c.observe(ctx, home, line, tracked)
-			if err != nil {
-				return err
-			}
-			if ok {
-				minutes = append(minutes, minute)
+			if snapshot, ok := parseCodexSnapshot(line); ok {
+				snapshots = append(snapshots, snapshot)
+				starts = append(starts, committed)
 			}
 		}
+		committed += consumed
 		if err != nil {
 			break
 		}
+	}
+	attribution, err := c.attribution(ctx, home, snapshots, tracked)
+	if err != nil {
+		return err
+	}
+	minutes := make([]usageMinute, 0, len(snapshots))
+	for i, snapshot := range snapshots {
+		account, decided, err := attribution.account(ctx, c.Store, i)
+		if err != nil {
+			return err
+		}
+		if !decided && now.Sub(snapshot.at) < switchLag {
+			// Written just before a switch, with nothing yet to tell whose it
+			// is: read it again next pass, when the snapshots after the switch
+			// show which windows the new account is in.
+			committed = starts[i]
+			break
+		}
+		minute, err := c.observe(ctx, snapshot, account)
+		if err != nil {
+			return err
+		}
+		minutes = append(minutes, minute)
 	}
 	if err := c.Store.recordUsageAccounts(ctx, home, fillUsageAccounts(minutes)); err != nil {
 		return err
@@ -215,26 +239,17 @@ func parseCodexSnapshot(line []byte) (codexSnapshot, bool) {
 	}, true
 }
 
-// observe records a snapshot's windows and returns the account that used the
-// token count on the same line, or no account when that is not known yet.
-func (c *CodexCollector) observe(ctx context.Context, home string, line []byte, tracked time.Time) (usageMinute, bool, error) {
-	snapshot, ok := parseCodexSnapshot(line)
-	if !ok {
-		return usageMinute{}, false, nil
-	}
-	account := ""
+// observe records a snapshot's windows under account, the one signed in when
+// it was written ("" before account tracking began), and returns the account
+// that used the token count on the same line, or none when that is not known.
+func (c *CodexCollector) observe(ctx context.Context, snapshot codexSnapshot, account string) (usageMinute, error) {
 	var err error
-	if !snapshot.at.Before(tracked) {
-		if account, err = c.Store.AccountAt(ctx, Codex, home, snapshot.at); err != nil {
-			return usageMinute{}, false, err
-		}
-	}
 	used := usageMinute{minute: snapshot.at.Unix() / 60 * 60, account: account}
 	if account == "" {
 		// Before tracking, the account is unknown but still distinct: name it
 		// after its window until a tracked reading of that window claims it.
 		if account, err = c.Store.historyAccount(ctx, snapshot.plan, snapshot.anchorKey, snapshot.anchorReset); err != nil {
-			return usageMinute{}, false, err
+			return usageMinute{}, err
 		}
 		// A window read at 0% keeps sliding and is never recorded, so it names
 		// no account; the conversation's other snapshots do.
@@ -242,21 +257,158 @@ func (c *CodexCollector) observe(ctx context.Context, home string, line []byte, 
 			used.account = account
 		}
 	} else if err := c.Store.adoptHistory(ctx, account, snapshot.anchorKey, snapshot.anchorReset); err != nil {
-		return usageMinute{}, false, err
+		return usageMinute{}, err
 	}
+	current := map[string]bool{}
 	for _, window := range snapshot.windows {
 		if window == nil || window.ResetsAt == 0 || window.WindowMinutes == 0 {
 			continue
 		}
+		key := snapshot.limitID + ":" + strconv.Itoa(window.WindowMinutes)
+		current[key] = true
 		if err := c.Store.Observe(ctx, Observation{
 			Provider: Codex, Account: account, Plan: snapshot.plan,
-			Key: snapshot.limitID + ":" + strconv.Itoa(window.WindowMinutes), Label: snapshot.limitID, WindowMinutes: window.WindowMinutes,
+			Key: key, Label: snapshot.limitID, WindowMinutes: window.WindowMinutes,
 			UsedPercent: window.UsedPercent, ResetsAt: time.Unix(window.ResetsAt, 0), ObservedAt: snapshot.at,
 		}); err != nil {
-			return usageMinute{}, false, err
+			return usageMinute{}, err
 		}
 	}
-	return used, true, nil
+	// A snapshot lists every window of its limit the account has, so a limit
+	// it no longer reports, like a 5-hour one after a change of plan, is gone.
+	if err := c.Store.retireLatest(ctx, Codex, account, snapshot.limitID+":", current, snapshot.at); err != nil {
+		return usageMinute{}, err
+	}
+	return used, nil
+}
+
+// switchLag is how long a switch of auth.json can go unnoticed: one
+// collection interval, plus the time a pass takes.
+const switchLag = 3 * time.Minute
+
+// codexAttribution decides which account wrote each snapshot of one batch.
+// The account log says who was signed in, but it learns of a switch only when
+// a pass notices it, and Codex may already have written the new account's
+// first snapshots by then. A snapshot followed by a switch within switchLag is
+// therefore checked against what each account is known to be in.
+type codexAttribution struct {
+	snapshots []codexSnapshot
+	// logged is the account the log names for each snapshot; later lists the
+	// accounts it switched to within switchLag after it.
+	logged []string
+	later  [][]string
+	// settled holds, per account, the snapshots with no switch soon after
+	// them, which show the windows that account is in.
+	settled map[string][]codexSnapshot
+}
+
+func (c *CodexCollector) attribution(ctx context.Context, home string, snapshots []codexSnapshot, tracked time.Time) (*codexAttribution, error) {
+	a := &codexAttribution{snapshots: snapshots, logged: make([]string, len(snapshots)),
+		later: make([][]string, len(snapshots)), settled: map[string][]codexSnapshot{}}
+	for i, snapshot := range snapshots {
+		if snapshot.at.Before(tracked) {
+			continue
+		}
+		logged, err := c.Store.AccountAt(ctx, Codex, home, snapshot.at)
+		if err != nil {
+			return nil, err
+		}
+		a.logged[i] = logged
+		switches, err := c.Store.accountSwitches(ctx, Codex, home, snapshot.at, snapshot.at.Add(switchLag))
+		if err != nil {
+			return nil, err
+		}
+		for _, next := range switches {
+			if next != logged && !slices.Contains(a.later[i], next) {
+				a.later[i] = append(a.later[i], next)
+			}
+		}
+		if logged != "" && len(a.later[i]) == 0 {
+			a.settled[logged] = append(a.settled[logged], snapshot)
+		}
+	}
+	return a, nil
+}
+
+// account returns the account that wrote snapshot i, or "" before tracking.
+// Snapshots are resolved in order, after the ones before them were recorded.
+// decided is false when a switch followed it and nothing told the accounts
+// apart, so the account is the logged one only for want of better.
+func (a *codexAttribution) account(ctx context.Context, st *Store, i int) (account string, decided bool, err error) {
+	logged := a.logged[i]
+	if logged == "" || len(a.later[i]) == 0 {
+		return logged, true, nil
+	}
+	snapshot := a.snapshots[i]
+	candidates := append([]string{logged}, a.later[i]...)
+	// An account on another plan did not write it.
+	var fits []string
+	for _, candidate := range candidates {
+		plan, err := st.accountPlan(ctx, Codex, candidate)
+		if err != nil {
+			return "", false, err
+		}
+		if snapshot.plan == "" || plan == "" || strings.EqualFold(plan, snapshot.plan) {
+			fits = append(fits, candidate)
+		}
+	}
+	if len(fits) == 0 {
+		fits = candidates
+	}
+	// The one account already in a window the snapshot reports as used.
+	var owners []string
+	for _, candidate := range fits {
+		owns, err := a.owns(ctx, st, candidate, snapshot)
+		if err != nil {
+			return "", false, err
+		}
+		if owns {
+			owners = append(owners, candidate)
+		}
+	}
+	switch {
+	case len(owners) == 1:
+		return owners[0], true, nil
+	case len(fits) == 1:
+		return fits[0], true, nil
+	case slices.Contains(fits, logged):
+		return logged, false, nil
+	default:
+		return fits[0], false, nil
+	}
+}
+
+// owns reports whether account is known to be in one of the windows snapshot
+// reports as used: recorded, or read in this batch while settled.
+func (a *codexAttribution) owns(ctx context.Context, st *Store, account string, snapshot codexSnapshot) (bool, error) {
+	for _, window := range snapshot.windows {
+		if window == nil || window.ResetsAt == 0 || window.WindowMinutes == 0 || window.UsedPercent <= 0 {
+			continue
+		}
+		key, reset := snapshot.limitID+":"+strconv.Itoa(window.WindowMinutes), time.Unix(window.ResetsAt, 0)
+		owns, err := st.ownsReset(ctx, Codex, account, key, reset)
+		if err != nil || owns {
+			return owns, err
+		}
+		for _, other := range a.settled[account] {
+			if other.limitID == snapshot.limitID && other.usesReset(window.WindowMinutes, reset) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// usesReset reports whether the snapshot has a used window of this length
+// that resets at reset.
+func (s codexSnapshot) usesReset(minutes int, reset time.Time) bool {
+	for _, window := range s.windows {
+		if window != nil && window.WindowMinutes == minutes && window.UsedPercent > 0 &&
+			abs64(window.ResetsAt-reset.Unix()) <= int64(resetTolerance.Seconds()) {
+			return true
+		}
+	}
+	return false
 }
 
 // usageMinute is the account that used Codex in one minute (Unix seconds).
@@ -291,10 +443,21 @@ func fillUsageAccounts(minutes []usageMinute) map[int64]string {
 	return out
 }
 
-// codexAccount reads the signed-in identity from a Codex home's auth.json.
-// Only the identity claims are decoded; no token is kept.
-func codexAccount(home string) (Account, bool) {
-	data, err := os.ReadFile(filepath.Join(home, "auth.json"))
+// codexAccount reads the signed-in identity from a Codex home's auth.json and
+// when the file was last written. Only the identity claims are decoded; no
+// token is kept.
+func codexAccount(home string) (Account, time.Time, bool) {
+	path := filepath.Join(home, "auth.json")
+	info, err := os.Stat(path)
+	if err != nil {
+		return Account{}, time.Time{}, false
+	}
+	account, ok := codexIdentity(path)
+	return account, info.ModTime().UTC(), ok
+}
+
+func codexIdentity(path string) (Account, bool) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return Account{}, false
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -296,7 +297,7 @@ func claudeNamedLimits(body map[string]json.RawMessage) []Observation {
 // first when it expires soon. Every field Claude Code keeps is preserved.
 func (c *ClaudeCollector) accessToken(ctx context.Context, force bool) (string, error) {
 	path := c.credentialsPath()
-	file, oauth, err := readClaudeCredentials(path)
+	_, oauth, _, err := loadClaudeLogin(path)
 	if err != nil {
 		return "", err
 	}
@@ -335,6 +336,9 @@ func (c *ClaudeCollector) accessToken(ctx context.Context, force bool) (string, 
 	defer res.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if res.StatusCode != http.StatusOK {
+		if code := oauthErrorCode(data); code != "" {
+			return "", fmt.Errorf("claude token refresh: HTTP %d (%s)", res.StatusCode, code)
+		}
 		return "", fmt.Errorf("claude token refresh: HTTP %d", res.StatusCode)
 	}
 	var refreshed struct {
@@ -346,24 +350,139 @@ func (c *ClaudeCollector) accessToken(ctx context.Context, force bool) (string, 
 	if err := json.Unmarshal(data, &refreshed); err != nil || refreshed.AccessToken == "" || refreshed.ExpiresIn <= 0 {
 		return "", fmt.Errorf("claude token refresh: unexpected response")
 	}
+	// The refresh has used up the old refresh token: from here on the new
+	// login must reach the disk, or Claude Code is signed out.
+	now := c.now()
+	owned := map[string]any{
+		"accessToken":  refreshed.AccessToken,
+		"refreshToken": firstNonEmpty(refreshed.RefreshToken, refresh),
+		"expiresAt":    now.Add(time.Duration(refreshed.ExpiresIn) * time.Second).UnixMilli(),
+	}
+	if refreshed.RefreshTokenExpiresIn > 0 {
+		owned["refreshTokenExpiresAt"] = now.Add(time.Duration(refreshed.RefreshTokenExpiresIn) * time.Second).UnixMilli()
+	}
 	// Re-read right before writing so a concurrent Claude Code save wins
 	// for every field this refresh does not own.
-	file, oauth, err = readClaudeCredentials(path)
+	file, oauth, onDisk, err := loadClaudeLogin(path)
 	if err != nil {
 		return "", err
 	}
-	now := c.now()
-	oauth["accessToken"] = refreshed.AccessToken
-	oauth["refreshToken"] = firstNonEmpty(refreshed.RefreshToken, refresh)
-	oauth["expiresAt"] = now.Add(time.Duration(refreshed.ExpiresIn) * time.Second).UnixMilli()
-	if refreshed.RefreshTokenExpiresIn > 0 {
-		oauth["refreshTokenExpiresAt"] = now.Add(time.Duration(refreshed.RefreshTokenExpiresIn) * time.Second).UnixMilli()
+	for key, value := range owned {
+		oauth[key] = value
 	}
 	file["claudeAiOauth"] = oauth
-	if err := writeFileAtomic(path, file); err != nil {
+	if err := saveClaudeLogin(path, file, &claudePending{Replaces: onDisk, OAuth: owned}); err != nil {
 		return "", err
 	}
 	return refreshed.AccessToken, nil
+}
+
+// oauthErrorCode returns the error code of a failed token request, such as
+// invalid_grant, and nothing else of the reply.
+func oauthErrorCode(body []byte) string {
+	var reply struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(body, &reply) != nil {
+		return ""
+	}
+	var code string
+	if json.Unmarshal(reply.Error, &code) != nil {
+		var nested struct {
+			Type string `json:"type"`
+		}
+		json.Unmarshal(reply.Error, &nested)
+		code = nested.Type
+	}
+	if len(code) == 0 || len(code) > 40 {
+		return ""
+	}
+	for _, r := range code {
+		if (r < 'a' || r > 'z') && r != '_' {
+			return ""
+		}
+	}
+	return code
+}
+
+// claudePendingName keeps a refreshed login that could not be written to the
+// credentials file yet, for example while another program held it open.
+const claudePendingName = ".credentials.pending.json"
+
+// claudePending is a refreshed login waiting to be saved: the fields the
+// refresh set, and the refresh token the credentials file held when it ran.
+// It applies only while the file still holds that token; once Claude Code
+// saves a login of its own, the pending one is stale.
+type claudePending struct {
+	Replaces string         `json:"replaces"`
+	OAuth    map[string]any `json:"oauth"`
+}
+
+func claudePendingPath(path string) string {
+	return filepath.Join(filepath.Dir(path), claudePendingName)
+}
+
+// loadClaudeLogin reads the credentials with any pending refreshed login
+// applied, saving it now when the file can be written. onDisk is the refresh
+// token the file itself holds.
+func loadClaudeLogin(path string) (file, oauth map[string]any, onDisk string, err error) {
+	file, oauth, err = readClaudeCredentials(path)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	onDisk, _ = oauth["refreshToken"].(string)
+	pendingPath := claudePendingPath(path)
+	data, err := os.ReadFile(pendingPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return file, oauth, onDisk, nil
+	}
+	if err != nil {
+		return nil, nil, "", err
+	}
+	var pending claudePending
+	if json.Unmarshal(data, &pending) != nil || pending.Replaces != onDisk || len(pending.OAuth) == 0 {
+		// Claude Code has saved a login of its own since; it wins.
+		os.Remove(pendingPath)
+		return file, oauth, onDisk, nil
+	}
+	for key, value := range pending.OAuth {
+		oauth[key] = value
+	}
+	file["claudeAiOauth"] = oauth
+	return file, oauth, onDisk, saveClaudeLogin(path, file, nil)
+}
+
+// saveClaudeLogin writes the credentials file. When it cannot be replaced,
+// pending (the refreshed login, when this save is a refresh) is kept beside it
+// first and the file is then overwritten in place; when that fails too, the
+// pending login is saved on a later pass. Either way the new login is on disk
+// before this returns without an error.
+func saveClaudeLogin(path string, file map[string]any, pending *claudePending) error {
+	data, err := json.Marshal(file)
+	if err != nil {
+		return err
+	}
+	pendingPath := claudePendingPath(path)
+	replaceErr := writeFileAtomic(path, data)
+	if replaceErr == nil {
+		os.Remove(pendingPath)
+		return nil
+	}
+	if pending != nil {
+		saved, err := json.Marshal(pending)
+		if err == nil {
+			err = writeFileAtomic(pendingPath, saved)
+		}
+		if err != nil {
+			return fmt.Errorf("save refreshed claude login: %v; keep it aside: %w", replaceErr, err)
+		}
+	}
+	if err := overwriteFile(path, data); err != nil {
+		log.Printf("claude limits: credentials file is busy (%v); the refreshed login is kept in %s until it can be saved", replaceErr, claudePendingName)
+		return nil
+	}
+	os.Remove(pendingPath)
+	return nil
 }
 
 func readClaudeCredentials(path string) (map[string]any, map[string]any, error) {
@@ -385,11 +504,18 @@ func readClaudeCredentials(path string) (map[string]any, map[string]any, error) 
 	return file, oauth, nil
 }
 
-func writeFileAtomic(path string, value any) error {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
+// Replacing a file fails on Windows while another program has it open, which
+// usually lasts a moment; a replacement is retried for about a second.
+var (
+	renameFile           = os.Rename
+	overwriteFile        = overwriteInPlace
+	credentialRetryDelay = 50 * time.Millisecond
+)
+
+const credentialAttempts = 6
+
+// writeFileAtomic replaces path with data through a temporary file beside it.
+func writeFileAtomic(path string, data []byte) error {
 	mode := os.FileMode(0o600)
 	if info, err := os.Stat(path); err == nil {
 		mode = info.Mode().Perm()
@@ -414,7 +540,34 @@ func writeFileAtomic(path string, value any) error {
 	if err := os.Chmod(name, mode); err != nil {
 		return err
 	}
-	return os.Rename(name, path)
+	delay := credentialRetryDelay
+	for attempt := 1; ; attempt++ {
+		err = renameFile(name, path)
+		if err == nil || attempt == credentialAttempts {
+			return err
+		}
+		time.Sleep(delay)
+		delay *= 2
+	}
+}
+
+// overwriteInPlace writes data over an existing file, which works where
+// replacing it does not: some programs open a file without letting it be
+// renamed over, yet still let it be written.
+func overwriteInPlace(path string, data []byte) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return err
+	}
+	if _, err := file.Write(data); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		file.Close()
+		return err
+	}
+	return file.Close()
 }
 
 func (c *ClaudeCollector) get(ctx context.Context, url, token string, out any) error {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"log"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -82,6 +84,13 @@ func (m *Manager) Run(ctx context.Context) {
 			}
 		}(provider, interval, wakes[provider])
 	}
+	if m.Codex != nil && m.Codex.Homes != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m.watchCodexAuth(ctx)
+		}()
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -98,6 +107,43 @@ func (m *Manager) Run(ctx context.Context) {
 	}
 }
 
+// codexAuthCheck is how often auth.json is checked for a switch of account,
+// far more often than Codex is collected, so a switch is logged before Codex
+// writes many snapshots of the new account.
+const codexAuthCheck = 5 * time.Second
+
+// watchCodexAuth collects Codex as soon as a home's auth.json changes.
+func (m *Manager) watchCodexAuth(ctx context.Context) {
+	ticker := time.NewTicker(codexAuthCheck)
+	defer ticker.Stop()
+	seen := map[string]time.Time{}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		homes, err := m.Codex.Homes()
+		if err != nil {
+			continue
+		}
+		changed := false
+		for _, home := range homes {
+			info, err := os.Stat(filepath.Join(home, "auth.json"))
+			if err != nil {
+				continue
+			}
+			if last, ok := seen[home]; ok && !last.Equal(info.ModTime()) {
+				changed = true
+			}
+			seen[home] = info.ModTime()
+		}
+		if changed {
+			m.Wake(Codex)
+		}
+	}
+}
+
 // Wake asks for an immediate collection, for example after enabling Claude.
 func (m *Manager) Wake(provider string) {
 	m.init()
@@ -110,18 +156,26 @@ func (m *Manager) Wake(provider string) {
 // Collect runs one provider's collector now and records the outcome.
 func (m *Manager) Collect(ctx context.Context, provider string) {
 	m.init()
+	// A collector left unset is skipped; stored as an interface, a nil pointer
+	// would not compare equal to nil.
 	var c collector
 	switch provider {
 	case Codex:
-		c = m.Codex
+		if m.Codex != nil {
+			c = m.Codex
+		}
 	case Claude:
 		if m.ClaudeEnabled != nil && !m.ClaudeEnabled() {
 			m.setStatus(provider, func(s *Status) { s.State, s.Error = StateDisabled, "" })
 			return
 		}
-		c = m.Claude
+		if m.Claude != nil {
+			c = m.Claude
+		}
 	case Antigravity:
-		c = m.Antigravity
+		if m.Antigravity != nil {
+			c = m.Antigravity
+		}
 	}
 	if c == nil {
 		return

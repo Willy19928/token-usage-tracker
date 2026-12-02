@@ -643,6 +643,10 @@ func (s *Server) handleRescan(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "無效掃描請求: " + err.Error()})
 		return
 	}
+	// Codex limits come from the same rollouts; read them again alongside.
+	if s.Limits != nil {
+		s.Limits.Wake(limits.Codex)
+	}
 	if err := s.ScanLedgers(r.Context()); err != nil {
 		writeError(w, err)
 		return

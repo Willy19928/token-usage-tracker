@@ -532,8 +532,10 @@ type limitUsageTotal struct {
 	estimate pricing.Estimate
 }
 
-// limitUsageRevision names the state of a provider's usage data and of the
-// price overrides; a cached window total is valid only for the same one.
+// limitUsageRevision names the state of a provider's usage data, of the price
+// overrides and, for Codex, of which account used it in each minute; a cached
+// window total is valid only for the same one. Window bounds are part of each
+// cached total's key.
 func (s *Server) limitUsageRevision(ctx context.Context, provider string, overrides map[string]pricing.Override) (string, bool) {
 	if s.Store == nil {
 		return "", false
@@ -552,7 +554,11 @@ func (s *Server) limitUsageRevision(ctx context.Context, provider string, overri
 	if err != nil {
 		return "", false
 	}
-	return fmt.Sprintf("%s:%d:%x", provider, revision, sha256.Sum256(prices)), true
+	var accounts uint64
+	if provider == limits.Codex && s.Limits != nil && s.Limits.Store != nil {
+		accounts = s.Limits.Store.UsageAccountsRevision()
+	}
+	return fmt.Sprintf("%s:%d:%d:%x", provider, revision, accounts, sha256.Sum256(prices)), true
 }
 
 // limitUsage totals the provider's usage within a window, across accounts,

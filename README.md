@@ -225,7 +225,7 @@ TokenUsage/
 
 ### 資料來源
 
-- **Codex**（一律開啟）：讀取 Codex 在 rollout 紀錄（`sessions/`、`archived_sessions/`，含 `.jsonl.zst`）中隨每次 Token 計數寫下的 `rate_limits` 快照，包括已用百分比、週期長度（300 分鐘／10080 分鐘）、重置時間與方案，每分鐘收集一次。目前登入的帳號由各 Codex 資料夾中 Codex 自己的 `auth.json` 判斷，只取用其中的身分資訊（電子郵件、帳號 ID、方案），不取用也不保存任何權杖。
+- **Codex**（一律開啟）：讀取 Codex 在 rollout 紀錄（`sessions/`、`archived_sessions/`，含 `.jsonl.zst`）中隨每次 Token 計數寫下的 `rate_limits` 快照，包括已用百分比、週期長度（300 分鐘／10080 分鐘）、重置時間與方案，每分鐘收集一次。目前登入的帳號由各 Codex 資料夾中 Codex 自己的 `auth.json` 判斷，只取用其中的身分資訊（電子郵件、帳號 ID、方案），不取用也不保存任何權杖。`auth.json` 每 5 秒檢查一次，換了帳號就立刻收集，並以檔案的寫入時間作為切換時間（寫入時間不合理時，例如保留舊時間的複製或還原，改用發現的時間）。切換前後幾分鐘內寫下的快照，再依方案與已知的週期判斷屬於哪個帳號，不會因為收集比 Codex 慢幾秒就算到上一個帳號。
 - **Claude Code**（預設關閉）：每 5 分鐘呼叫 Anthropic 官方額度端點 `https://api.anthropic.com/api/oauth/usage`（與 Claude Code 的 `/usage` 相同的資料），並向 `https://api.anthropic.com/api/oauth/profile` 取得帳號電子郵件與方案。這是整個 Claude 帳號的額度，聊天與 Claude Code 共用。額度項目照伺服器回傳的清單記錄，所以方案特有的額度（例如 Max 方案個別模型的每週額度）也會出現。
 - **Antigravity**（一律開啟）：Antigravity 執行時，每 2 分鐘向 Antigravity 自己在本機的語言伺服器查詢帳號額度：每組模型（例如 Gemini、Claude 與 GPT）各自的每週與 5 小時額度剩餘比例與重置時間，和 Antigravity 介面顯示的相同，以及帳號電子郵件與方案。分組跟著 Antigravity 目前的設定：Antigravity 不再回報的額度會從目前額度移除，該期在最後一次回報時結束，之後那些模型的用量算進接手的那一組；過去各期的 Token 合計依當時的分組計算。同時開著多個 Antigravity 視窗時，各自的語言伺服器可能回報不同步的數字，程式會詢問所有登入同一帳號的伺服器，取每個額度最新的讀數。暫時不適用的額度（例如每週額度用完時的 5 小時額度）保留上一次的讀數，不會記成用完。程式透過 Antigravity 為自家 CLI 寫下的探索檔 `~/.gemini/antigravity/daemon/hub_*.json`（連接埠與本機 CSRF 權杖）找到伺服器，只連線到 `127.0.0.1`。較舊、沒有額度摘要的 Antigravity 只會回報目前卡住的那一個額度，這時週期長度依距離重置的時間推算。
 
@@ -240,11 +240,11 @@ claude auth login
 也可以在 Claude Code 裡輸入 `/login`。Claude 桌面應用程式的登入是分開的，不會被使用。
 
 - 使用 Claude Code 存在 `~/.claude/.credentials.json`（或 `$CLAUDE_CONFIG_DIR/.credentials.json`）的登入。
-- 存取權杖距離到期不到 10 分鐘，或請求回傳 401 時，會用與 Claude Code 相同的方式更新登入（`https://platform.claude.com/v1/oauth/token`，使用 Claude Code 的 OAuth client ID），再把新權杖以原子寫入寫回同一個檔案，其他欄位保持不變。
+- 存取權杖距離到期不到 10 分鐘，或請求回傳 401 時，會用與 Claude Code 相同的方式更新登入（`https://platform.claude.com/v1/oauth/token`，使用 Claude Code 的 OAuth client ID），再把新權杖以原子寫入寫回同一個檔案，其他欄位保持不變。檔案剛好被其他程式開著而無法取代時，會稍等重試，再改為直接覆寫；仍然無法寫入時，新登入先暫存在同一資料夾的 `.credentials.pending.json`，下一輪寫回原檔後刪除。若這段期間 Claude Code 已存了自己的新登入，暫存的會直接丟棄。
 - 每筆額度讀數都記在它所屬的帳號下。查詢帳號資料失敗或逾時時，改讀 Claude Code 記在 `~/.claude.json`（或 `$CLAUDE_CONFIG_DIR/.claude.json`）的登入帳號，只讀帳號識別碼、電子郵件與方案類型；兩者都取不到時，這次讀數不記錄，下一輪再試。
 - 更新權杖本身約 30 天後到期，到期後請重新登入。
 - 因為程式會輪替更新權杖，若終端機裡的 Claude Code 剛好在同一刻也更新登入，那邊可能需要重新登入（很少發生）。
-- 權杖只會送往上述 Anthropic 端點，程式不會記錄或另外保存。
+- 權杖只會送往上述 Anthropic 端點，不會寫入日誌；除了上述暫存檔，不會另外保存。
 - macOS 把登入存在鑰匙圈，目前不支援。
 
 **關閉**：在「額度」頁關閉，或把 `claude_usage_api` 改回 `false`。關閉後不再呼叫 Anthropic 端點，也不再讀寫登入檔；除此之外沒有任何功能會碰到這個檔案。
