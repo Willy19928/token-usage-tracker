@@ -27,6 +27,9 @@ func TestLaunchAgentEscapesPathsAndSeparatesUpdateHelper(t *testing.T) {
 		if strings.Contains(body, "<key>KeepAlive</key>") != managed {
 			t.Fatal("helper inherited keep-alive")
 		}
+		if strings.Contains(body, "<key>TOKEN_USAGE_LAUNCHD</key><string>1</string>") != managed {
+			t.Fatal("launchd marker mismatch")
+		}
 		if !strings.Contains(body, "a &amp; b") || !strings.Contains(body, "&lt;source&gt;") {
 			t.Fatal("paths were not escaped")
 		}

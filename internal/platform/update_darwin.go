@@ -3,11 +3,38 @@ package platform
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"time"
 )
 
-func ManagedUpdateService() bool { return os.Getenv("TOKEN_USAGE_LAUNCHD") == "1" }
+// ManagedUpdateService reports whether this process is the LaunchAgent's
+// daemon. launchd restarts that one as soon as it stops, so an update must
+// unload the agent rather than stop the process. The agent marks its daemon;
+// one installed by an earlier version has no mark and is recognised by asking
+// launchd which process the agent runs.
+func ManagedUpdateService() bool {
+	if os.Getenv("TOKEN_USAGE_LAUNCHD") == "1" {
+		return true
+	}
+	if os.Getppid() != 1 {
+		return false
+	}
+	output, err := exec.Command("/bin/launchctl", "print", launchDomain()+"/"+launchAgentLabel).Output()
+	return err == nil && launchctlPrintMatchesPID(string(output), os.Getpid())
+}
+
+// RemoveFinishedUpdateHelpers unloads the one-off jobs earlier updates ran
+// in. launchd keeps a job that has exited loaded until the next login.
+func RemoveFinishedUpdateHelpers() {
+	output, err := exec.Command("/bin/launchctl", "list").Output()
+	if err != nil {
+		return
+	}
+	for _, label := range finishedUpdateHelpers(string(output)) {
+		_ = launchctl("bootout", launchDomain()+"/"+label)
+	}
+}
 func StartUpdateHelper(executable, job, stateDir string, managed bool) error {
 	if !managed {
 		return StartDetached(executable, "_apply-update", job)
@@ -26,13 +53,9 @@ func StartUpdateHelper(executable, job, stateDir string, managed bool) error {
 func StopForUpdate(executable, stateDir string, managed bool) error {
 	pid, _ := ReadPID(stateDir)
 	if managed {
-		target := launchDomain() + "/" + launchAgentLabel
 		// A missing service is normal for the first install or a rollback retry.
-		if launchctl("print", target) == nil {
-			if err := launchctl("bootout", target); err != nil {
-				return err
-			}
-			return waitDarwinProcessExit(pid, executable)
+		if loaded, err := bootoutLaunchAgent(pid, executable); loaded || err != nil {
+			return err
 		}
 	}
 	return stopDarwinProcess(pid, executable)
