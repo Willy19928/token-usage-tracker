@@ -34,7 +34,7 @@ import (
 )
 
 var (
-	Version   = "1.1.13"
+	Version   = "1.1.14"
 	Commit    = "dev"
 	BuildDate = "unknown"
 )
@@ -401,6 +401,7 @@ func (c CLI) serve(args []string, daemon bool) (err error) {
 	state.server.Updates = updates
 	if daemon {
 		go updates.RemoveLegacyDownloads()
+		go platform.RemoveFinishedUpdateHelpers()
 	}
 	go updates.Run(ctx)
 	go func() {

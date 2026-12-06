@@ -75,3 +75,4 @@ func StartAfterUpdate(executable string, managed bool) error {
 	}
 	return nil
 }
+func RemoveFinishedUpdateHelpers() {}

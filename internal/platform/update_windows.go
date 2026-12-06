@@ -10,3 +10,4 @@ func StopForUpdate(executable, stateDir string, managed bool) error {
 func StartAfterUpdate(executable string, managed bool) error {
 	return StartDetached(executable, "daemon")
 }
+func RemoveFinishedUpdateHelpers() {}

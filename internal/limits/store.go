@@ -4,6 +4,7 @@
 package limits
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -160,6 +162,7 @@ CREATE TABLE IF NOT EXISTS codex_usage_accounts (
 	PRIMARY KEY(home, minute)
 );
 CREATE INDEX IF NOT EXISTS codex_usage_accounts_time ON codex_usage_accounts(minute);
+CREATE INDEX IF NOT EXISTS codex_usage_accounts_account ON codex_usage_accounts(account);
 CREATE TABLE IF NOT EXISTS hidden_accounts (
 	provider TEXT NOT NULL,
 	account TEXT NOT NULL,
@@ -517,6 +520,23 @@ const HistoryPrefix = "history:"
 // Otherwise it is the unknown account whose window anchorKey resets at reset,
 // reusing an existing one when the reset drifted by a few seconds.
 func (s *Store) historyAccount(ctx context.Context, plan, anchorKey string, reset time.Time) (string, error) {
+	account, err := s.windowAccount(ctx, plan, anchorKey, reset)
+	if err != nil || account != "" {
+		return account, err
+	}
+	// A window still at 0% has no row in windows yet, but its minutes may
+	// already be recorded under the reset Codex reported then.
+	used, err := s.historyUsers(ctx, plan, reset.Unix())
+	if err != nil || len(used) > 0 {
+		return firstNonEmpty(used...), err
+	}
+	return HistoryPrefix + plan + ":" + strconv.FormatInt(reset.Unix(), 10), nil
+}
+
+// windowAccount returns the account whose recorded window anchorKey resets at
+// reset, preferring a known account to an unknown one, or "" when no account
+// has that window.
+func (s *Store) windowAccount(ctx context.Context, plan, anchorKey string, reset time.Time) (string, error) {
 	var account string
 	r := reset.Unix()
 	tolerance := int64(resetTolerance.Seconds())
@@ -534,9 +554,52 @@ func (s *Store) historyAccount(ctx context.Context, plan, anchorKey string, rese
 		AND resets_at BETWEEN ? AND ? ORDER BY ABS(resets_at-?) LIMIT 1`,
 		Codex, HistoryPrefix+plan+":%", anchorKey, r-tolerance, r+tolerance, r).Scan(&account)
 	if errors.Is(err, sql.ErrNoRows) {
-		return HistoryPrefix + plan + ":" + strconv.FormatInt(r, 10), nil
+		return "", nil
 	}
 	return account, err
+}
+
+// historyUsers returns the unknown accounts that used Codex in some minute
+// and are named after a reset within resetTolerance of r, closest first; plan
+// "*" matches any plan.
+func (s *Store) historyUsers(ctx context.Context, plan string, r int64) ([]string, error) {
+	// A range rather than LIKE, so the account index is used.
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT account FROM codex_usage_accounts WHERE account>=? AND account<?`,
+		HistoryPrefix, HistoryPrefix[:len(HistoryPrefix)-1]+";")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	type candidate struct {
+		id       string
+		distance int64
+	}
+	var found []candidate
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		rest := strings.TrimPrefix(id, HistoryPrefix)
+		cut := strings.LastIndexByte(rest, ':')
+		if cut < 0 || (plan != "*" && rest[:cut] != plan) {
+			continue
+		}
+		reset, err := strconv.ParseInt(rest[cut+1:], 10, 64)
+		if err != nil || abs64(reset-r) > int64(resetTolerance.Seconds()) {
+			continue
+		}
+		found = append(found, candidate{id, abs64(reset - r)})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	slices.SortStableFunc(found, func(a, b candidate) int { return cmp.Compare(a.distance, b.distance) })
+	out := make([]string, len(found))
+	for i, c := range found {
+		out[i] = c.id
+	}
+	return out, nil
 }
 
 // adoptHistory gives a known account the unknown history whose longest window
@@ -559,6 +622,16 @@ func (s *Store) adoptHistory(ctx context.Context, account, anchorKey string, res
 		unknown = append(unknown, id)
 	}
 	rows.Close()
+	// Minutes recorded while the window still read 0% are adopted with it.
+	used, err := s.historyUsers(ctx, "*", r)
+	if err != nil {
+		return err
+	}
+	for _, id := range used {
+		if !slices.Contains(unknown, id) {
+			unknown = append(unknown, id)
+		}
+	}
 	if len(unknown) == 0 {
 		return nil
 	}
@@ -623,6 +696,30 @@ func (s *Store) recordUsageAccounts(ctx context.Context, home string, minutes ma
 	defer tx.Rollback()
 	for minute, account := range minutes {
 		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO codex_usage_accounts(home,minute,account) VALUES(?,?,?)`,
+			home, minute, account); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.usageAccounts.Add(1)
+	return nil
+}
+
+// addUsageAccounts records the account of minutes no account is recorded for
+// yet, leaving the ones already recorded as they are.
+func (s *Store) addUsageAccounts(ctx context.Context, home string, minutes map[int64]string) error {
+	if len(minutes) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for minute, account := range minutes {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO codex_usage_accounts(home,minute,account) VALUES(?,?,?)`,
 			home, minute, account); err != nil {
 			return err
 		}

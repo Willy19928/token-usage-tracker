@@ -14,3 +14,4 @@ func StopForUpdate(executable, stateDir string, managed bool) error {
 func StartAfterUpdate(executable string, managed bool) error {
 	return fmt.Errorf("這個平台不支援自動更新")
 }
+func RemoveFinishedUpdateHelpers() {}

@@ -13,8 +13,6 @@ import (
 	"time"
 )
 
-const launchAgentLabel = "local.token-usage"
-
 func launchDomain() string { return "gui/" + strconv.Itoa(os.Getuid()) }
 func launchAgentPath() (string, error) {
 	home, err := os.UserHomeDir()
@@ -39,6 +37,10 @@ func launchPlist(label, executable, stateDir string, args []string, keepAlive bo
 		b.WriteString(plistString(arg))
 	}
 	b.WriteString("</array><key>EnvironmentVariables</key><dict><key>TOKEN_USAGE_HOME</key>" + plistString(stateDir))
+	if keepAlive {
+		// Marks the daemon launchd keeps alive; a one-off job must not inherit it.
+		b.WriteString("<key>TOKEN_USAGE_LAUNCHD</key>" + plistString("1"))
+	}
 	for _, name := range []string{"CODEX_HOME", "TOKEN_USAGE_TIMEZONE", "TZ"} {
 		if value := os.Getenv(name); value != "" {
 			b.WriteString("<key>" + name + "</key>" + plistString(value))
@@ -189,15 +191,36 @@ func waitDarwinProcessExit(pid int, executable string) error {
 // when none is loaded, stops a daemon started outside launchd.
 func stopLaunchAgent(executable, stateDir string) error {
 	pid, _ := ReadPID(stateDir)
-	target := launchDomain() + "/" + launchAgentLabel
 	// A missing service is normal for the first install.
-	if launchctl("print", target) == nil {
-		if err := launchctl("bootout", target); err != nil {
-			return err
-		}
-		return waitDarwinProcessExit(pid, executable)
+	if loaded, err := bootoutLaunchAgent(pid, executable); loaded || err != nil {
+		return err
 	}
 	return stopDarwinProcess(pid, executable)
+}
+
+// bootoutLaunchAgent unloads the LaunchAgent when it is loaded and waits for
+// its daemon to exit and for launchd to release the label: bootstrapping the
+// agent again before that fails with an I/O error. loaded is false when there
+// was no agent to unload.
+func bootoutLaunchAgent(pid int, executable string) (loaded bool, err error) {
+	target := launchDomain() + "/" + launchAgentLabel
+	if launchctl("print", target) != nil {
+		return false, nil
+	}
+	if err := launchctl("bootout", target); err != nil {
+		return true, err
+	}
+	if err := waitDarwinProcessExit(pid, executable); err != nil {
+		return true, err
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for launchctl("print", target) == nil {
+		if time.Now().After(deadline) {
+			return true, fmt.Errorf("launchd did not unload %s; operation cancelled", target)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return true, nil
 }
 
 // ServiceExecutable is not needed on macOS: the program is installed inside
