@@ -122,20 +122,33 @@ func (c *CodexCollector) collectFile(ctx context.Context, home, path string, tra
 	committed := offset
 	var snapshots []codexSnapshot
 	var starts []int64
+	var clock usage.TurnClock
+	turns := []string{}
 	for {
 		line, consumed, complete, err := readRecord(buffered)
 		if !complete {
 			break
 		}
 		if line != nil {
+			clock.Observe(line)
 			if snapshot, ok := parseCodexSnapshot(line); ok {
 				snapshots = append(snapshots, snapshot)
+				turns = append(turns, clock.Turn())
 				starts = append(starts, committed)
 			}
 		}
 		committed += consumed
 		if err != nil {
 			break
+		}
+	}
+	if len(snapshots) > 0 {
+		// A rollout Codex rewrote repeats its session_meta time on every
+		// record; each reading takes the time its turn reports instead.
+		if flat, ok := usage.RolloutOpenedAt(path); ok {
+			for i := range snapshots {
+				snapshots[i].at = clock.TimeOf(turns[i], snapshots[i].at, flat)
+			}
 		}
 	}
 	attribution, err := c.attribution(ctx, home, snapshots, tracked)
@@ -168,15 +181,17 @@ func (c *CodexCollector) collectFile(ctx context.Context, home, path string, tra
 }
 
 // readRecord returns the next complete line when it may hold a rate-limit
-// snapshot, skipping large unrelated records without keeping them in memory.
+// snapshot or mark a turn, skipping large unrelated records without keeping
+// them in memory.
 func readRecord(reader *bufio.Reader) (line []byte, consumed int64, complete bool, err error) {
 	var kept []byte
-	relevant, decided := false, false
+	relevant, decided, turn := false, false, false
 	for {
 		fragment, readErr := reader.ReadSlice('\n')
 		consumed += int64(len(fragment))
 		if !decided && len(fragment) > 0 {
-			relevant = bytes.Contains(fragment, []byte(`"rate_limits"`)) || errors.Is(readErr, bufio.ErrBufferFull)
+			turn = usage.TurnLine(fragment)
+			relevant = turn || bytes.Contains(fragment, []byte(`"rate_limits"`)) || errors.Is(readErr, bufio.ErrBufferFull)
 			decided = !errors.Is(readErr, bufio.ErrBufferFull)
 		}
 		if relevant && len(kept)+len(fragment) <= maxLimitRecord {
@@ -188,7 +203,7 @@ func readRecord(reader *bufio.Reader) (line []byte, consumed int64, complete boo
 		case errors.Is(readErr, bufio.ErrBufferFull):
 			continue
 		case readErr == nil:
-			if relevant && bytes.Contains(kept, []byte(`"rate_limits"`)) {
+			if relevant && (turn || bytes.Contains(kept, []byte(`"rate_limits"`))) {
 				return kept, consumed, true, nil
 			}
 			return nil, consumed, true, nil
