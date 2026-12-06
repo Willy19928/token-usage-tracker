@@ -1,0 +1,60 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"strings"
+	"time"
+
+	"tokenusage/internal/model"
+)
+
+// RolloutRewrite follows a rollout that Codex rewrote to start at a later
+// compaction window. Such a file repeats the session_meta time as the outer
+// timestamp of every record, and its first token count leaves out the
+// compaction of the window that was cut off.
+type RolloutRewrite struct {
+	// MetaAt is the outer timestamp of the owner session_meta.
+	MetaAt string `json:"meta_at,omitempty"`
+	// Opening is set while nothing but metadata has been read.
+	Opening bool `json:"opening,omitempty"`
+	// Rewritten marks a file that opened with a later compaction window.
+	Rewritten bool `json:"rewritten,omitempty"`
+	// Trimmed is the thread usage before that compaction, waiting for the
+	// first token count, and TrimmedID the compaction's response.
+	Trimmed   *model.TokenUsage `json:"trimmed,omitempty"`
+	TrimmedID string            `json:"trimmed_id,omitempty"`
+}
+
+func migrateRewrites(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `ALTER TABLE file_cursors ADD COLUMN rewrite_json TEXT NOT NULL DEFAULT '{}'`)
+	if err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+		return err
+	}
+	return nil
+}
+
+// RetimeTurnEvents moves a turn's events that are still at one of the times
+// from, the flattened time or the turn's start, to the turn's own time to.
+func (s *Store) RetimeTurnEvents(ctx context.Context, sessionID, turnID string, to time.Time, from ...time.Time) (int64, error) {
+	if sessionID == "" || turnID == "" || to.IsZero() {
+		return 0, nil
+	}
+	local := to.In(s.Location())
+	var moved int64
+	for _, at := range from {
+		if at.IsZero() || at.Unix() == to.Unix() {
+			continue
+		}
+		result, err := s.writer().ExecContext(ctx, `UPDATE usage_events SET usage_at=?,local_date=?,local_hour=?,hour_start=?
+			WHERE provenance='session_jsonl' AND session_id=? AND turn_id=? AND usage_at=?`,
+			to.Unix(), local.Format("2006-01-02"), local.Format("2006-01-02T15"), unixOrZero(hourStart(local)),
+			sessionID, turnID, at.Unix())
+		if err != nil {
+			return moved, err
+		}
+		n, _ := result.RowsAffected()
+		moved += n
+	}
+	return moved, nil
+}

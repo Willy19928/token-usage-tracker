@@ -78,6 +78,7 @@ type FileCursor struct {
 	// again after, and the second read must still know the baseline is not its
 	// own.
 	InheritedBaseline bool
+	Rewrite           RolloutRewrite
 }
 
 // AccountingState records the interpretation of total_token_usage separately
@@ -384,6 +385,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 	if err := migrateSessionPoints(ctx, tx); err != nil {
+		return err
+	}
+	if err := migrateRewrites(ctx, tx); err != nil {
 		return err
 	}
 	if databaseVersion > 0 && databaseVersion < 7 {
@@ -862,14 +866,14 @@ func minInt64(left, right int64) int64 {
 
 func (s *Store) GetCursor(ctx context.Context, path string) (FileCursor, bool, error) {
 	var out FileCursor
-	var cumulative, accounting string
+	var cumulative, accounting, rewrite string
 	var inherited int
 	err := s.writer().QueryRowContext(ctx, `SELECT path,codex_home,size,modified_nanos,offset,
-		session_id,forked_from_id,replay_offset,model,turn_id,project_path,source,agent_type,segment,prefix_hash,last_event_id,cumulative_json,accounting_json,inherited_baseline
+		session_id,forked_from_id,replay_offset,model,turn_id,project_path,source,agent_type,segment,prefix_hash,last_event_id,cumulative_json,accounting_json,inherited_baseline,rewrite_json
 		FROM file_cursors WHERE path=?`, path).Scan(
 		&out.Path, &out.CodexHome, &out.Size, &out.ModifiedNanos, &out.Offset,
 		&out.SessionID, &out.ForkedFromID, &out.ReplayOffset, &out.Model, &out.TurnID, &out.ProjectPath, &out.Source,
-		&out.AgentType, &out.Segment, &out.PrefixHash, &out.LastEventID, &cumulative, &accounting, &inherited)
+		&out.AgentType, &out.Segment, &out.PrefixHash, &out.LastEventID, &cumulative, &accounting, &inherited, &rewrite)
 	out.InheritedBaseline = inherited != 0
 	if errors.Is(err, sql.ErrNoRows) {
 		return FileCursor{Path: path}, false, nil
@@ -879,6 +883,7 @@ func (s *Store) GetCursor(ctx context.Context, path string) (FileCursor, bool, e
 	}
 	_ = json.Unmarshal([]byte(cumulative), &out.Cumulative)
 	_ = json.Unmarshal([]byte(accounting), &out.Accounting)
+	_ = json.Unmarshal([]byte(rewrite), &out.Rewrite)
 	if out.Accounting.LastTurnID == "" {
 		out.Accounting.LastTurnID = out.TurnID
 	}
@@ -888,9 +893,10 @@ func (s *Store) GetCursor(ctx context.Context, path string) (FileCursor, bool, e
 func (s *Store) PutCursor(ctx context.Context, in FileCursor) error {
 	data, _ := json.Marshal(in.Cumulative)
 	accounting, _ := json.Marshal(in.Accounting)
+	rewrite, _ := json.Marshal(in.Rewrite)
 	_, err := s.writer().ExecContext(ctx, `INSERT INTO file_cursors(
 		path,codex_home,size,modified_nanos,offset,session_id,forked_from_id,replay_offset,model,turn_id,project_path,
-		source,agent_type,segment,prefix_hash,last_event_id,cumulative_json,accounting_json,inherited_baseline) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		source,agent_type,segment,prefix_hash,last_event_id,cumulative_json,accounting_json,inherited_baseline,rewrite_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(path) DO UPDATE SET codex_home=excluded.codex_home,size=excluded.size,
 		modified_nanos=excluded.modified_nanos,offset=excluded.offset,session_id=excluded.session_id,
 		forked_from_id=excluded.forked_from_id,replay_offset=excluded.replay_offset,
@@ -899,11 +905,11 @@ func (s *Store) PutCursor(ctx context.Context, in FileCursor) error {
 		prefix_hash=excluded.prefix_hash,
 		last_event_id=excluded.last_event_id,
 		cumulative_json=excluded.cumulative_json,accounting_json=excluded.accounting_json,
-		inherited_baseline=excluded.inherited_baseline`,
+		inherited_baseline=excluded.inherited_baseline,rewrite_json=excluded.rewrite_json`,
 		in.Path, in.CodexHome, in.Size, in.ModifiedNanos, in.Offset, in.SessionID,
 		in.ForkedFromID, in.ReplayOffset,
 		in.Model, in.TurnID, in.ProjectPath, in.Source, defaultAgent(in.AgentType),
-		in.Segment, in.PrefixHash, in.LastEventID, string(data), string(accounting), boolInt(in.InheritedBaseline))
+		in.Segment, in.PrefixHash, in.LastEventID, string(data), string(accounting), boolInt(in.InheritedBaseline), string(rewrite))
 	return err
 }
 

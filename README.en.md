@@ -57,6 +57,24 @@ token-usage install
 
 This runs a full scan of Codex records, registers a per-user background start at login and starts the service, which then scans Claude Code and Antigravity. No administrator rights are needed. In portable mode the program runs where it is; otherwise it is copied into your user folder.
 
+#### macOS: a binary downloaded from Releases
+
+A browser-downloaded `token-usage-darwin-arm64` (Apple silicon) or `token-usage-darwin-amd64` (Intel) has no execute permission and no extension, so double-clicking it in Finder opens TextEdit with an error that the file is not UTF-8 text. Use Terminal instead:
+
+```bash
+cd ~/Downloads
+chmod +x token-usage-darwin-arm64
+./token-usage-darwin-arm64 install
+```
+
+The binary is not signed by Apple, so Gatekeeper may block the first run. Choose "Open Anyway" under System Settings > Privacy & Security and run it again, or remove the download mark first:
+
+```bash
+xattr -d com.apple.quarantine token-usage-darwin-arm64
+```
+
+On Linux, a downloaded `token-usage-linux-*` also needs `chmod +x` first, then install it with `./token-usage-linux-amd64 install`.
+
 ### 4. Open
 
 ```bash

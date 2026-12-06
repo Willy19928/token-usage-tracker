@@ -57,6 +57,24 @@ token-usage install
 
 安裝會先完整掃描一次 Codex 紀錄，設定登入時自動在背景啟動並立即啟動服務；服務啟動後會接著掃描 Claude Code 與 Antigravity。不需要系統管理員權限。可攜模式下程式留在原地執行；一般模式會把程式複製到使用者資料夾。
 
+#### macOS：從 Releases 下載的執行檔
+
+瀏覽器下載的 `token-usage-darwin-arm64`（Apple 晶片）或 `token-usage-darwin-amd64`（Intel）沒有執行權限也沒有副檔名，在 Finder 點兩下會用「文字編輯」開啟並顯示無法以 UTF-8 讀取。請改用「終端機」：
+
+```bash
+cd ~/Downloads
+chmod +x token-usage-darwin-arm64
+./token-usage-darwin-arm64 install
+```
+
+執行檔沒有經過 Apple 簽署，第一次執行可能被 Gatekeeper 擋下。到「系統設定 > 隱私權與安全性」按「強制打開」後再執行一次；或先移除下載標記：
+
+```bash
+xattr -d com.apple.quarantine token-usage-darwin-arm64
+```
+
+Linux 下載的 `token-usage-linux-*` 同樣需要先 `chmod +x`，再以 `./token-usage-linux-amd64 install` 安裝。
+
 ### 4. 開啟
 
 ```bash

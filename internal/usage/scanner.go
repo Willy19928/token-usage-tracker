@@ -38,9 +38,10 @@ type Scanner struct {
 	Now               func() time.Time
 	mu                sync.Mutex
 	busy              atomic.Bool
-	turnBaselines     map[string]bool // private to one file transaction
-	pointsReady       map[string]bool // sessions whose earlier points are recorded
-	lastPlan          string          // the turn plan recorded last, to skip repeats
+	turnBaselines     map[string]bool      // private to one file transaction
+	pointsReady       map[string]bool      // sessions whose earlier points are recorded
+	lastPlan          string               // the turn plan recorded last, to skip repeats
+	turnStarts        map[string]time.Time // inner start times of a rewritten rollout's turns
 }
 
 type ScanResult struct {
@@ -490,10 +491,15 @@ type turnContextPayload struct {
 }
 
 type eventPayload struct {
-	Type       string          `json:"type"`
-	TurnID     string          `json:"turn_id"`
-	Info       json.RawMessage `json:"info"`
-	RateLimits json.RawMessage `json:"rate_limits"`
+	Type           string          `json:"type"`
+	TurnID         string          `json:"turn_id"`
+	Info           json.RawMessage `json:"info"`
+	RateLimits     json.RawMessage `json:"rate_limits"`
+	StartedAt      int64           `json:"started_at"`
+	CompletedAt    int64           `json:"completed_at"`
+	ThreadSettings *struct {
+		Model string `json:"model"`
+	} `json:"thread_settings"`
 }
 
 type tokenInfo struct {
@@ -581,6 +587,9 @@ func (s *Scanner) processRecord(
 		if err := s.inheritSessionProgress(ctx, cursor); err != nil {
 			return err
 		}
+		if offset == 0 && cursor.Rewrite.MetaAt == "" {
+			cursor.Rewrite = store.RolloutRewrite{MetaAt: env.Timestamp, Opening: true}
+		}
 		cursor.ProjectPath = firstNonEmpty(payload.Cwd, cursor.ProjectPath, meta.ProjectPath)
 		cursor.Source = firstNonEmpty(payload.Originator, rawText(payload.Source),
 			payload.ThreadSource, cursor.Source, meta.Source)
@@ -639,13 +648,25 @@ func (s *Scanner) processRecord(
 		}
 		return nil
 	case "token_usage_record":
+		closeOpening(cursor)
 		return s.processResponse(ctx, env, path, home, meta, cursor, result)
+	case "compacted":
+		return s.processCompacted(ctx, env, path, home, meta, cursor, result)
 	case "event_msg":
 		var payload eventPayload
 		if err := json.Unmarshal(env.Payload, &payload); err != nil {
 			return &recordError{err}
 		}
-		if payload.Type != "token_count" {
+		switch payload.Type {
+		case "task_started", "task_complete":
+			return s.observeTurnTime(ctx, payload, cursor, result)
+		case "thread_settings_applied":
+			if cursor.Model == "" && payload.ThreadSettings != nil {
+				cursor.Model = payload.ThreadSettings.Model
+			}
+			return nil
+		case "token_count":
+		default:
 			return nil
 		}
 		if len(payload.Info) == 0 || bytes.Equal(bytes.TrimSpace(payload.Info), []byte("null")) {
@@ -661,6 +682,9 @@ func (s *Scanner) processRecord(
 		if !info.Total.usage().NonNegative() {
 			return &recordError{fmt.Errorf("invalid token vector")}
 		}
+		closeOpening(cursor)
+		trimmed, trimmedID := cursor.Rewrite.Trimmed, cursor.Rewrite.TrimmedID
+		cursor.Rewrite.Trimmed, cursor.Rewrite.TrimmedID = nil, ""
 		cursor.TurnID = firstNonEmpty(payload.TurnID, cursor.TurnID)
 		if err := s.recordPlan(ctx, cursor.SessionID, cursor.TurnID, payload.RateLimits); err != nil {
 			return err
@@ -802,7 +826,9 @@ func (s *Scanner) processRecord(
 			return &recordError{fmt.Errorf("計算出負 Token 增量: %s", delta)}
 		}
 		timestamp, parseErr := parseTimestamp(env.Timestamp)
-		if parseErr != nil {
+		if parseErr == nil {
+			timestamp = s.recordTime(cursor, cursor.TurnID, timestamp)
+		} else {
 			confidence = model.ConfidenceGapFallback
 			if err := s.Store.AddWarning(ctx, "timestamp", path,
 				fmt.Sprintf("offset=%d: %v；事件保留為未歸屬時間", offset, parseErr)); err != nil {
@@ -837,6 +863,11 @@ func (s *Scanner) processRecord(
 			result.EventsInserted++
 		} else {
 			result.Duplicates++
+		}
+		if previous.IsZero() && trimmed != nil {
+			if err := s.bookTrimmedWindow(ctx, event, *trimmed, trimmedID, rawCurrent, path, result); err != nil {
+				return err
+			}
 		}
 		cursor.LastEventID = event.ID
 		cursor.Cumulative = current
@@ -1371,8 +1402,22 @@ func readSelectiveRecord(reader *bufio.Reader, maxRelevant int) (record []byte, 
 	var kept []byte
 	relevant := false
 	decided := false
+	// The envelope type comes first. A compacted line is streamed apart, so
+	// its first bytes are held until there are enough to tell.
+	var head []byte
+	headDecided := false
 	for {
 		fragment, err := reader.ReadSlice('\n')
+		if !headDecided {
+			if len(head)+len(fragment) < compactedHeadSize && errors.Is(err, bufio.ErrBufferFull) {
+				head = append(head, fragment...)
+			} else {
+				headDecided = true
+				if compactedHead(append(append([]byte(nil), head...), fragment...)) {
+					return readCompactedRecord(reader, head, fragment, err)
+				}
+			}
+		}
 		consumed += int64(len(fragment))
 		if !decided {
 			if !tooLarge && len(kept)+len(fragment) <= maxRelevant {
@@ -1440,10 +1485,38 @@ func readSelectiveRecord(reader *bufio.Reader, maxRelevant int) (record []byte, 
 	}
 }
 
+// readCompactedRecord streams the rest of a compacted line and returns only
+// its small fields. The replaced history it carries is never kept.
+func readCompactedRecord(reader *bufio.Reader, head, fragment []byte, err error) ([]byte, int64, bool, bool, error) {
+	fields := newCompactedFields()
+	fields.feed(head)
+	consumed := int64(len(head))
+	for {
+		consumed += int64(len(fragment))
+		fields.feed(fragment)
+		switch {
+		case err == nil:
+			return fields.record(), consumed, true, false, nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			fragment, err = reader.ReadSlice('\n')
+		case errors.Is(err, io.EOF):
+			// A final line without '\n' is complete once its JSON closes.
+			if fields.depth == 0 && consumed > 0 {
+				return fields.record(), consumed, true, false, io.EOF
+			}
+			return nil, consumed, false, false, io.EOF
+		default:
+			return nil, consumed, false, false, err
+		}
+	}
+}
+
 func interestingProbe(probe []byte) bool {
 	return bytes.Contains(probe, []byte(`"session_meta"`)) ||
 		bytes.Contains(probe, []byte(`"turn_context"`)) ||
 		bytes.Contains(probe, []byte(`"task_started"`)) ||
+		bytes.Contains(probe, []byte(`"task_complete"`)) ||
+		bytes.Contains(probe, []byte(`"thread_settings_applied"`)) ||
 		bytes.Contains(probe, []byte(`"token_usage_record"`)) ||
 		bytes.Contains(probe, []byte(`"token_count"`))
 }

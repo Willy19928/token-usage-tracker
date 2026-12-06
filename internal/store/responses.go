@@ -29,6 +29,13 @@ func (s *Store) RecordResponse(ctx context.Context, session, turn, response stri
 	return err == nil, err
 }
 
+// ResponseRecorded reports whether a response identity is already recorded.
+func (s *Store) ResponseRecorded(ctx context.Context, session, response string) (bool, error) {
+	var found bool
+	err := s.reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM response_records WHERE session_id=? AND response_id=?)`, session, response).Scan(&found)
+	return found, err
+}
+
 func (s *Store) ResponseTurn(ctx context.Context, session, turn string) (bool, error) {
 	var found bool
 	err := s.reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM response_records WHERE session_id=? AND turn_id=?)`, session, turn).Scan(&found)
