@@ -40,6 +40,9 @@ type Scanner struct {
 	busy              atomic.Bool
 	turnBaselines     map[string]bool      // private to one file transaction
 	pointsReady       map[string]bool      // sessions whose earlier points are recorded
+	pointsUnreadable  map[string]bool      // sessions with a read file found nowhere in this process
+	rolloutHome       string               // the home being scanned
+	rollouts          map[string][]string  // its rollouts by file name
 	lastPlan          string               // the turn plan recorded last, to skip repeats
 	turnStarts        map[string]time.Time // inner start times of a rewritten rollout's turns
 }
@@ -124,6 +127,11 @@ func (s *Scanner) scanPass(ctx context.Context, homes []string) (ScanResult, err
 			continue
 		}
 		discovery := DiscoverHome(ctx, home)
+		s.rolloutHome, s.rollouts = home, map[string][]string{}
+		for _, path := range discovery.Paths {
+			name := rolloutName(path)
+			s.rollouts[name] = append(s.rollouts[name], path)
+		}
 		if discovery.StateDB != "" {
 			result.StateDatabases = append(result.StateDatabases, discovery.StateDB)
 		}
@@ -218,6 +226,11 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 	cursor, exists, err := s.Store.GetCursor(ctx, path)
 	if err != nil {
 		return result, err
+	}
+	if !exists {
+		if cursor, exists, err = s.adoptMovedCursor(ctx, home, path, info); err != nil {
+			return result, err
+		}
 	}
 	if exists {
 		if err := s.backfillRelationship(ctx, path, cursor); err != nil {
@@ -795,7 +808,16 @@ func (s *Scanner) processRecord(
 					return &recordError{fmt.Errorf("累計 Token 回退且 last_token_usage 不可用: previous=(%s), current=(%s)",
 						cursor.Cumulative, current)}
 				}
-				cursor.Segment++
+				// A snapshot already counted, as when a file is read again
+				// from an earlier point, keeps the segment it was counted in
+				// and is no gap.
+				counted, err := s.countedInSegment(ctx, cursor, firstNonEmpty(cursor.SessionID, meta.SessionID, "unknown-"+shortHash(path)), current, rawCurrent, last)
+				if err != nil {
+					return err
+				}
+				if !counted {
+					cursor.Segment++
+				}
 				delta = last
 				if rawCurrent.Equal(last) {
 					// Modern Codex JSONL restarts total_token_usage at each new
@@ -804,7 +826,7 @@ func (s *Scanner) processRecord(
 					// increment is known and remains exact rather than a data gap.
 					current = rawCurrent
 					cursor.InheritedBaseline = false
-				} else {
+				} else if !counted {
 					confidence = model.ConfidenceGapFallback
 					if err := s.Store.AddWarning(ctx, "cumulative_gap_fallback", path,
 						fmt.Sprintf("offset=%d previous=(%s) current=(%s) last=(%s)，累計邊界無法完整核對，使用 last_token_usage 保守補位",

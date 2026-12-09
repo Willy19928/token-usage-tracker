@@ -29,9 +29,11 @@ func (s *Scanner) processResponse(ctx context.Context, env envelope, path, home 
 	if record.ThreadID != "" && record.ThreadID != cursor.SessionID {
 		return nil
 	}
+	// A request can report no usage at all; its record still names its turn
+	// and carries the turn's running total.
 	u, total := record.Usage.usage(), record.TurnUsage.usage()
 	if record.ThreadID == "" || record.TurnID == "" || record.ResponseID == "" ||
-		!validTokenUsage(u) || u.IsZero() || !validTokenUsage(total) || !total.MonotonicFrom(u) {
+		!validTokenUsage(u) || !validTokenUsage(total) || !total.MonotonicFrom(u) {
 		return &recordError{fmt.Errorf("獨立請求用量缺少身分、分類或有效 turn_token_usage")}
 	}
 	at, err := parseTimestamp(env.Timestamp)
@@ -81,7 +83,7 @@ func (s *Scanner) processResponse(ctx context.Context, env envelope, path, home 
 	if err != nil {
 		return err
 	} // Roll back the file transaction on identity conflicts.
-	if !inserted || (!threadReconciled && total.Total <= before.Total) {
+	if !inserted || delta.IsZero() || (!threadReconciled && total.Total <= before.Total) {
 		result.Duplicates++
 		return nil
 	}
