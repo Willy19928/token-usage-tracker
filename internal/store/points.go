@@ -88,13 +88,16 @@ func (s *Store) MarkSessionPointsBackfilled(ctx context.Context, sessionID strin
 
 // SessionFileCursor is how far one file of a session has been read.
 type SessionFileCursor struct {
-	Path   string
-	Offset int64
+	Path       string
+	CodexHome  string
+	Offset     int64
+	Size       int64
+	PrefixHash string
 }
 
 // SessionFileCursors lists the files already read for a session.
 func (s *Store) SessionFileCursors(ctx context.Context, sessionID string) ([]SessionFileCursor, error) {
-	rows, err := s.reader().QueryContext(ctx, `SELECT path,offset FROM file_cursors WHERE session_id=? AND offset>0 ORDER BY path`, sessionID)
+	rows, err := s.reader().QueryContext(ctx, `SELECT path,codex_home,offset,size,prefix_hash FROM file_cursors WHERE session_id=? AND offset>0 ORDER BY path`, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +105,7 @@ func (s *Store) SessionFileCursors(ctx context.Context, sessionID string) ([]Ses
 	var out []SessionFileCursor
 	for rows.Next() {
 		var cursor SessionFileCursor
-		if err := rows.Scan(&cursor.Path, &cursor.Offset); err != nil {
+		if err := rows.Scan(&cursor.Path, &cursor.CodexHome, &cursor.Offset, &cursor.Size, &cursor.PrefixHash); err != nil {
 			return nil, err
 		}
 		out = append(out, cursor)

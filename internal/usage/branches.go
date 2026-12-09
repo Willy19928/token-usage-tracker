@@ -200,18 +200,41 @@ func (s *Scanner) ensureSessionPoints(ctx context.Context, sessionID string) err
 	if err != nil {
 		return err
 	}
-	if !done {
+	if !done && !s.pointsUnreadable[sessionID] {
 		files, err := s.Store.SessionFileCursors(ctx, sessionID)
 		if err != nil {
 			return err
 		}
+		complete := true
 		for _, file := range files {
-			if err := s.backfillFilePoints(ctx, sessionID, file); err != nil && !errors.Is(err, os.ErrNotExist) {
+			err := s.backfillFilePoints(ctx, sessionID, file)
+			if errors.Is(err, os.ErrNotExist) {
+				// The file may have moved; one found nowhere leaves the
+				// session open for when it turns up.
+				moved, findErr := s.movedRolloutPath(file)
+				if findErr != nil {
+					return findErr
+				}
+				err = os.ErrNotExist
+				if moved != "" {
+					file.Path = moved
+					err = s.backfillFilePoints(ctx, sessionID, file)
+				}
+				if errors.Is(err, os.ErrNotExist) {
+					complete = false
+					err = nil
+				}
+			}
+			if err != nil {
 				return err
 			}
 		}
-		if err := s.Store.MarkSessionPointsBackfilled(ctx, sessionID); err != nil {
-			return err
+		if complete {
+			if err := s.Store.MarkSessionPointsBackfilled(ctx, sessionID); err != nil {
+				return err
+			}
+		} else if s.pointsUnreadable != nil {
+			s.pointsUnreadable[sessionID] = true
 		}
 	}
 	s.pointsReady[sessionID] = true

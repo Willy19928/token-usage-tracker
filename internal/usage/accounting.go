@@ -13,8 +13,14 @@ type recordError struct{ error }
 
 func (s *Scanner) scanFile(ctx context.Context, home, path string, meta model.SessionInfo, info os.FileInfo) (fileScanResult, error) {
 	var result fileScanResult
+	var unreadable map[string]bool
 	err := s.Store.Ingest(ctx, func(tx *store.Store) error {
-		worker := &Scanner{Store: tx, MaxRelevantRecord: s.MaxRelevantRecord, Now: s.Now}
+		worker := &Scanner{Store: tx, MaxRelevantRecord: s.MaxRelevantRecord, Now: s.Now,
+			rolloutHome: s.rolloutHome, rollouts: s.rollouts, pointsUnreadable: map[string]bool{}}
+		for session := range s.pointsUnreadable {
+			worker.pointsUnreadable[session] = true
+		}
+		unreadable = worker.pointsUnreadable
 		var err error
 		info, err = statRollout(path)
 		if err != nil {
@@ -26,6 +32,8 @@ func (s *Scanner) scanFile(ctx context.Context, home, path string, meta model.Se
 	if err != nil {
 		return fileScanResult{}, err
 	}
+	// Kept only once the transaction that looked for the files commits.
+	s.pointsUnreadable = unreadable
 	return result, nil
 }
 
@@ -70,6 +78,26 @@ func scopedEventID(sessionID string, cursor *store.FileCursor, current model.Tok
 		return stableJSONLEventID(sessionID+"\x00turn:"+cursor.TurnID, 0, current)
 	}
 	return stableJSONLEventID(sessionID, cursor.Segment, current)
+}
+
+// countedInSegment reports whether a snapshot below the cursor's counter is
+// already an event, in the cursor's segment or the one it would start, and
+// leaves the cursor in that segment.
+func (s *Scanner) countedInSegment(ctx context.Context, cursor *store.FileCursor, sessionID string, current, rawCurrent, last model.TokenUsage) (bool, error) {
+	snapshot := current
+	if rawCurrent.Equal(last) {
+		snapshot = rawCurrent
+	}
+	next := *cursor
+	next.Segment++
+	for _, candidate := range []*store.FileCursor{cursor, &next} {
+		found, err := s.Store.EventExists(ctx, scopedEventID(sessionID, candidate, snapshot))
+		if err != nil || found {
+			cursor.Segment = candidate.Segment
+			return found, err
+		}
+	}
+	return false, nil
 }
 
 // Copied/restored files need not contain an identical snapshot before their new
