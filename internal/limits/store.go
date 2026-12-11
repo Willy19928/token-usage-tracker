@@ -399,13 +399,19 @@ func (s *Store) Windows(ctx context.Context, provider string, limit int) ([]Wind
 // past its reset stays at 0% while it was part of the account's most recent
 // reading, and goes once a newer reading no longer has it. Accounts removed
 // from the current view are left out until a reading newer than their removal.
+// A limit that reset early starts where the window before it ended: Claude
+// keeps the reset time then, so the window length alone would reach back into
+// usage the reset already cleared.
 func (s *Store) Latest(ctx context.Context, provider string, now time.Time) ([]Window, error) {
+	tolerance := int64(resetTolerance.Seconds())
 	rows, err := s.db.QueryContext(ctx, `WITH newest AS (SELECT account, MAX(observed_at) AS at FROM latest WHERE provider=? GROUP BY account)
-		SELECT l.provider,l.account,l.plan,l.limit_key,l.label,l.window_minutes,l.resets_at,l.observed_at,l.used_percent
+		SELECT l.provider,l.account,l.plan,l.limit_key,l.label,l.window_minutes,l.resets_at,l.observed_at,l.used_percent,
+			COALESCE((SELECT MAX(MAX(w.started_at,w.ended_at)) FROM windows AS w WHERE w.provider=l.provider AND w.account=l.account
+				AND w.limit_key=l.limit_key AND w.resets_at BETWEEN l.resets_at-? AND l.resets_at+?),0)
 		FROM latest AS l JOIN newest AS n ON n.account=l.account
 		WHERE l.provider=? AND (l.resets_at>? OR l.observed_at>=n.at-?) AND NOT EXISTS (SELECT 1 FROM hidden_accounts AS h
 			WHERE h.provider=l.provider AND h.account=l.account AND h.hidden_at>=n.at)
-		ORDER BY l.account, l.resets_at, l.limit_key`, provider, provider, now.Unix(), int64(resetTolerance.Seconds()))
+		ORDER BY l.account, l.resets_at, l.limit_key`, provider, tolerance, tolerance, provider, now.Unix(), tolerance)
 	if err != nil {
 		return nil, err
 	}
@@ -413,11 +419,14 @@ func (s *Store) Latest(ctx context.Context, provider string, now time.Time) ([]W
 	var out []Window
 	for rows.Next() {
 		var w Window
-		var resets, observed int64
-		if err := rows.Scan(&w.Provider, &w.Account, &w.Plan, &w.Key, &w.Label, &w.WindowMinutes, &resets, &observed, &w.LastPercent); err != nil {
+		var resets, observed, started int64
+		if err := rows.Scan(&w.Provider, &w.Account, &w.Plan, &w.Key, &w.Label, &w.WindowMinutes, &resets, &observed, &w.LastPercent, &started); err != nil {
 			return nil, err
 		}
 		w.ResetsAt = time.Unix(resets, 0).UTC()
+		if started > 0 {
+			w.StartedAt = time.Unix(started, 0).UTC()
+		}
 		w.FirstSeen, w.LastSeen = time.Unix(observed, 0).UTC(), time.Unix(observed, 0).UTC()
 		if resets <= now.Unix() {
 			w.LastPercent = 0
