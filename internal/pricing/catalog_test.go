@@ -27,8 +27,8 @@ func TestResolveGPT61TerraPricing(t *testing.T) {
 		rate.CacheWriteNanoPerToken == nil || *rate.CacheWriteNanoPerToken != 1250 {
 		t.Fatalf("unexpected GPT-6.1 Terra rate: %#v", rate)
 	}
-	if _, _, ok := FastMultiplier("gpt-6.1-terra"); ok {
-		t.Fatal("GPT-6.1 Terra Fast multiplier is not confirmed and must stay unpriced")
+	if n, d, ok := FastMultiplier("gpt-6.1-terra"); !ok || n != 5 || d != 2 {
+		t.Fatalf("GPT-6.1 Terra Fast multiplier = %d/%d %v, want 5/2", n, d, ok)
 	}
 }
 
@@ -41,6 +41,7 @@ func TestResolveGPT6SolAndLunaPricing(t *testing.T) {
 		{"gpt-6.1-sol", 2000, 100, 2500, 10000},
 		{"gpt-6.2-sol", 2000, 100, 2500, 10000},
 		{"gpt-6.2-astra", 8000, 400, 10000, 40000},
+		{"gpt-6.3-astra", 8000, 400, 10000, 40000},
 		{"gpt-6-luna", 100, 10, 125, 500},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
