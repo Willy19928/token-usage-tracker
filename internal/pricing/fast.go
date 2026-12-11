@@ -8,8 +8,8 @@ import (
 )
 
 const FastWeightedBasis = "codex_fast_weighted"
-const FastRulesAsOf = "2026-11-18"
-const FastRulesSource = "https://learn.chatgpt.com/docs/agent-configuration/speed"
+const FastRulesAsOf = "2026-12-12"
+const FastRulesSource = "https://learn.chatgpt.com/docs/pricing?codex-pricing-speed=fast#speed-multipliers"
 
 func ValidBasis(basis string) bool {
 	return basis == "" || basis == Basis || basis == FastWeightedBasis
@@ -40,9 +40,9 @@ func FastMultiplier(canonical string) (int64, int64, bool) {
 		canonical = rate.CanonicalModel
 	}
 	switch canonical {
-	case "gpt-6.2-astra", "gpt-6.2-sol":
+	case "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol":
 		return 2, 1, true
-	case "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5":
+	case "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5":
 		return 5, 2, true
 	case "gpt-5.4":
 		return 2, 1, true
