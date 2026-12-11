@@ -323,7 +323,25 @@ func TestWindowsEndAtEarlyResets(t *testing.T) {
 	observe(Claude, "seven_day", 10080, claudeReset, start.Add(time.Hour), 40)
 	observe(Claude, "seven_day", 10080, claudeReset, start.Add(2*time.Hour), 10)
 	observe(Claude, "seven_day", 10080, claudeReset, start.Add(3*time.Hour), 0)
+	// The current limit starts at the reset, before and after it is used again.
+	latestStart := func() time.Time {
+		t.Helper()
+		latest, _ := st.Latest(ctx, Claude, start.Add(5*time.Hour))
+		if len(latest) != 1 {
+			t.Fatalf("latest = %+v", latest)
+		}
+		return latest[0].StartedAt
+	}
+	if got := latestStart(); !got.Equal(start.Add(3 * time.Hour)) {
+		t.Fatalf("current limit at 0%% starts %v, want the reset", got)
+	}
 	observe(Claude, "seven_day", 10080, claudeReset, start.Add(4*time.Hour), 4)
+	if got := latestStart(); !got.Equal(start.Add(3 * time.Hour)) {
+		t.Fatalf("current limit after the reset starts %v, want the reset", got)
+	}
+	if latest, _ := st.Latest(ctx, Codex, start.Add(5*time.Hour)); len(latest) == 0 || !latest[0].StartedAt.IsZero() {
+		t.Fatalf("codex latest = %+v", latest)
+	}
 	windows, _ = st.Windows(ctx, Claude, 10)
 	if len(windows) != 2 {
 		t.Fatalf("claude windows = %+v", windows)

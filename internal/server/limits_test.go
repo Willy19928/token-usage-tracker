@@ -401,3 +401,70 @@ func TestClaudeLimitWindowsCountOnlySubscriptionRequests(t *testing.T) {
 		t.Fatalf("current = %s", w.Body.String())
 	}
 }
+
+// Claude's early reset zeroes a limit but keeps its reset time. The current
+// window then counts only what was used after the reset, like its history row.
+func TestClaudeCurrentLimitStartsAtAnEarlyReset(t *testing.T) {
+	data, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	ctx := context.Background()
+	now := time.Now()
+	line := func(id string, at time.Time) string {
+		return `{"type":"assistant","sessionId":"s1","uuid":"u-` + id + `","requestId":"req_` + id + `","timestamp":"` + at.UTC().Format(time.RFC3339) +
+			`","message":{"id":"msg_` + id + `","model":"claude-opus-5-5","usage":{"input_tokens":10,"cache_read_input_tokens":1000,` +
+			`"cache_creation_input_tokens":100,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":100},` +
+			`"output_tokens":50,"output_tokens_details":{"thinking_tokens":20}}}}`
+	}
+	home := t.TempDir()
+	dir := filepath.Join(home, "projects", "demo")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	reset := now.Add(-2 * time.Hour)
+	content := line("before", reset.Add(-time.Hour)) + "\n" + line("after", reset.Add(30*time.Minute)) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "session-a.jsonl"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	claude, err := ledger.OpenClaude(t.TempDir(), []string{home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer claude.Close()
+	if err := claude.Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	st, err := limits.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	resets := now.Add(3 * 24 * time.Hour)
+	for _, o := range []struct {
+		at      time.Time
+		percent float64
+	}{{reset.Add(-30 * time.Minute), 60}, {reset, 0}, {reset.Add(time.Hour), 2}} {
+		if err := st.Observe(ctx, limits.Observation{Provider: limits.Claude, Account: "a", Key: "seven_day", Label: "seven_day", WindowMinutes: 10080,
+			UsedPercent: o.percent, ResetsAt: resets, ObservedAt: o.at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &Server{Store: data, Limits: &limits.Manager{Store: st}, Ledgers: []*ledger.Provider{claude}}
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1:43189/api/v1/limits?provider=claude", nil))
+	var body limitsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || len(body.Current) != 1 || len(body.Windows) != 2 {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	current := body.Current[0]
+	if !current.StartsAt.Equal(reset.Truncate(time.Second)) || current.Tokens == nil || *current.Tokens != 1160 {
+		t.Fatalf("current = %s", w.Body.String())
+	}
+	for _, window := range body.Windows {
+		if window.Tokens == nil || *window.Tokens != 1160 {
+			t.Fatalf("windows = %s", w.Body.String())
+		}
+	}
+}
