@@ -14,6 +14,7 @@ type responseUsageRecord struct {
 	ThreadID    string      `json:"thread_id"`
 	TurnID      string      `json:"turn_id"`
 	ResponseID  string      `json:"response_id"`
+	Model       string      `json:"model"`
 	Usage       tokenVector `json:"usage"`
 	TurnUsage   tokenVector `json:"turn_token_usage"`
 	ThreadUsage tokenVector `json:"thread_token_usage"`
@@ -45,6 +46,9 @@ func (s *Scanner) processResponse(ctx context.Context, env envelope, path, home 
 	// compaction writes this record and its token_count before its own
 	// turn_context, so the record is the first sign of the new turn.
 	cursor.TurnID = record.TurnID
+	if err := s.applyThreadTier(ctx, home, cursor, record.TurnID); err != nil {
+		return err
+	}
 	before, err := s.Store.TurnUsage(ctx, record.ThreadID, record.TurnID)
 	if err != nil {
 		return err
@@ -101,7 +105,7 @@ func (s *Scanner) processResponse(ctx context.Context, env envelope, path, home 
 	event := model.UsageEvent{
 		ID:        fmt.Sprintf("jsonl-response:%x", sha256.Sum256([]byte(record.ThreadID+"\x00"+record.ResponseID))),
 		SessionID: record.ThreadID, TurnID: record.TurnID, Timestamp: at, ObservedAt: s.Now(),
-		Model: firstNonEmpty(cursor.Model, meta.Model), Source: firstNonEmpty(cursor.Source, meta.Source, meta.ThreadSource),
+		Model: requestModel(record, cursor, meta), Source: firstNonEmpty(cursor.Source, meta.Source, meta.ThreadSource),
 		AgentType: firstNonEmpty(cursor.AgentType, meta.AgentType, "main"), ProjectPath: firstNonEmpty(cursor.ProjectPath, meta.ProjectPath),
 		ThreadTitle: meta.Title, Usage: delta, Provenance: model.ProvenanceSessionJSONL, Confidence: confidence, CodexHome: home,
 	}
@@ -113,6 +117,19 @@ func (s *Scanner) processResponse(ctx context.Context, env envelope, path, home 
 		result.Duplicates++
 	}
 	return nil
+}
+
+// requestModel is the model that served a request: the one it names, else its
+// turn's, else for a turn whose turn_context is not written yet (a compaction
+// opening it) the model last applied to the thread.
+func requestModel(record responseUsageRecord, cursor *store.FileCursor, meta model.SessionInfo) string {
+	if record.Model != "" {
+		return record.Model
+	}
+	if cursor.ContextTurn != "" && cursor.ContextTurn != record.TurnID {
+		return firstNonEmpty(cursor.SettingsModel, cursor.Model, meta.Model)
+	}
+	return firstNonEmpty(cursor.Model, meta.Model)
 }
 
 // Keep the legacy cursor in sync even when detailed records own this turn. A

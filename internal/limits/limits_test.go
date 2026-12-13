@@ -355,6 +355,68 @@ func TestWindowsEndAtEarlyResets(t *testing.T) {
 	}
 }
 
+// An Antigravity limit that leaves the readings for a while and comes back in
+// the same cycle did not reset: it still starts a full window before its reset.
+func TestAntigravityLimitBackFromRetirementKeepsItsStart(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { st.Close() }()
+	ctx := context.Background()
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	reset := start.Add(5 * time.Hour)
+	observe := func(at time.Time, percent float64) {
+		t.Helper()
+		if err := st.Observe(ctx, Observation{Provider: Antigravity, Account: "a", Key: "bucket", WindowMinutes: 300,
+			UsedPercent: percent, ResetsAt: reset, ObservedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe(start.Add(time.Hour), 20)
+	if err := st.retireLimits(ctx, Antigravity, "a", map[string]bool{}); err != nil {
+		t.Fatal(err)
+	}
+	observe(start.Add(2*time.Hour), 30)
+	latest, err := st.Latest(ctx, Antigravity, start.Add(3*time.Hour))
+	if err != nil || len(latest) != 1 || !latest[0].StartedAt.IsZero() {
+		t.Fatalf("latest = %+v, %v; want no early start", latest, err)
+	}
+	startedAt := func() []int64 {
+		t.Helper()
+		rows, err := st.db.QueryContext(ctx, `SELECT started_at FROM windows WHERE provider=? ORDER BY id`, Antigravity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []int64
+		for rows.Next() {
+			var v int64
+			if err := rows.Scan(&v); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, v)
+		}
+		return out
+	}
+	if got := startedAt(); len(got) != 2 || got[0] != 0 || got[1] != 0 {
+		t.Fatalf("window started_at = %v, want both 0", got)
+	}
+	// A start taken from a retirement before this fix is dropped on open.
+	if _, err := st.db.ExecContext(ctx, `UPDATE windows SET started_at=? WHERE provider=? AND ended_at=0`,
+		start.Add(time.Hour).Unix(), Antigravity); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if st, err = Open(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got := startedAt(); len(got) != 2 || got[0] != 0 || got[1] != 0 {
+		t.Fatalf("window started_at after reopen = %v, want both 0", got)
+	}
+}
+
 func TestLatestKeepsLimitsOfTheNewestReading(t *testing.T) {
 	st := openTestStore(t)
 	ctx := context.Background()

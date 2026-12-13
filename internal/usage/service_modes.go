@@ -15,37 +15,66 @@ import (
 	"tokenusage/internal/store"
 )
 
-// One metadata-only pass also recovers explicit fields ignored by older versions.
-// The existing fork inspector supplies the physical child boundary.
-func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cursor store.FileCursor) error {
-	if cursor.Offset <= 0 || s.Store.ModeFileChecked(ctx, path) {
+// applyThreadTier records the thread's applied service tier for a turn of the
+// file. An explicit turn_context tier outranks it; two different applied
+// tiers within one turn leave the turn's mode unknown.
+func (s *Scanner) applyThreadTier(ctx context.Context, home string, cursor *store.FileCursor, turn string) error {
+	if cursor.ServiceTier == "" || turn == "" || cursor.SessionID == "" {
 		return nil
 	}
-	start := int64(0)
+	key := turn + "\x00" + cursor.ServiceTier
+	if s.lastTurnMode == key {
+		return nil
+	}
+	if err := s.Store.PutTurnModes(ctx, []store.TurnMode{{Home: home, SessionID: cursor.SessionID, TurnID: turn,
+		Mode: model.ModeFromTier(cursor.ServiceTier, "jsonl_thread_settings")}}); err != nil {
+		return err
+	}
+	s.lastTurnMode = key
+	return nil
+}
+
+// One metadata-only pass also recovers explicit fields ignored by older versions.
+// The existing fork inspector supplies the physical child boundary. It reports
+// whether it read the file, leaving the tier applied at the cursor's offset.
+func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cursor *store.FileCursor) (bool, error) {
+	if cursor.Offset <= 0 || s.Store.ModeFileChecked(ctx, path) {
+		return false, nil
+	}
+	start, tier := int64(0), ""
 	if cursor.ForkedFromID != "" {
 		inspection, err := s.inspectRollout(ctx, path)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if inspection.ReplayOffset <= 0 {
-			return nil
+			return false, nil
 		}
 		start = inspection.ReplayOffset
+		tier, _ = inspection.settingsBefore(start)
 	}
 	f, err := openRolloutAt(path, start)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer f.Close()
 	reader := bufio.NewReaderSize(io.LimitReader(f, cursor.Offset-start), 64<<10)
 	items := []store.TurnMode{}
+	turn, last := "", ""
+	add := func(turn, tier, source string) {
+		if turn == "" || tier == "" || last == turn+"\x00"+tier+"\x00"+source {
+			return
+		}
+		last = turn + "\x00" + tier + "\x00" + source
+		items = append(items, store.TurnMode{Home: home, SessionID: cursor.SessionID, TurnID: turn, Mode: model.ModeFromTier(tier, source)})
+	}
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		record, n, complete, large, err := readSelectiveRecord(reader, s.MaxRelevantRecord)
 		if err != nil && !errors.Is(err, io.EOF) {
-			return err
+			return false, err
 		}
 		if n == 0 {
 			break
@@ -54,29 +83,59 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 			continue
 		}
 		var env envelope
-		if json.Unmarshal(record, &env) != nil || env.Type != "turn_context" {
+		if json.Unmarshal(record, &env) != nil {
 			continue
 		}
-		var p turnContextPayload
-		if json.Unmarshal(env.Payload, &p) != nil || p.TurnID == "" {
+		switch env.Type {
+		case "turn_context":
+			var p turnContextPayload
+			if json.Unmarshal(env.Payload, &p) != nil || p.TurnID == "" {
+				continue
+			}
+			turn = p.TurnID
+			var explicit string
+			if len(p.ServiceTier) > 0 && string(p.ServiceTier) != "null" && json.Unmarshal(p.ServiceTier, &explicit) == nil {
+				add(turn, explicit, "jsonl_turn_context")
+			}
+		case "token_usage_record":
+			var r responseUsageRecord
+			if json.Unmarshal(env.Payload, &r) != nil || r.TurnID == "" ||
+				(r.ThreadID != "" && r.ThreadID != cursor.SessionID) {
+				continue
+			}
+			turn = r.TurnID
+		case "event_msg":
+			var e eventPayload
+			if json.Unmarshal(env.Payload, &e) != nil {
+				continue
+			}
+			switch e.Type {
+			case "thread_settings_applied":
+				if e.appliesTo(cursor.SessionID) {
+					tier = e.ThreadSettings.tier()
+				}
+				continue
+			case "task_started", "token_count":
+				turn = firstNonEmpty(e.TurnID, turn)
+			default:
+				continue
+			}
+		default:
 			continue
 		}
-		var tier string
-		if len(p.ServiceTier) == 0 || string(p.ServiceTier) == "null" || json.Unmarshal(p.ServiceTier, &tier) != nil {
-			continue
-		}
-		items = append(items, store.TurnMode{Home: home, SessionID: cursor.SessionID, TurnID: p.TurnID, Mode: model.ModeFromTier(tier, "jsonl_turn_context")})
+		add(turn, tier, "jsonl_thread_settings")
 		if len(items) >= 128 {
 			if err := s.Store.PutTurnModes(ctx, items); err != nil {
-				return err
+				return false, err
 			}
 			items = nil
 		}
 	}
 	if err := s.Store.PutTurnModes(ctx, items); err != nil {
-		return err
+		return false, err
 	}
-	return s.Store.MarkModeFileChecked(ctx, path)
+	cursor.ServiceTier = tier
+	return true, s.Store.MarkModeFileChecked(ctx, path)
 }
 
 type debugToken struct {

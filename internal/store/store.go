@@ -70,6 +70,15 @@ type FileCursor struct {
 	AgentType     string
 	Segment       int64
 	PrefixHash    string
+	// BoundaryHash identifies the bytes just before Offset, so that a file
+	// cut short and written past its old size is not read from mid-line.
+	BoundaryHash string
+	// ServiceTier is the thread's service tier last applied in this file.
+	ServiceTier string
+	// ContextTurn is the turn whose turn_context set Model; SettingsModel is
+	// the model last applied to the thread, for a turn not yet given one.
+	ContextTurn   string
+	SettingsModel string
 	LastEventID   string
 	Cumulative    model.TokenUsage
 	// InheritedBaseline marks a session-wide cumulative value loaded for a
@@ -869,11 +878,13 @@ func (s *Store) GetCursor(ctx context.Context, path string) (FileCursor, bool, e
 	var cumulative, accounting, rewrite string
 	var inherited int
 	err := s.writer().QueryRowContext(ctx, `SELECT path,codex_home,size,modified_nanos,offset,
-		session_id,forked_from_id,replay_offset,model,turn_id,project_path,source,agent_type,segment,prefix_hash,last_event_id,cumulative_json,accounting_json,inherited_baseline,rewrite_json
+		session_id,forked_from_id,replay_offset,model,turn_id,project_path,source,agent_type,segment,prefix_hash,last_event_id,cumulative_json,accounting_json,inherited_baseline,rewrite_json,boundary_hash,service_tier,
+		context_turn,settings_model
 		FROM file_cursors WHERE path=?`, path).Scan(
 		&out.Path, &out.CodexHome, &out.Size, &out.ModifiedNanos, &out.Offset,
 		&out.SessionID, &out.ForkedFromID, &out.ReplayOffset, &out.Model, &out.TurnID, &out.ProjectPath, &out.Source,
-		&out.AgentType, &out.Segment, &out.PrefixHash, &out.LastEventID, &cumulative, &accounting, &inherited, &rewrite)
+		&out.AgentType, &out.Segment, &out.PrefixHash, &out.LastEventID, &cumulative, &accounting, &inherited, &rewrite,
+		&out.BoundaryHash, &out.ServiceTier, &out.ContextTurn, &out.SettingsModel)
 	out.InheritedBaseline = inherited != 0
 	if errors.Is(err, sql.ErrNoRows) {
 		return FileCursor{Path: path}, false, nil
@@ -884,6 +895,14 @@ func (s *Store) GetCursor(ctx context.Context, path string) (FileCursor, bool, e
 	_ = json.Unmarshal([]byte(cumulative), &out.Cumulative)
 	_ = json.Unmarshal([]byte(accounting), &out.Accounting)
 	_ = json.Unmarshal([]byte(rewrite), &out.Rewrite)
+	// The anchor and the thread state were saved at one offset. An older
+	// version moves the offset without them, so they no longer describe it.
+	at, hash, _ := strings.Cut(out.BoundaryHash, ":")
+	if offset, err := strconv.ParseInt(at, 10, 64); err != nil || offset != out.Offset {
+		out.BoundaryHash, out.ServiceTier, out.ContextTurn, out.SettingsModel = "", "", "", ""
+	} else {
+		out.BoundaryHash = hash
+	}
 	if out.Accounting.LastTurnID == "" {
 		out.Accounting.LastTurnID = out.TurnID
 	}
@@ -891,12 +910,14 @@ func (s *Store) GetCursor(ctx context.Context, path string) (FileCursor, bool, e
 }
 
 func (s *Store) PutCursor(ctx context.Context, in FileCursor) error {
+	anchor := strconv.FormatInt(in.Offset, 10) + ":" + in.BoundaryHash
 	data, _ := json.Marshal(in.Cumulative)
 	accounting, _ := json.Marshal(in.Accounting)
 	rewrite, _ := json.Marshal(in.Rewrite)
 	_, err := s.writer().ExecContext(ctx, `INSERT INTO file_cursors(
 		path,codex_home,size,modified_nanos,offset,session_id,forked_from_id,replay_offset,model,turn_id,project_path,
-		source,agent_type,segment,prefix_hash,last_event_id,cumulative_json,accounting_json,inherited_baseline,rewrite_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		source,agent_type,segment,prefix_hash,last_event_id,cumulative_json,accounting_json,inherited_baseline,rewrite_json,
+		boundary_hash,service_tier,context_turn,settings_model) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(path) DO UPDATE SET codex_home=excluded.codex_home,size=excluded.size,
 		modified_nanos=excluded.modified_nanos,offset=excluded.offset,session_id=excluded.session_id,
 		forked_from_id=excluded.forked_from_id,replay_offset=excluded.replay_offset,
@@ -905,11 +926,14 @@ func (s *Store) PutCursor(ctx context.Context, in FileCursor) error {
 		prefix_hash=excluded.prefix_hash,
 		last_event_id=excluded.last_event_id,
 		cumulative_json=excluded.cumulative_json,accounting_json=excluded.accounting_json,
-		inherited_baseline=excluded.inherited_baseline,rewrite_json=excluded.rewrite_json`,
+		inherited_baseline=excluded.inherited_baseline,rewrite_json=excluded.rewrite_json,
+		boundary_hash=excluded.boundary_hash,service_tier=excluded.service_tier,
+		context_turn=excluded.context_turn,settings_model=excluded.settings_model`,
 		in.Path, in.CodexHome, in.Size, in.ModifiedNanos, in.Offset, in.SessionID,
 		in.ForkedFromID, in.ReplayOffset,
 		in.Model, in.TurnID, in.ProjectPath, in.Source, defaultAgent(in.AgentType),
-		in.Segment, in.PrefixHash, in.LastEventID, string(data), string(accounting), boolInt(in.InheritedBaseline), string(rewrite))
+		in.Segment, in.PrefixHash, in.LastEventID, string(data), string(accounting), boolInt(in.InheritedBaseline), string(rewrite),
+		anchor, in.ServiceTier, in.ContextTurn, in.SettingsModel)
 	return err
 }
 

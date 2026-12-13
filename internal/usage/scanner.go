@@ -44,6 +44,7 @@ type Scanner struct {
 	rolloutHome       string               // the home being scanned
 	rollouts          map[string][]string  // its rollouts by file name
 	lastPlan          string               // the turn plan recorded last, to skip repeats
+	lastTurnMode      string               // the turn and tier recorded last, to skip repeats
 	turnStarts        map[string]time.Time // inner start times of a rewritten rollout's turns
 }
 
@@ -248,8 +249,12 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 		sameTime := isCompressedRollout(info) || cursor.ModifiedNanos == info.ModTime().UnixNano()
 		if cursor.Offset >= info.Size() && cursor.Size == info.Size() &&
 			!pendingForkReplay && sameTime {
-			if err := s.backfillJSONLModes(ctx, home, path, cursor); err != nil {
+			if found, err := s.backfillJSONLModes(ctx, home, path, &cursor); err != nil {
 				return result, err
+			} else if found {
+				if err := s.Store.PutCursor(ctx, cursor); err != nil {
+					return result, err
+				}
 			}
 			if err := s.Store.ClearResolvedFileWarnings(ctx, path); err != nil {
 				return result, err
@@ -278,6 +283,9 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 			if cursor.PrefixHash, err = hashFilePrefix(path, minInt64(info.Size(), 4096)); err != nil {
 				return result, err
 			}
+			if cursor.BoundaryHash, err = hashBoundary(path, cursor.Offset); err != nil {
+				return result, err
+			}
 			if err := s.Store.PutCursor(ctx, cursor); err != nil {
 				return result, err
 			}
@@ -304,6 +312,22 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 					Detail: "檔案已在原有掃描範圍內重寫"}
 			}
 			cursor.PrefixHash = prefix
+			// The rewrite was verified up to the offset; anchor there again.
+			if cursor.BoundaryHash, err = hashBoundary(path, cursor.Offset); err != nil {
+				return result, err
+			}
+		}
+		// A file cut short and then written past its old size passes the size
+		// and prefix checks, yet its old offset can fall inside a new line.
+		if !pendingForkReplay && cursor.Offset > 0 {
+			intact, checkErr := boundaryIntact(path, cursor)
+			if checkErr != nil {
+				return result, checkErr
+			}
+			if !intact {
+				return result, &RebuildRequiredError{Kind: "rollout_rewritten", Path: path,
+					Detail: fmt.Sprintf("已掃描位置 %d 之前的內容已變更（可能是檔案截斷後又寫入）", cursor.Offset)}
+			}
 		}
 		if pendingForkReplay {
 			inspection, inspectErr := s.inspectRollout(ctx, path)
@@ -314,6 +338,7 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 				cursor.Offset = inspection.ReplayOffset
 				cursor.ReplayOffset = inspection.persistedReplayOffset()
 				cursor.Cumulative = inspection.Baseline
+				cursor.ServiceTier, cursor.SettingsModel = inspection.settingsBefore(inspection.ReplayOffset)
 			} else {
 				cursor.Size = info.Size()
 				cursor.ModifiedNanos = info.ModTime().UnixNano()
@@ -359,6 +384,7 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 			cursor.Offset = inspection.ReplayOffset
 			cursor.ReplayOffset = inspection.persistedReplayOffset()
 			cursor.Cumulative = inspection.Baseline
+			cursor.ServiceTier, cursor.SettingsModel = inspection.settingsBefore(inspection.ReplayOffset)
 		} else if inspection.ForkedFromID != "" {
 			// A fork is written in stages. Do not expose its copied parent
 			// prefix as child usage while the parent boundary is incomplete.
@@ -375,7 +401,7 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 		}
 	}
 	if exists {
-		if err := s.backfillJSONLModes(ctx, home, path, cursor); err != nil {
+		if _, err := s.backfillJSONLModes(ctx, home, path, &cursor); err != nil {
 			return result, err
 		}
 	}
@@ -451,6 +477,9 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 	if err != nil {
 		return result, err
 	}
+	if cursor.BoundaryHash, err = hashBoundary(path, committedOffset); err != nil {
+		return result, err
+	}
 	if err := s.Store.PutCursor(ctx, cursor); err != nil {
 		return result, err
 	}
@@ -505,14 +534,36 @@ type turnContextPayload struct {
 
 type eventPayload struct {
 	Type           string          `json:"type"`
+	ThreadID       string          `json:"thread_id"`
 	TurnID         string          `json:"turn_id"`
 	Info           json.RawMessage `json:"info"`
 	RateLimits     json.RawMessage `json:"rate_limits"`
 	StartedAt      int64           `json:"started_at"`
 	CompletedAt    int64           `json:"completed_at"`
-	ThreadSettings *struct {
-		Model string `json:"model"`
-	} `json:"thread_settings"`
+	ThreadSettings *threadSettings `json:"thread_settings"`
+}
+
+// threadSettings is the thread state newer Codex applies before a turn. It,
+// not turn_context, carries the service tier there.
+type threadSettings struct {
+	Model       string          `json:"model"`
+	ServiceTier json.RawMessage `json:"service_tier"`
+}
+
+// appliesTo reports whether settings recorded in a file belong to its owner;
+// a fork can carry its parent's records.
+func (p eventPayload) appliesTo(sessionID string) bool {
+	return p.ThreadSettings != nil && (p.ThreadID == "" || sessionID == "" || p.ThreadID == sessionID)
+}
+
+// tier is the applied service tier; a missing or null value says nothing
+// about the mode.
+func (t *threadSettings) tier() string {
+	var tier string
+	if t == nil || len(t.ServiceTier) == 0 || json.Unmarshal(t.ServiceTier, &tier) != nil {
+		return ""
+	}
+	return strings.TrimSpace(tier)
 }
 
 type tokenInfo struct {
@@ -643,6 +694,9 @@ func (s *Scanner) processRecord(
 		}
 		cursor.TurnID = firstNonEmpty(payload.TurnID, cursor.TurnID)
 		cursor.Model = firstNonEmpty(payload.Model, cursor.Model, meta.Model)
+		if payload.TurnID != "" && payload.Model != "" {
+			cursor.ContextTurn = payload.TurnID
+		}
 		cursor.ProjectPath = firstNonEmpty(payload.Cwd, cursor.ProjectPath, meta.ProjectPath)
 		if payload.TurnID != "" && payload.Model != "" {
 			corrected, err := s.Store.ResolveUnknownTurnModel(ctx, cursor.SessionID, payload.TurnID, payload.Model)
@@ -659,7 +713,7 @@ func (s *Scanner) processRecord(
 				}
 			}
 		}
-		return nil
+		return s.applyThreadTier(ctx, home, cursor, payload.TurnID)
 	case "token_usage_record":
 		closeOpening(cursor)
 		return s.processResponse(ctx, env, path, home, meta, cursor, result)
@@ -672,10 +726,21 @@ func (s *Scanner) processRecord(
 		}
 		switch payload.Type {
 		case "task_started", "task_complete":
+			if payload.Type == "task_started" {
+				if err := s.applyThreadTier(ctx, home, cursor, payload.TurnID); err != nil {
+					return err
+				}
+			}
 			return s.observeTurnTime(ctx, payload, cursor, result)
 		case "thread_settings_applied":
-			if cursor.Model == "" && payload.ThreadSettings != nil {
-				cursor.Model = payload.ThreadSettings.Model
+			// A model switch takes effect at the next turn, whose compaction
+			// can write requests before that turn's own turn_context.
+			if payload.appliesTo(cursor.SessionID) {
+				if cursor.Model == "" {
+					cursor.Model = payload.ThreadSettings.Model
+				}
+				cursor.SettingsModel = firstNonEmpty(payload.ThreadSettings.Model, cursor.SettingsModel)
+				cursor.ServiceTier = payload.ThreadSettings.tier()
 			}
 			return nil
 		case "token_count":
@@ -699,6 +764,9 @@ func (s *Scanner) processRecord(
 		trimmed, trimmedID := cursor.Rewrite.Trimmed, cursor.Rewrite.TrimmedID
 		cursor.Rewrite.Trimmed, cursor.Rewrite.TrimmedID = nil, ""
 		cursor.TurnID = firstNonEmpty(payload.TurnID, cursor.TurnID)
+		if err := s.applyThreadTier(ctx, home, cursor, cursor.TurnID); err != nil {
+			return err
+		}
 		if err := s.recordPlan(ctx, cursor.SessionID, cursor.TurnID, payload.RateLimits); err != nil {
 			return err
 		}
@@ -961,6 +1029,25 @@ type rolloutInspection struct {
 	legacyOffset      int64
 	legacyBaseline    model.TokenUsage
 	modernPrefix      bool
+	// settings are the owner's own thread settings, which a fork can write
+	// before the copied parent history it replays.
+	settings []ownedSettings
+}
+
+type ownedSettings struct {
+	offset      int64
+	tier, model string
+}
+
+// settingsBefore is the owner's service tier and model last applied before
+// offset, where reading a fork's own records begins.
+func (in rolloutInspection) settingsBefore(offset int64) (tier, settingsModel string) {
+	for _, applied := range in.settings {
+		if applied.offset < offset {
+			tier, settingsModel = applied.tier, firstNonEmpty(applied.model, settingsModel)
+		}
+	}
+	return tier, settingsModel
 }
 
 // inspectRollout reads only metadata and token_count records. A fork file owns
@@ -1047,7 +1134,14 @@ func (s *Scanner) inspectRollout(ctx context.Context, path string) (rolloutInspe
 				case "event_msg":
 					if out.OwnerID != "" && out.ForkedFromID != "" {
 						var payload eventPayload
-						if json.Unmarshal(env.Payload, &payload) == nil && payload.Type == "task_started" &&
+						parsed := json.Unmarshal(env.Payload, &payload) == nil
+						// Only settings that name the owner: copied parent records name
+						// the parent.
+						if parsed && payload.Type == "thread_settings_applied" && payload.ThreadSettings != nil &&
+							payload.ThreadID != "" && payload.ThreadID == out.OwnerID {
+							out.settings = append(out.settings, ownedSettings{recordStart, payload.ThreadSettings.tier(), payload.ThreadSettings.Model})
+						}
+						if parsed && payload.Type == "task_started" &&
 							uuidV7AtOrAfter(payload.TurnID, out.OwnerID) {
 							out.ReplayOffset = offset
 							return out, nil
@@ -1241,6 +1335,63 @@ func hashFilePrefix(path string, length int64) (string, error) {
 	}
 	sum := sha256.Sum256(data[:n])
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// boundaryProbe is how many bytes before a cursor's offset identify it.
+const boundaryProbe = 1024
+
+func readBoundary(path string, offset int64) ([]byte, []byte, error) {
+	n := minInt64(offset, boundaryProbe)
+	file, err := openRolloutAt(path, offset-n)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer file.Close()
+	data := make([]byte, n+1)
+	read, err := io.ReadFull(file, data)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, nil, err
+	}
+	if int64(read) < n {
+		return nil, nil, nil
+	}
+	return data[:n], data[n:read], nil
+}
+
+// hashBoundary identifies the bytes that end at offset.
+func hashBoundary(path string, offset int64) (string, error) {
+	if offset <= 0 {
+		return "", nil
+	}
+	before, _, err := readBoundary(path, offset)
+	if err != nil || before == nil {
+		return "", err
+	}
+	sum := sha256.Sum256(before)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// boundaryIntact reports whether a file still holds what was read before the
+// cursor's offset, so that reading on from there starts a line. A cursor saved
+// before the anchor existed is checked by the line boundary alone.
+func boundaryIntact(path string, cursor store.FileCursor) (bool, error) {
+	before, after, err := readBoundary(path, cursor.Offset)
+	if err != nil || before == nil {
+		return false, err
+	}
+	if cursor.BoundaryHash != "" {
+		sum := sha256.Sum256(before)
+		return hex.EncodeToString(sum[:]) == cursor.BoundaryHash, nil
+	}
+	switch before[len(before)-1] {
+	case '\n':
+		return true, nil
+	case '}':
+		// A final line may end without a newline; what follows must then
+		// begin the next line.
+		return len(after) == 0 || after[0] == '\n' || after[0] == '\r' || after[0] == '{', nil
+	}
+	return false, nil
 }
 
 func minInt64(left, right int64) int64 {
