@@ -187,6 +187,12 @@ func Open(directory string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	// Only a Claude early reset starts a window; 1.1.16 and 1.1.17 also took a
+	// start from a limit that briefly left another provider's readings.
+	if _, err := db.ExecContext(ctx, `UPDATE windows SET started_at=0 WHERE provider<>? AND started_at<>0`, Claude); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return &Store{db: db, path: path}, nil
 }
 
@@ -279,11 +285,13 @@ func (s *Store) Observe(ctx context.Context, o Observation) error {
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		// After an early reset the window goes on from where the last one ended.
+		// Only Claude ends a window at an early reset; any other ending is a
+		// limit that left the readings for a while, not a new start.
 		_, err = tx.ExecContext(ctx, `INSERT INTO windows(provider,account,plan,limit_key,label,window_minutes,
 			resets_at,first_seen,last_seen,max_percent,last_percent,started_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,
-			(SELECT COALESCE(MAX(ended_at),0) FROM windows WHERE provider=? AND account=? AND limit_key=? AND resets_at BETWEEN ? AND ?))`,
+			(SELECT COALESCE(MAX(ended_at),0) FROM windows WHERE provider=? AND provider=? AND account=? AND limit_key=? AND resets_at BETWEEN ? AND ?))`,
 			o.Provider, o.Account, o.Plan, o.Key, o.Label, o.WindowMinutes, resets, observed, observed, o.UsedPercent, o.UsedPercent,
-			o.Provider, o.Account, o.Key, resets-tolerance, resets+tolerance)
+			Claude, o.Provider, o.Account, o.Key, resets-tolerance, resets+tolerance)
 	case err == nil:
 		// Readings can arrive out of order during a backfill: the latest
 		// percentage is the one observed last, never simply the last written.
@@ -399,19 +407,20 @@ func (s *Store) Windows(ctx context.Context, provider string, limit int) ([]Wind
 // past its reset stays at 0% while it was part of the account's most recent
 // reading, and goes once a newer reading no longer has it. Accounts removed
 // from the current view are left out until a reading newer than their removal.
-// A limit that reset early starts where the window before it ended: Claude
-// keeps the reset time then, so the window length alone would reach back into
-// usage the reset already cleared.
+// A Claude limit that reset early starts where the window before it ended:
+// Claude keeps the reset time then, so the window length alone would reach back
+// into usage the reset already cleared. Other providers end windows only when a
+// limit leaves the readings, which starts nothing.
 func (s *Store) Latest(ctx context.Context, provider string, now time.Time) ([]Window, error) {
 	tolerance := int64(resetTolerance.Seconds())
 	rows, err := s.db.QueryContext(ctx, `WITH newest AS (SELECT account, MAX(observed_at) AS at FROM latest WHERE provider=? GROUP BY account)
 		SELECT l.provider,l.account,l.plan,l.limit_key,l.label,l.window_minutes,l.resets_at,l.observed_at,l.used_percent,
-			COALESCE((SELECT MAX(MAX(w.started_at,w.ended_at)) FROM windows AS w WHERE w.provider=l.provider AND w.account=l.account
-				AND w.limit_key=l.limit_key AND w.resets_at BETWEEN l.resets_at-? AND l.resets_at+?),0)
+			COALESCE((SELECT MAX(MAX(w.started_at,w.ended_at)) FROM windows AS w WHERE w.provider=? AND w.provider=l.provider
+				AND w.account=l.account AND w.limit_key=l.limit_key AND w.resets_at BETWEEN l.resets_at-? AND l.resets_at+?),0)
 		FROM latest AS l JOIN newest AS n ON n.account=l.account
 		WHERE l.provider=? AND (l.resets_at>? OR l.observed_at>=n.at-?) AND NOT EXISTS (SELECT 1 FROM hidden_accounts AS h
 			WHERE h.provider=l.provider AND h.account=l.account AND h.hidden_at>=n.at)
-		ORDER BY l.account, l.resets_at, l.limit_key`, provider, tolerance, tolerance, provider, now.Unix(), tolerance)
+		ORDER BY l.account, l.resets_at, l.limit_key`, provider, Claude, tolerance, tolerance, provider, now.Unix(), tolerance)
 	if err != nil {
 		return nil, err
 	}

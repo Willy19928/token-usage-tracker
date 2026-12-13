@@ -32,6 +32,10 @@ func migrateServiceModes(ctx context.Context, tx *sql.Tx) error {
 		`ALTER TABLE usage_events ADD COLUMN service_mode TEXT NOT NULL DEFAULT 'unknown'`,
 		`ALTER TABLE usage_events ADD COLUMN service_tier TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE usage_events ADD COLUMN mode_source TEXT NOT NULL DEFAULT 'unavailable'`,
+		`ALTER TABLE file_cursors ADD COLUMN service_tier TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE file_cursors ADD COLUMN boundary_hash TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE file_cursors ADD COLUMN context_turn TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE file_cursors ADD COLUMN settings_model TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 			return err
@@ -51,8 +55,26 @@ func migrateServiceModes(ctx context.Context, tx *sql.Tx) error {
 			return err
 		}
 	}
+	// Newer Codex writes the service tier only in thread settings, which
+	// earlier passes ignored: read every rollout's modes once more.
+	var version string
+	err := tx.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='mode_backfill_version'`).Scan(&version)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if version != modeBackfillVersion {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM mode_file_backfills`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('mode_backfill_version',?)
+			ON CONFLICT(key) DO UPDATE SET value=excluded.value`, modeBackfillVersion); err != nil {
+			return err
+		}
+	}
 	return nil
 }
+
+const modeBackfillVersion = "2"
 
 func (s *Store) ModeFileChecked(ctx context.Context, path string) bool {
 	var count int
@@ -88,6 +110,9 @@ func (s *Store) ModeForTurn(ctx context.Context, home, session, turn string) (mo
 
 func modeRank(source string) int {
 	if strings.HasPrefix(source, "jsonl_turn_context") {
+		return 3
+	}
+	if strings.HasPrefix(source, "jsonl_thread_settings") {
 		return 2
 	}
 	if strings.HasPrefix(source, "diagnostic_turn_input") {
