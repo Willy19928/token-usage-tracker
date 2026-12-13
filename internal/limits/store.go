@@ -282,6 +282,18 @@ func (s *Store) Observe(ctx context.Context, o Observation) error {
 	err = tx.QueryRowContext(ctx, `SELECT id FROM windows WHERE provider=? AND account=? AND limit_key=?
 		AND resets_at BETWEEN ? AND ? AND ended_at=0 ORDER BY ABS(resets_at-?) LIMIT 1`,
 		o.Provider, o.Account, o.Key, resets-tolerance, resets+tolerance, resets).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) && o.Provider != Claude {
+		// Only Claude ends a window at an early reset. Any other window that
+		// ended was a limit that left the readings for a while; back with the
+		// same reset, it is the same window going on.
+		var ended int64
+		err = tx.QueryRowContext(ctx, `SELECT id,ended_at FROM windows WHERE provider=? AND account=? AND limit_key=?
+			AND resets_at BETWEEN ? AND ? ORDER BY ended_at DESC, ABS(resets_at-?) LIMIT 1`,
+			o.Provider, o.Account, o.Key, resets-tolerance, resets+tolerance, resets).Scan(&id, &ended)
+		if err == nil && observed > ended {
+			_, err = tx.ExecContext(ctx, `UPDATE windows SET ended_at=0 WHERE id=?`, id)
+		}
+	}
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		// After an early reset the window goes on from where the last one ended.

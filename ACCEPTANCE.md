@@ -1,5 +1,15 @@
 # 驗收紀錄
 
+## v1.1.19（2026-12-13）
+
+- Codex：新開的 guardian 會接續前一個 guardian 的壓縮上下文：rollout 開頭的 `compacted` 帶著前任 thread 的 `latest_token_usage_record`，接著的 `token_count` 重放前任的整段累計。那段用量已在前任自己的 rollout 計入，過去會被當成新 guardian 的用量再計一次（且 Fast 模式為未知）。現在開頭的 `compacted` 屬於其他 thread 時，把它的 `thread_token_usage` 當作繼承起點，不入帳，也不再把檔案當成改寫過的 rollout；之後不論寫的是請求紀錄、只有 `token_count`、有沒有重放、計數有沒有重新開始，都只計新 guardian 自己的用量。
+- Codex：升級後第一次掃描會把每個 rollout 重讀一次，刪除舊版這樣重複計入的那一筆：只刪 ID 與各類 token 完全吻合的舊式事件，不動該對話自己的請求紀錄；原始檔已不在磁碟上的不會刪。
+- Codex：補 Fast 模式時，沒有用量的 `token_count`（`info` 為 null 或累計為零）不再把當下的 tier 套到前一個回合，與即時掃描一致；過去可能因此讓切換 tier 前的回合被標成錯的模式或衝突。重讀時這些由設定推得的模式會重算，`turn_context` 明確寫的與診斷日誌推得的不受影響。
+- Codex：1.1.18 之後沒再寫入的 rollout 也會補上讀取位置前的指紋，以及最後的 `turn_context` 回合與 `thread_settings_applied` 模型；過去要等檔案再變長才有。切換模型後下一回合開頭沒寫模型的壓縮請求，在 `turn_context` 回合未知時改以前一個回合判斷是否已進入新回合；同一回合中途切換仍屬原模型。
+- 額度：非 Claude 的配額暫時從回應消失、在同一重置週期內又出現時，接續原本那一期，不再多出一筆重疊的歷史週期；比它最後出現時間更早的延遲讀數不會讓它重新開啟。
+- 資料庫不需要重建。
+- `go test ./...`、`go vet ./...`、`gofmt -l .` 通過；darwin（arm64、amd64）、linux、windows 皆可編譯。
+
 ## v1.1.18（2026-12-13）
 
 - Codex：新版 Codex 不再把 `service_tier` 寫在 `turn_context`，改寫在 `event_msg` 的 `thread_settings_applied`。過去讀不到它，所有用量的 Fast 模式都是未知，Fast 加權計價因此沒有任何 Fast 金額。現在讀取這筆設定，套用到之後出現的回合（`task_started`、`token_usage_record`、`turn_context`、`token_count`），跨次掃描沿用；分支檔案只採用屬於自己對話串的設定，寫在父對話歷史重放之前的自身設定也會採用。對話第一個回合結束前還沒有任何設定紀錄時，該回合仍為未知。`turn_context` 明確寫出的 tier 仍然優先；同一回合內切換過 Fast 時，該回合標為未知，不猜測。

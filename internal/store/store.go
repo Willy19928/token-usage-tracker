@@ -628,6 +628,17 @@ func (s *Store) InsertEvent(ctx context.Context, event model.UsageEvent, originP
 	return n > 0, nil
 }
 
+// DeleteCopiedEvent removes a session's legacy event that holds exactly
+// another thread's counter, copied into the session's opening.
+func (s *Store) DeleteCopiedEvent(ctx context.Context, id, session string, usage model.TokenUsage) error {
+	u := usage.Compatible()
+	_, err := s.writer().ExecContext(ctx, `DELETE FROM usage_events WHERE id=? AND id LIKE 'jsonl:%' AND session_id=?
+		AND input_tokens=? AND cached_input_tokens=? AND cache_write_input_tokens=? AND output_tokens=?
+		AND reasoning_output_tokens=? AND total_tokens=?`,
+		id, session, u.Input, u.CachedInput, u.CacheWriteInput, u.Output, u.ReasoningOutput, u.Total)
+	return err
+}
+
 type classificationCorrectionRow struct {
 	id     string
 	before model.TokenUsage

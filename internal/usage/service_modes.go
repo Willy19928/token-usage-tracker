@@ -34,14 +34,18 @@ func (s *Scanner) applyThreadTier(ctx context.Context, home string, cursor *stor
 	return nil
 }
 
-// One metadata-only pass also recovers explicit fields ignored by older versions.
-// The existing fork inspector supplies the physical child boundary. It reports
-// whether it read the file, leaving the tier applied at the cursor's offset.
+// backfillJSONLModes reads a file counted by an earlier version once, up to its
+// offset, and recovers what that version did not keep: the turns' service
+// modes, the thread state at the offset, and the anchor there. It also removes
+// the copy of another thread's counter that versions before 1.1.19 counted for
+// a thread opening on that thread's compacted context. The existing fork
+// inspector supplies the physical child boundary. It reports whether it read
+// the file.
 func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cursor *store.FileCursor) (bool, error) {
 	if cursor.Offset <= 0 || s.Store.ModeFileChecked(ctx, path) {
 		return false, nil
 	}
-	start, tier := int64(0), ""
+	start, tier, settingsModel := int64(0), "", ""
 	if cursor.ForkedFromID != "" {
 		inspection, err := s.inspectRollout(ctx, path)
 		if err != nil {
@@ -51,7 +55,7 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 			return false, nil
 		}
 		start = inspection.ReplayOffset
-		tier, _ = inspection.settingsBefore(start)
+		tier, settingsModel = inspection.settingsBefore(start)
 	}
 	f, err := openRolloutAt(path, start)
 	if err != nil {
@@ -59,15 +63,24 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 	}
 	defer f.Close()
 	reader := bufio.NewReaderSize(io.LimitReader(f, cursor.Offset-start), 64<<10)
-	items := []store.TurnMode{}
-	turn, last := "", ""
+	var items []store.TurnMode
+	turns := map[string]bool{}
+	// turn follows the live scan's turn; contextTurn its last turn_context.
+	turn, contextTurn, last := "", "", ""
 	add := func(turn, tier, source string) {
-		if turn == "" || tier == "" || last == turn+"\x00"+tier+"\x00"+source {
+		if turn == "" {
+			return
+		}
+		turns[turn] = true
+		if tier == "" || last == turn+"\x00"+tier+"\x00"+source {
 			return
 		}
 		last = turn + "\x00" + tier + "\x00" + source
 		items = append(items, store.TurnMode{Home: home, SessionID: cursor.SessionID, TurnID: turn, Mode: model.ModeFromTier(tier, source)})
 	}
+	opening := start == 0
+	var inherited *model.TokenUsage
+	copies := map[string]model.TokenUsage{}
 	for {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -89,21 +102,39 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 		switch env.Type {
 		case "turn_context":
 			var p turnContextPayload
-			if json.Unmarshal(env.Payload, &p) != nil || p.TurnID == "" {
+			if json.Unmarshal(env.Payload, &p) != nil {
 				continue
 			}
-			turn = p.TurnID
+			turn = firstNonEmpty(p.TurnID, turn)
+			if p.TurnID == "" {
+				continue
+			}
+			if p.Model != "" {
+				contextTurn = p.TurnID
+			}
 			var explicit string
 			if len(p.ServiceTier) > 0 && string(p.ServiceTier) != "null" && json.Unmarshal(p.ServiceTier, &explicit) == nil {
-				add(turn, explicit, "jsonl_turn_context")
+				add(p.TurnID, explicit, "jsonl_turn_context")
 			}
+			add(p.TurnID, tier, "jsonl_thread_settings")
+		case "compacted":
+			var p compactedPayload
+			if json.Unmarshal(env.Payload, &p) != nil {
+				continue
+			}
+			if base, ok := p.Record.inheritedBase(); ok && opening && p.Record.foreignTo(cursor.SessionID) {
+				inherited = &base
+			}
+			opening = false
 		case "token_usage_record":
+			opening = false
 			var r responseUsageRecord
 			if json.Unmarshal(env.Payload, &r) != nil || r.TurnID == "" ||
 				(r.ThreadID != "" && r.ThreadID != cursor.SessionID) {
 				continue
 			}
 			turn = r.TurnID
+			add(turn, tier, "jsonl_thread_settings")
 		case "event_msg":
 			var e eventPayload
 			if json.Unmarshal(env.Payload, &e) != nil {
@@ -113,29 +144,47 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 			case "thread_settings_applied":
 				if e.appliesTo(cursor.SessionID) {
 					tier = e.ThreadSettings.tier()
+					settingsModel = firstNonEmpty(e.ThreadSettings.Model, settingsModel)
 				}
-				continue
-			case "task_started", "token_count":
+			case "task_started":
+				add(e.TurnID, tier, "jsonl_thread_settings")
+			case "token_count":
+				// As in the live scan, a count without usage belongs to no turn.
+				total, ok := countedTotal(e.Info)
+				if !ok {
+					continue
+				}
+				opening = false
 				turn = firstNonEmpty(e.TurnID, turn)
-			default:
-				continue
+				add(turn, tier, "jsonl_thread_settings")
+				if inherited != nil && total.Equal(*inherited) {
+					copies[scopedEventID(cursor.SessionID, &store.FileCursor{TurnID: turn}, total)] = total
+				}
+				inherited = nil
 			}
-		default:
-			continue
-		}
-		add(turn, tier, "jsonl_thread_settings")
-		if len(items) >= 128 {
-			if err := s.Store.PutTurnModes(ctx, items); err != nil {
-				return false, err
-			}
-			items = nil
 		}
 	}
-	if err := s.Store.PutTurnModes(ctx, items); err != nil {
+	if err := s.Store.ReplaceThreadSettingsModes(ctx, home, cursor.SessionID, turns, items); err != nil {
 		return false, err
 	}
-	cursor.ServiceTier = tier
+	s.lastTurnMode = ""
+	for id, usage := range copies {
+		if err := s.Store.DeleteCopiedEvent(ctx, id, cursor.SessionID, usage); err != nil {
+			return false, err
+		}
+	}
+	cursor.ServiceTier, cursor.SettingsModel, cursor.ContextTurn = tier, settingsModel, contextTurn
 	return true, s.Store.MarkModeFileChecked(ctx, path)
+}
+
+// countedTotal is a token_count's cumulative usage when it reports any.
+func countedTotal(raw json.RawMessage) (model.TokenUsage, bool) {
+	var info *tokenInfo
+	if json.Unmarshal(raw, &info) != nil || info == nil {
+		return model.TokenUsage{}, false
+	}
+	total := info.Total.usage()
+	return total, !total.IsZero() && total.NonNegative()
 }
 
 type debugToken struct {

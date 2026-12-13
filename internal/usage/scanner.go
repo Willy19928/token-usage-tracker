@@ -249,9 +249,25 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 		sameTime := isCompressedRollout(info) || cursor.ModifiedNanos == info.ModTime().UnixNano()
 		if cursor.Offset >= info.Size() && cursor.Size == info.Size() &&
 			!pendingForkReplay && sameTime {
-			if found, err := s.backfillJSONLModes(ctx, home, path, &cursor); err != nil {
+			found, err := s.backfillJSONLModes(ctx, home, path, &cursor)
+			if err != nil {
 				return result, err
-			} else if found {
+			}
+			// An offset an older version left has no anchor yet; set one while
+			// the line boundary there still holds.
+			if cursor.BoundaryHash == "" && cursor.Offset > 0 {
+				intact, err := boundaryIntact(path, cursor)
+				if err != nil {
+					return result, err
+				}
+				if intact {
+					if cursor.BoundaryHash, err = hashBoundary(path, cursor.Offset); err != nil {
+						return result, err
+					}
+					found = true
+				}
+			}
+			if found {
 				if err := s.Store.PutCursor(ctx, cursor); err != nil {
 					return result, err
 				}

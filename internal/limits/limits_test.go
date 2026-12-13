@@ -357,7 +357,9 @@ func TestWindowsEndAtEarlyResets(t *testing.T) {
 
 // An Antigravity limit that leaves the readings for a while and comes back in
 // the same cycle did not reset: it still starts a full window before its reset.
-func TestAntigravityLimitBackFromRetirementKeepsItsStart(t *testing.T) {
+// An Antigravity limit that leaves the readings for a poll and comes back with
+// the same reset is the same window going on: no second window, no early start.
+func TestAntigravityLimitBackFromRetirementGoesOn(t *testing.T) {
 	dir := t.TempDir()
 	st, err := Open(dir)
 	if err != nil {
@@ -400,9 +402,24 @@ func TestAntigravityLimitBackFromRetirementKeepsItsStart(t *testing.T) {
 		}
 		return out
 	}
-	if got := startedAt(); len(got) != 2 || got[0] != 0 || got[1] != 0 {
-		t.Fatalf("window started_at = %v, want both 0", got)
+	if got := startedAt(); len(got) != 1 || got[0] != 0 {
+		t.Fatalf("window started_at = %v, want one window from 0", got)
 	}
+	var ended int64
+	var maxPercent, lastPercent float64
+	if err := st.db.QueryRowContext(ctx, `SELECT ended_at,max_percent,last_percent FROM windows WHERE provider=?`, Antigravity).
+		Scan(&ended, &maxPercent, &lastPercent); err != nil || ended != 0 || maxPercent != 30 || lastPercent != 30 {
+		t.Fatalf("window ended=%d max=%v last=%v, %v; want open at 30", ended, maxPercent, lastPercent, err)
+	}
+	// A late reading from before a retirement does not reopen the window.
+	if err := st.retireLimits(ctx, Antigravity, "a", map[string]bool{}); err != nil {
+		t.Fatal(err)
+	}
+	observe(start.Add(90*time.Minute), 25)
+	if err := st.db.QueryRowContext(ctx, `SELECT ended_at FROM windows WHERE provider=?`, Antigravity).Scan(&ended); err != nil || ended == 0 {
+		t.Fatalf("window ended=%d, %v; want still ended", ended, err)
+	}
+	observe(start.Add(3*time.Hour), 40)
 	// A start taken from a retirement before this fix is dropped on open.
 	if _, err := st.db.ExecContext(ctx, `UPDATE windows SET started_at=? WHERE provider=? AND ended_at=0`,
 		start.Add(time.Hour).Unix(), Antigravity); err != nil {
@@ -412,8 +429,8 @@ func TestAntigravityLimitBackFromRetirementKeepsItsStart(t *testing.T) {
 	if st, err = Open(dir); err != nil {
 		t.Fatal(err)
 	}
-	if got := startedAt(); len(got) != 2 || got[0] != 0 || got[1] != 0 {
-		t.Fatalf("window started_at after reopen = %v, want both 0", got)
+	if got := startedAt(); len(got) != 1 || got[0] != 0 {
+		t.Fatalf("window started_at after reopen = %v, want 0", got)
 	}
 }
 
