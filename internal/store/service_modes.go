@@ -74,7 +74,10 @@ func migrateServiceModes(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-const modeBackfillVersion = "2"
+// Version 3 reads every rollout again to drop modes that version 2 gave a turn
+// from a token count without usage, to keep the thread state at each offset,
+// and to remove another thread's counter copied into a thread's opening.
+const modeBackfillVersion = "3"
 
 func (s *Store) ModeFileChecked(ctx context.Context, path string) bool {
 	var count int
@@ -119,6 +122,38 @@ func modeRank(source string) int {
 		return 1
 	}
 	return 0
+}
+
+// ReplaceThreadSettingsModes sets the modes a file's thread settings give its
+// turns afresh: the turns it names lose the modes thread settings gave them
+// before, then take items. Explicit and diagnostic modes stay.
+func (s *Store) ReplaceThreadSettingsModes(ctx context.Context, home, session string, turns map[string]bool, items []TurnMode) error {
+	if session != "" && len(turns) > 0 {
+		tx, commit, rollback, err := s.beginWrite(ctx)
+		if err != nil {
+			return err
+		}
+		defer rollback()
+		key := modeHomeKey(home)
+		homeExpr := "codex_home"
+		if runtime.GOOS == "windows" {
+			homeExpr = "lower(codex_home)"
+		}
+		for turn := range turns {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM turn_service_modes WHERE codex_home=? AND session_id=? AND turn_id=?
+				AND mode_source LIKE 'jsonl\_thread\_settings%' ESCAPE '\'`, key, session, turn); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE usage_events SET service_mode='unknown',service_tier='',mode_source='unavailable'
+				WHERE session_id=? AND turn_id=? AND `+homeExpr+`=? AND mode_source LIKE 'jsonl\_thread\_settings%' ESCAPE '\'`, session, turn, key); err != nil {
+				return err
+			}
+		}
+		if err := commit(); err != nil {
+			return err
+		}
+	}
+	return s.PutTurnModes(ctx, items)
 }
 
 // Metadata-only transaction: no token, ownership, timestamp or dedupe fields change.

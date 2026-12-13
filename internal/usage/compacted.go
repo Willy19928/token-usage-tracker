@@ -213,6 +213,20 @@ type compactedPayload struct {
 	} `json:"resume_metadata"`
 }
 
+// foreignTo reports whether the record names a thread other than the file's.
+func (r *responseUsageRecord) foreignTo(sessionID string) bool {
+	return r != nil && r.ThreadID != "" && sessionID != "" && r.ThreadID != sessionID
+}
+
+// inheritedBase is the thread counter a compacted record carries over.
+func (r *responseUsageRecord) inheritedBase() (model.TokenUsage, bool) {
+	if r == nil {
+		return model.TokenUsage{}, false
+	}
+	base := r.ThreadUsage.usage()
+	return base, validTokenUsage(base) && !base.IsZero()
+}
+
 func (p compactedPayload) previousModel() string {
 	if p.ResumeMetadata == nil || p.ResumeMetadata.PreviousTurnSettings == nil {
 		return ""
@@ -230,7 +244,9 @@ func (s *Scanner) processCompacted(ctx context.Context, env envelope, path, home
 		return &recordError{err}
 	}
 	opening := cursor.Rewrite.Opening
-	if opening && payload.WindowNumber > 1 {
+	record := payload.Record
+	foreign := record.foreignTo(cursor.SessionID)
+	if opening && payload.WindowNumber > 1 && !foreign {
 		cursor.Rewrite.Rewritten = true
 	}
 	closeOpening(cursor)
@@ -238,7 +254,15 @@ func (s *Scanner) processCompacted(ctx context.Context, env envelope, path, home
 		// The rewrite puts this record before the turn's own settings.
 		cursor.Model = payload.previousModel()
 	}
-	record := payload.Record
+	if foreign {
+		// A thread that opens on another thread's compacted context (a new
+		// guardian takes over its predecessor's) first repeats that thread's
+		// counter, which the other thread's own rollout counted.
+		if base, ok := record.inheritedBase(); ok && opening && cursor.Cumulative.IsZero() {
+			cursor.Cumulative, cursor.InheritedBaseline = base, true
+		}
+		return nil
+	}
 	if record == nil || record.ResponseID == "" {
 		return nil
 	}
