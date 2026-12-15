@@ -24,6 +24,9 @@ type RolloutRewrite struct {
 	// first token count, and TrimmedID the compaction's response.
 	Trimmed   *model.TokenUsage `json:"trimmed,omitempty"`
 	TrimmedID string            `json:"trimmed_id,omitempty"`
+	// Inherited is the thread counter of another thread whose compacted
+	// context this file opened on: the thread's own counter starts from it.
+	Inherited *model.TokenUsage `json:"inherited,omitempty"`
 }
 
 func migrateRewrites(ctx context.Context, tx *sql.Tx) error {

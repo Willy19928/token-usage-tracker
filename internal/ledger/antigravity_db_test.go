@@ -326,3 +326,49 @@ func TestAntigravityCountsEveryCLITurn(t *testing.T) {
 		t.Fatalf("last turn = %+v", e)
 	}
 }
+
+// A conversation branched or copied from another repeats its responses under
+// a new conversation id: each response counts once, in the conversation that
+// started first, while each conversation's own responses still count.
+func TestAntigravityCountsACopiedResponseOnce(t *testing.T) {
+	ctx := context.Background()
+	p, err := OpenAntigravity(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	put := func(id, session, response, at string, total int64) {
+		t.Helper()
+		payload := `{"line":1,"timestamp":"` + at + `","model":"claude-opus-5-5","precision":"exact","tokenSource":"usage",` +
+			`"totals":{"input_tokens":` + strconv.FormatInt(total, 10) + `,"total_tokens":` + strconv.FormatInt(total, 10) + `},"session":"` + session + `"`
+		if response != "" {
+			payload += `,"responseId":"` + response + `"`
+		}
+		if _, err := p.ledger.db.ExecContext(ctx, `INSERT INTO records(id,payload) VALUES(?,?)`, id, payload+"}"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The copy starts with the original's history, then goes its own way.
+	put("o1", "original", "resp-1", "2026-11-01T10:00:00Z", 100)
+	put("o2", "original", "resp-2", "2026-11-01T10:05:00Z", 200)
+	put("c1", "copy", "resp-1", "2026-11-01T10:00:00Z", 100)
+	put("c2", "copy", "resp-2", "2026-11-01T10:05:00Z", 200)
+	put("c3", "copy", "resp-3", "2026-11-01T11:00:00Z", 30)
+	// Steps without a response id are never merged.
+	put("o3", "original", "", "2026-11-01T10:10:00Z", 4)
+	put("c4", "copy", "", "2026-11-01T10:10:00Z", 4)
+	// A later conversation's copy of an earlier one's response counts there.
+	put("e1", "earlier", "resp-4", "2026-10-31T09:00:00Z", 5000)
+	put("l1", "later", "resp-4", "2026-10-31T09:00:00Z", 5000)
+	put("l0", "later", "resp-5", "2026-10-30T09:00:00Z", 1)
+	if err := p.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	bySession := map[string]int64{}
+	for _, e := range p.Entries() {
+		bySession[e.Session] += e.Usage.Total
+	}
+	if bySession["original"] != 304 || bySession["copy"] != 34 || bySession["earlier"] != 0 || bySession["later"] != 5001 {
+		t.Fatalf("totals by session = %v", bySession)
+	}
+}

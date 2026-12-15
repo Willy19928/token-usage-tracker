@@ -70,6 +70,12 @@ func (s *Scanner) processResponse(ctx context.Context, env envelope, path, home 
 				if queryErr != nil {
 					return queryErr
 				}
+				// A thread that opened on another thread's compacted context
+				// counts on from that thread's counter, which it never used.
+				if inherited := cursor.Rewrite.Inherited; inherited != nil &&
+					(!threadTotal.MonotonicFrom(accounted) || !threadTotal.Sub(accounted).Equal(u)) {
+					accounted = accounted.Add(*inherited)
+				}
 			}
 			// Accept a reset only when every category at the independent
 			// thread boundary proves exactly this request's contribution.

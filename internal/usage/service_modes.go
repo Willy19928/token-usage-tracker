@@ -46,6 +46,9 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 		return false, nil
 	}
 	start, tier, settingsModel := int64(0), "", ""
+	// A turn that goes on from the session's earlier file keeps the tier
+	// that file applied to it until this one applies another.
+	carryTurn, carryTier := "", ""
 	if cursor.ForkedFromID != "" {
 		inspection, err := s.inspectRollout(ctx, path)
 		if err != nil {
@@ -56,6 +59,11 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 		}
 		start = inspection.ReplayOffset
 		tier, settingsModel = inspection.settingsBefore(start)
+	} else {
+		var err error
+		if carryTurn, carryTier, err = s.Store.SessionFileBefore(ctx, cursor.SessionID, path); err != nil {
+			return false, err
+		}
 	}
 	f, err := openRolloutAt(path, start)
 	if err != nil {
@@ -72,6 +80,9 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 			return
 		}
 		turns[turn] = true
+		if tier == "" && turn == carryTurn && source == "jsonl_thread_settings" {
+			tier = carryTier
+		}
 		if tier == "" || last == turn+"\x00"+tier+"\x00"+source {
 			return
 		}
@@ -124,6 +135,9 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 			}
 			if base, ok := p.Record.inheritedBase(); ok && opening && p.Record.foreignTo(cursor.SessionID) {
 				inherited = &base
+				// Versions before 1.1.19 marked this opening a rewrite of the
+				// file's own thread; keep the inherited counter instead.
+				cursor.Rewrite = store.RolloutRewrite{Inherited: &base}
 			}
 			opening = false
 		case "token_usage_record":

@@ -1347,7 +1347,16 @@ func loadAntigravity(ctx context.Context, db *ledgerDB) ([]Entry, error) {
 		return nil, err
 	}
 	overrides := db.overrides(ctx)
-	out := make([]Entry, 0, len(rows))
+	type loaded struct {
+		id string
+		r  AntigravityRecord
+		at time.Time
+	}
+	records := make([]loaded, 0, len(rows))
+	first := map[string]time.Time{}
+	// Rows come in the order they were recorded: an original conversation is
+	// recorded no later than a copy of it.
+	recorded := map[string]int{}
 	for _, row := range rows {
 		var r AntigravityRecord
 		if err := jsonUnmarshal(row.Payload, &r); err != nil {
@@ -1357,9 +1366,38 @@ func loadAntigravity(ctx context.Context, db *ledgerDB) ([]Entry, error) {
 		if !ok {
 			continue
 		}
+		records = append(records, loaded{row.ID, r, at})
+		if _, seen := recorded[r.Session]; !seen {
+			recorded[r.Session] = len(recorded)
+		}
+		if f, seen := first[r.Session]; !seen || at.Before(f) {
+			first[r.Session] = at
+		}
+	}
+	// A conversation branched or copied from another one repeats its steps
+	// under a new conversation: the same response then appears in both, and
+	// counts once, in the conversation that started first, or with the same
+	// start, the one recorded first.
+	owner := map[string]string{}
+	for _, l := range records {
+		if l.r.ResponseID == nil || *l.r.ResponseID == "" {
+			continue
+		}
+		id := *l.r.ResponseID
+		if current, seen := owner[id]; !seen || first[l.r.Session].Before(first[current]) ||
+			(first[l.r.Session].Equal(first[current]) && recorded[l.r.Session] < recorded[current]) {
+			owner[id] = l.r.Session
+		}
+	}
+	out := make([]Entry, 0, len(records))
+	for _, l := range records {
+		r, at := l.r, l.at
+		if r.ResponseID != nil && *r.ResponseID != "" && owner[*r.ResponseID] != r.Session {
+			continue
+		}
 		t := r.Totals
 		out = append(out, Entry{
-			ID: "antigravity:" + row.ID, Session: r.Session, Timestamp: at, Model: canonicalModel(r.Model), Mode: model.ModeStandard,
+			ID: "antigravity:" + l.id, Session: r.Session, Timestamp: at, Model: canonicalModel(r.Model), Mode: model.ModeStandard,
 			Precision: r.Precision, TokenSource: r.TokenSource,
 			Usage: model.TokenUsage{
 				Input: t.Input + t.Cached + t.CacheCreation, CachedInput: t.Cached, CacheWriteInput: t.CacheCreation,

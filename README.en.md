@@ -272,7 +272,7 @@ or with `/login` inside Claude Code. The Claude desktop app has its own separate
 - Account names are only known from the moment tracking started. Earlier Codex readings are still split into separate accounts by plan and weekly reset and shown as "Unidentified" accounts named after their plan, never under "current"; once that account uses the same window again, those readings move to it automatically.
 - If you switch Codex accounts while the service is not running, readings from that gap go to the last account seen.
 - Antigravity is recorded only while it is running; nothing is recorded while it is closed.
-- The token total is the tool's whole usage in that period and is not split by account.
+- For Codex and Antigravity, the token total counts only usage while that account was in use or signed in; Antigravity switches count from when the service sees them, so a switch made while it was not running counts a little late. Claude's total is not split by account.
 
 ## Known limits
 

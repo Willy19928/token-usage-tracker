@@ -368,3 +368,50 @@ func TestOffsetMovedByOlderVersionIsNotRewrite(t *testing.T) {
 		t.Fatalf("after an older version: %+v", events["three"])
 	}
 }
+
+// A turn that goes on in the session's next file keeps the tier the earlier
+// file applied to it, also when the files are read again after an upgrade.
+func TestTurnGoingOnInNextFileKeepsItsTier(t *testing.T) {
+	ctx := context.Background()
+	st, home, _, dbPath := settingsFixture(t)
+	dir := filepath.Join(home, "sessions")
+	meta := `{"type":"session_meta","payload":{"id":"` + settingsThread + `"}}` + "\n"
+	appendAccounting(t, filepath.Join(dir, "rollout-2026-09-08T01-00-00-"+settingsThread+".jsonl"), meta+
+		settingsLine(settingsThread, "gpt-6.3-astra", `"priority"`)+startedLine("spanning")+
+		newerTurnContext("spanning", "gpt-6.3-astra")+modelRecord("spanning", "first-a", "", 10))
+	appendAccounting(t, filepath.Join(dir, "rollout-2026-09-08T02-00-00-"+settingsThread+".jsonl"), meta+
+		modelRecordTotal("spanning", "first-b", "", 20, 30))
+	check := func(label string) {
+		t.Helper()
+		events, err := st.Events(ctx, store.EventQuery{Limit: 100})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(events) != 2 {
+			t.Fatalf("%s: events = %+v", label, events)
+		}
+		for _, event := range events {
+			if event.ServiceMode.ServiceMode != model.ModeFast {
+				t.Fatalf("%s: event %s mode = %+v, want fast", label, event.ID, event.ServiceMode)
+			}
+		}
+	}
+	scanResponses(t, st, home)
+	check("live")
+	st.Close()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`UPDATE meta SET value='3' WHERE key='mode_backfill_version'`)
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err = store.Open(dbPath); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	scanResponses(t, st, home)
+	check("read again")
+}

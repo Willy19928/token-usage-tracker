@@ -194,7 +194,8 @@ func (c *AntigravityCollector) observeSummary(ctx context.Context, account Accou
 	for _, summary := range summaries {
 		for _, group := range summary.Response.Groups {
 			for _, bucket := range group.Buckets {
-				if _, ok := antigravityWindows[bucket.Window]; !ok || bucket.BucketID == "" || bucket.ResetTime == "" {
+				// A disabled bucket may report no reset; it is still there.
+				if _, ok := antigravityWindows[bucket.Window]; !ok || bucket.BucketID == "" || (bucket.ResetTime == "" && !bucket.Disabled) {
 					continue
 				}
 				previous, seen := buckets[bucket.BucketID]
@@ -228,7 +229,7 @@ func (c *AntigravityCollector) observeSummary(ctx context.Context, account Accou
 	}
 	// A bucket the summary no longer names is gone: its models now count
 	// toward another one.
-	return c.Store.retireLimits(ctx, Antigravity, account.ID, current)
+	return c.Store.retireLimits(ctx, Antigravity, account.ID, current, now)
 }
 
 func (c *AntigravityCollector) observeModels(ctx context.Context, account Account, models []antigravityModel, now time.Time) error {
