@@ -377,7 +377,7 @@ func TestAntigravityLimitBackFromRetirementGoesOn(t *testing.T) {
 		}
 	}
 	observe(start.Add(time.Hour), 20)
-	if err := st.retireLimits(ctx, Antigravity, "a", map[string]bool{}); err != nil {
+	if err := st.retireLimits(ctx, Antigravity, "a", map[string]bool{}, start.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	observe(start.Add(2*time.Hour), 30)
@@ -412,7 +412,7 @@ func TestAntigravityLimitBackFromRetirementGoesOn(t *testing.T) {
 		t.Fatalf("window ended=%d max=%v last=%v, %v; want open at 30", ended, maxPercent, lastPercent, err)
 	}
 	// A late reading from before a retirement does not reopen the window.
-	if err := st.retireLimits(ctx, Antigravity, "a", map[string]bool{}); err != nil {
+	if err := st.retireLimits(ctx, Antigravity, "a", map[string]bool{}, start.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	observe(start.Add(90*time.Minute), 25)
@@ -940,5 +940,79 @@ func TestAntigravityCollectorTakesFreshestServer(t *testing.T) {
 	if len(latest) != 2 || got["3p-weekly"].LastPercent != 100 || !got["3p-weekly"].ResetsAt.Equal(time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)) ||
 		got["3p-5h"].LastPercent != 60 {
 		t.Fatalf("latest = %+v", latest)
+	}
+}
+
+// A bucket that does not apply while the weekly limit is used up may report no
+// reset at all: it is still there, so its window does not end early.
+func TestAntigravityDisabledBucketWithoutResetStays(t *testing.T) {
+	st := openTestStore(t)
+	gemini := t.TempDir()
+	daemon := filepath.Join(gemini, "antigravity", "daemon")
+	if err := os.MkdirAll(daemon, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case antigravityStatusPath:
+			fmt.Fprint(w, `{"userStatus":{"email":"me@example.test"}}`)
+		case antigravitySummaryPath:
+			fmt.Fprint(w, `{"response":{"groups":[{"displayName":"Claude and GPT models","buckets":[
+				{"bucketId":"3p-weekly","window":"weekly","remainingFraction":0,"resetTime":"2026-11-15T00:00:00Z"},
+				{"bucketId":"3p-5h","window":"5h","disabled":true}]}]}}`)
+		}
+	}))
+	defer server.Close()
+	data, _ := json.Marshal(map[string]any{"httpPort": server.Listener.Addr().(*net.TCPAddr).Port, "csrfToken": "csrf"})
+	if err := os.WriteFile(filepath.Join(daemon, "hub_0.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 8, 11, 0, 0, 0, time.UTC)
+	reset := time.Date(2026, 11, 8, 14, 0, 0, 0, time.UTC)
+	if err := st.Observe(context.Background(), Observation{Provider: Antigravity, Account: "me@example.test", Key: "3p-5h",
+		WindowMinutes: 300, UsedPercent: 60, ResetsAt: reset, ObservedAt: now.Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	collector := &AntigravityCollector{Store: st, GeminiHome: gemini, Now: func() time.Time { return now }}
+	if err := collector.Collect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	latest, _ := st.Latest(context.Background(), Antigravity, now)
+	got := map[string]Window{}
+	for _, w := range latest {
+		got[w.Key] = w
+	}
+	if w, ok := got["3p-5h"]; !ok || w.LastPercent != 60 || !w.ResetsAt.Equal(reset) {
+		t.Fatalf("latest = %+v; want the 5-hour bucket kept at 60", latest)
+	}
+	windows, _ := st.Windows(context.Background(), Antigravity, 10)
+	for _, w := range windows {
+		if w.Key == "3p-5h" && !w.EndedAt.IsZero() {
+			t.Fatalf("5-hour window ended at %v, want still open", w.EndedAt)
+		}
+	}
+}
+
+// A limit that leaves the readings after its window reset on its own, as when
+// the account was signed out until then, did not end early.
+func TestRetiredLimitPastItsResetEndsOnItsOwn(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	reset := start.Add(5 * time.Hour)
+	if err := st.Observe(ctx, Observation{Provider: Antigravity, Account: "a", Key: "bucket", WindowMinutes: 300,
+		UsedPercent: 20, ResetsAt: reset, ObservedAt: start.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.retireLimits(ctx, Antigravity, "a", map[string]bool{}, reset.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	var ended int64
+	if err := st.db.QueryRowContext(ctx, `SELECT ended_at FROM windows WHERE provider=?`, Antigravity).Scan(&ended); err != nil || ended != 0 {
+		t.Fatalf("window ended=%d, %v; want it to end at its reset", ended, err)
+	}
+	latest, err := st.Latest(ctx, Antigravity, reset.Add(time.Hour))
+	if err != nil || len(latest) != 0 {
+		t.Fatalf("latest = %+v, %v; want the limit retired", latest, err)
 	}
 }

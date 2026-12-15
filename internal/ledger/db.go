@@ -72,7 +72,7 @@ type rawRecord struct {
 }
 
 func (l *ledgerDB) records(ctx context.Context) ([]rawRecord, error) {
-	rows, err := l.db.QueryContext(ctx, `SELECT id,payload FROM records`)
+	rows, err := l.db.QueryContext(ctx, `SELECT id,payload FROM records ORDER BY rowid`)
 	if err != nil {
 		return nil, err
 	}

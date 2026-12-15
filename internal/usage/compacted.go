@@ -258,8 +258,13 @@ func (s *Scanner) processCompacted(ctx context.Context, env envelope, path, home
 		// A thread that opens on another thread's compacted context (a new
 		// guardian takes over its predecessor's) first repeats that thread's
 		// counter, which the other thread's own rollout counted.
-		if base, ok := record.inheritedBase(); ok && opening && cursor.Cumulative.IsZero() {
-			cursor.Cumulative, cursor.InheritedBaseline = base, true
+		if base, ok := record.inheritedBase(); ok && opening {
+			// Its own thread counter goes on from there, also past a turn
+			// counter that restarts.
+			cursor.Rewrite.Inherited = &base
+			if cursor.Cumulative.IsZero() {
+				cursor.Cumulative, cursor.InheritedBaseline = base, true
+			}
 		}
 		return nil
 	}

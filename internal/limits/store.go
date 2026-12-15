@@ -85,6 +85,8 @@ type Store struct {
 	path string
 	// usageAccounts counts changes to which account used Codex in each minute.
 	usageAccounts atomic.Uint64
+	// accountLog counts changes to the log of which account was signed in.
+	accountLog atomic.Uint64
 }
 
 const schema = `
@@ -202,6 +204,9 @@ func (s *Store) Path() string { return s.path }
 // UsageAccountsRevision changes whenever the account that used Codex in some
 // minute is recorded or reassigned, so totals derived from it can be cached.
 func (s *Store) UsageAccountsRevision() uint64 { return s.usageAccounts.Load() }
+
+// AccountLogRevision counts changes to the log of signed-in accounts.
+func (s *Store) AccountLogRevision() uint64 { return s.accountLog.Load() }
 
 func sqliteURI(path, rawQuery string) string {
 	if absolute, err := filepath.Abs(path); err == nil {
@@ -324,9 +329,10 @@ func (s *Store) Observe(ctx context.Context, o Observation) error {
 }
 
 // retireLimits drops an account's limits that are not in current from the
-// current view. A window still open ends when its limit was last seen, so
-// usage after that counts toward whichever limit took over its models.
-func (s *Store) retireLimits(ctx context.Context, provider, account string, current map[string]bool) error {
+// current view. A window still running at now ends when its limit was last
+// seen, so usage after that counts toward whichever limit took over its
+// models; one already past its reset ended on its own.
+func (s *Store) retireLimits(ctx context.Context, provider, account string, current map[string]bool, now time.Time) error {
 	type limit struct {
 		key              string
 		resets, observed int64
@@ -357,7 +363,7 @@ func (s *Store) retireLimits(ctx context.Context, provider, account string, curr
 	}
 	defer tx.Rollback()
 	for _, l := range gone {
-		if l.resets > l.observed {
+		if l.resets > now.Unix() {
 			if _, err := tx.ExecContext(ctx, `UPDATE windows SET ended_at=? WHERE provider=? AND account=? AND limit_key=?
 				AND resets_at BETWEEN ? AND ? AND ended_at=0`, l.observed, provider, account, l.key, l.resets-tolerance, l.resets+tolerance); err != nil {
 				return err
@@ -847,6 +853,7 @@ func (s *Store) RecordAccountChange(ctx context.Context, provider, scope string,
 	var previous int64
 	err = tx.QueryRowContext(ctx, `SELECT account,observed_at FROM account_log WHERE provider=? AND scope=? ORDER BY observed_at DESC LIMIT 1`,
 		provider, scope).Scan(&current, &previous)
+	logged := err == nil && current != account.ID || errors.Is(err, sql.ErrNoRows)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		_, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO account_log(provider,scope,observed_at,account) VALUES(?,?,?,?)`,
@@ -862,7 +869,68 @@ func (s *Store) RecordAccountChange(ctx context.Context, provider, scope string,
 	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if logged {
+		s.accountLog.Add(1)
+	}
+	return nil
+}
+
+// AccountRanges returns the spans within [since, until) in which account was
+// the one signed in within scope. Time before the first recorded sign-in
+// belongs to the first account recorded. With nothing recorded, ok is false.
+func (s *Store) AccountRanges(ctx context.Context, provider, scope, account string, since, until time.Time) (ranges []TimeRange, ok bool, err error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT observed_at,account FROM account_log WHERE provider=? AND scope=? ORDER BY observed_at`,
+		provider, scope)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	type entry struct {
+		at    time.Time
+		owner string
+	}
+	var log []entry
+	for rows.Next() {
+		var at int64
+		var owner string
+		if err := rows.Scan(&at, &owner); err != nil {
+			return nil, false, err
+		}
+		log = append(log, entry{time.Unix(at, 0).UTC(), owner})
+	}
+	if err := rows.Err(); err != nil || len(log) == 0 {
+		return nil, false, err
+	}
+	for i, e := range log {
+		if e.owner != account {
+			continue
+		}
+		start, end := e.at, until
+		if i == 0 {
+			start = since
+		}
+		if i+1 < len(log) {
+			end = log[i+1].at
+		}
+		if start.Before(since) {
+			start = since
+		}
+		if end.After(until) {
+			end = until
+		}
+		if !end.After(start) {
+			continue
+		}
+		if n := len(ranges); n > 0 && !ranges[n-1].Until.Before(start) {
+			ranges[n-1].Until = end
+		} else {
+			ranges = append(ranges, TimeRange{Since: start, Until: end})
+		}
+	}
+	return ranges, true, nil
 }
 
 // accountSwitches lists the accounts signed in within scope after after and

@@ -328,3 +328,57 @@ func TestUnchangedFileGetsAnchorAndThreadState(t *testing.T) {
 		})
 	}
 }
+
+// A taking-over guardian's thread counter goes on from its predecessor's. When
+// its turn counter restarts within the turn, the thread counter still proves
+// the request: it counts, across scans, and after an upgrade from a version
+// that marked the opening a rewrite and kept no inherited counter.
+func TestGuardianTurnCounterRestartCountsOnInheritedCounter(t *testing.T) {
+	second := usage(50, 40, 0, 5, 0, 55)
+	tail := `{"timestamp":"2026-09-08T02:00:02Z","type":"token_usage_record","payload":` +
+		guardianRecord(guardianAfter, turnAfter, "resp-after-2", second, second, usage(6230, 6010, 203, 52, 0, 6282)) + "}\n" +
+		tokenLine("2026-09-08T02:00:02Z", usage(6230, 6010, 203, 52, 0, 6282), second) + "\n"
+	for _, c := range []struct {
+		name     string
+		upgraded bool
+	}{{"live", false}, {"upgraded", true}} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+			st, home, _, dbPath := settingsFixture(t)
+			path := writeGuardians(t, home, true, true, false)
+			scanResponses(t, st, home)
+			checkGuardianAfter(t, st)
+			if c.upgraded {
+				cursor, _, err := st.GetCursor(ctx, path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cursor.Rewrite = store.RolloutRewrite{MetaAt: "2026-09-08T01:00:00Z", Rewritten: true}
+				if err := st.PutCursor(ctx, cursor); err != nil {
+					t.Fatal(err)
+				}
+				st.Close()
+				db, err := sql.Open("sqlite", dbPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = db.Exec(`UPDATE meta SET value='3' WHERE key='mode_backfill_version'`)
+				db.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if st, err = store.Open(dbPath); err != nil {
+					t.Fatal(err)
+				}
+				defer st.Close()
+			}
+			appendAccounting(t, path, tail)
+			scanResponses(t, st, home)
+			accountingTotal(t, st, 6040+187+55)
+			cursor, _, err := st.GetCursor(ctx, path)
+			if err != nil || cursor.Rewrite.Rewritten || cursor.Rewrite.Inherited == nil || cursor.Rewrite.Inherited.Total != 6040 {
+				t.Fatalf("rewrite = %+v, %v; want the inherited counter and no rewrite mark", cursor.Rewrite, err)
+			}
+		})
+	}
+}

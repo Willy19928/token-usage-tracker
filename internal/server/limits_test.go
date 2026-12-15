@@ -468,3 +468,76 @@ func TestClaudeCurrentLimitStartsAtAnEarlyReset(t *testing.T) {
 		}
 	}
 }
+
+// Antigravity is signed in to one account at a time: each account's window
+// counts only the usage from while that account was signed in.
+func TestAntigravityLimitWindowsSplitByAccount(t *testing.T) {
+	data, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+	ledgerDir := t.TempDir()
+	antigravity, err := ledger.OpenAntigravity(ledgerDir, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer antigravity.Close()
+	raw, err := sql.Open("sqlite", filepath.Join(ledgerDir, "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	for i, r := range []struct {
+		ago   time.Duration
+		total int64
+	}{{3 * time.Hour, 100}, {90 * time.Minute, 1000}, {30 * time.Minute, 10}} {
+		payload := fmt.Sprintf(`{"line":%d,"timestamp":%q,"model":"claude-opus-5-5","precision":"exact","tokenSource":"usage",`+
+			`"totals":{"input_tokens":%d,"total_tokens":%d},"session":"s"}`, i, now.Add(-r.ago).UTC().Format(time.RFC3339), r.total, r.total)
+		if _, err := raw.Exec(`INSERT INTO records(id,payload) VALUES(?,?)`, fmt.Sprintf("r%d", i), payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := antigravity.Reload(ctx); err != nil || len(antigravity.Entries()) != 3 {
+		t.Fatalf("entries = %d, %v", len(antigravity.Entries()), err)
+	}
+	st, err := limits.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for _, sign := range []struct {
+		account string
+		ago     time.Duration
+	}{{"a", 4 * time.Hour}, {"b", 2 * time.Hour}, {"a", time.Hour}} {
+		if err := st.RecordAccount(ctx, limits.Antigravity, "", limits.Account{ID: sign.account}, now.Add(-sign.ago)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, account := range []string{"a", "b"} {
+		if err := st.Observe(ctx, limits.Observation{Provider: limits.Antigravity, Account: account, Key: "3p-5h", Label: "Claude and GPT models",
+			WindowMinutes: 300, UsedPercent: 40, ResetsAt: now.Add(time.Hour), ObservedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &Server{Store: data, Limits: &limits.Manager{Store: st}, Ledgers: []*ledger.Provider{antigravity}}
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1:43189/api/v1/limits?provider=antigravity", nil))
+	var body limitsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	got := map[string]int64{}
+	for _, list := range [][]limitWindow{body.Current, body.Windows} {
+		for _, window := range list {
+			if window.Tokens != nil {
+				got[window.Account] = *window.Tokens
+			}
+		}
+	}
+	if got["a"] != 110 || got["b"] != 1000 {
+		t.Fatalf("tokens by account = %v, want a=110 b=1000; %s", got, w.Body.String())
+	}
+}

@@ -533,7 +533,7 @@ type limitUsageTotal struct {
 }
 
 // limitUsageRevision names the state of a provider's usage data, of the price
-// overrides and, for Codex, of which account used it in each minute; a cached
+// overrides and of which account used it when (Codex and Antigravity); a cached
 // window total is valid only for the same one. Window bounds are part of each
 // cached total's key.
 func (s *Server) limitUsageRevision(ctx context.Context, provider string, overrides map[string]pricing.Override) (string, bool) {
@@ -555,13 +555,19 @@ func (s *Server) limitUsageRevision(ctx context.Context, provider string, overri
 		return "", false
 	}
 	var accounts uint64
-	if provider == limits.Codex && s.Limits != nil && s.Limits.Store != nil {
-		accounts = s.Limits.Store.UsageAccountsRevision()
+	if s.Limits != nil && s.Limits.Store != nil {
+		switch provider {
+		case limits.Codex:
+			accounts = s.Limits.Store.UsageAccountsRevision()
+		case limits.Antigravity:
+			accounts = s.Limits.Store.AccountLogRevision()
+		}
 	}
 	return fmt.Sprintf("%s:%d:%d:%x", provider, revision, accounts, sha256.Sum256(prices)), true
 }
 
-// limitUsage totals the provider's usage within a window, across accounts,
+// limitUsage totals the provider's usage within a window, for Codex and
+// Antigravity only while the window's own account was the one in use,
 // counting only the models match accepts when it is set, and prices it the
 // way the dashboard's cost views do. Only subscription requests count:
 // requests billed through an API never use a subscription's limits.
@@ -596,15 +602,29 @@ func (s *Server) limitUsage(ctx context.Context, provider, account string, since
 		}
 		return total, builder.Report().Summary, true
 	}
-	filter := model.Filter{Since: since, Until: until, Billing: "subscription"}
+	ranges := []limits.TimeRange{{Since: since, Until: until}}
+	if provider == limits.Antigravity && s.Limits != nil && s.Limits.Store != nil {
+		// Antigravity is signed in to one account at a time, so a window
+		// counts only the time its own account was signed in.
+		spans, ok, err := s.Limits.Store.AccountRanges(ctx, provider, "", account, since, until)
+		if err != nil {
+			return 0, pricing.Estimate{}, false
+		}
+		if ok {
+			ranges = spans
+		}
+	}
 	for _, p := range s.Ledgers {
 		if p.Name == provider {
 			var total int64
 			var entries []ledger.Entry
-			for _, entry := range p.Select(filter, s.location()) {
-				if match == nil || match(entry.Model, entry.Timestamp) {
-					total += entry.Usage.Total
-					entries = append(entries, entry)
+			for _, span := range ranges {
+				filter := model.Filter{Since: span.Since, Until: span.Until, Billing: "subscription"}
+				for _, entry := range p.Select(filter, s.location()) {
+					if match == nil || match(entry.Model, entry.Timestamp) {
+						total += entry.Usage.Total
+						entries = append(entries, entry)
+					}
 				}
 			}
 			if s.ledgerPrice(builder, p, entries) != nil {

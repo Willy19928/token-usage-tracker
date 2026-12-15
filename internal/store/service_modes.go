@@ -77,7 +77,38 @@ func migrateServiceModes(ctx context.Context, tx *sql.Tx) error {
 // Version 3 reads every rollout again to drop modes that version 2 gave a turn
 // from a token count without usage, to keep the thread state at each offset,
 // and to remove another thread's counter copied into a thread's opening.
-const modeBackfillVersion = "3"
+// Version 4 reads them again to keep the mode of a turn that goes on from the
+// session's earlier file, and to keep the counter a thread opening on another
+// thread's compacted context inherits in place of the rewrite mark versions
+// before 1.1.19 gave it.
+const modeBackfillVersion = "4"
+
+// SessionFileBefore returns the turn and the thread's service tier where the
+// session's file read just before path left off: the one whose name sorts
+// last no later than path's, rollout names starting with their time.
+func (s *Store) SessionFileBefore(ctx context.Context, sessionID, path string) (turn, tier string, err error) {
+	if sessionID == "" {
+		return "", "", nil
+	}
+	rows, err := s.reader().QueryContext(ctx, `SELECT path,turn_id,service_tier FROM file_cursors WHERE session_id=? AND offset>0`, sessionID)
+	if err != nil {
+		return "", "", err
+	}
+	defer rows.Close()
+	name, best := filepath.Base(path), ""
+	for rows.Next() {
+		var other, otherTurn, otherTier string
+		if err := rows.Scan(&other, &otherTurn, &otherTier); err != nil {
+			return "", "", err
+		}
+		base := filepath.Base(other)
+		if modeHomeKey(other) == modeHomeKey(path) || base > name || (best != "" && base <= best) {
+			continue
+		}
+		best, turn, tier = base, otherTurn, otherTier
+	}
+	return turn, tier, rows.Err()
+}
 
 func (s *Store) ModeFileChecked(ctx context.Context, path string) bool {
 	var count int
@@ -125,15 +156,16 @@ func modeRank(source string) int {
 }
 
 // ReplaceThreadSettingsModes sets the modes a file's thread settings give its
-// turns afresh: the turns it names lose the modes thread settings gave them
-// before, then take items. Explicit and diagnostic modes stay.
+// turns afresh, in one transaction: the turns it names lose the modes thread
+// settings gave them before, then take items. Explicit and diagnostic modes
+// stay.
 func (s *Store) ReplaceThreadSettingsModes(ctx context.Context, home, session string, turns map[string]bool, items []TurnMode) error {
+	tx, commit, rollback, err := s.beginWrite(ctx)
+	if err != nil {
+		return err
+	}
+	defer rollback()
 	if session != "" && len(turns) > 0 {
-		tx, commit, rollback, err := s.beginWrite(ctx)
-		if err != nil {
-			return err
-		}
-		defer rollback()
 		key := modeHomeKey(home)
 		homeExpr := "codex_home"
 		if runtime.GOOS == "windows" {
@@ -149,11 +181,11 @@ func (s *Store) ReplaceThreadSettingsModes(ctx context.Context, home, session st
 				return err
 			}
 		}
-		if err := commit(); err != nil {
-			return err
-		}
 	}
-	return s.PutTurnModes(ctx, items)
+	if err := putTurnModes(ctx, tx, items); err != nil {
+		return err
+	}
+	return commit()
 }
 
 // Metadata-only transaction: no token, ownership, timestamp or dedupe fields change.
@@ -166,6 +198,13 @@ func (s *Store) PutTurnModes(ctx context.Context, items []TurnMode) error {
 		return err
 	}
 	defer rollback()
+	if err := putTurnModes(ctx, tx, items); err != nil {
+		return err
+	}
+	return commit()
+}
+
+func putTurnModes(ctx context.Context, tx database, items []TurnMode) error {
 	for _, item := range items {
 		if item.SessionID == "" || item.TurnID == "" {
 			continue
@@ -207,9 +246,6 @@ func (s *Store) PutTurnModes(ctx context.Context, items []TurnMode) error {
 		if err != nil {
 			return err
 		}
-	}
-	if err := commit(); err != nil {
-		return err
 	}
 	return nil
 }
