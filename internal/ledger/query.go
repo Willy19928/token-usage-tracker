@@ -88,7 +88,7 @@ func (p *Provider) Event(e Entry, machineID string, loc *time.Location) model.Us
 	local := e.Timestamp.In(loc)
 	return model.UsageEvent{
 		ServiceMode: model.ServiceMode{ServiceMode: e.Mode, ModeSource: p.Name + "_ledger"},
-		ID:          e.ID, Timestamp: e.Timestamp, LocalDate: local.Format("2006-01-02"), LocalHour: local.Format("15"),
+		ID:          e.ID, Timestamp: e.Timestamp, LocalDate: local.Format("2006-01-02"), LocalHour: local.Format("2006-01-02T15"),
 		ObservedAt: e.Timestamp, MachineID: machineID, SessionID: e.Session, Model: e.Model,
 		Source: p.Label, AgentType: "main", Usage: e.Usage, Provenance: e.TokenSource, Confidence: confidenceOf(e),
 	}
@@ -116,22 +116,24 @@ func Summary(entries []Entry) model.Summary {
 }
 
 func Timeseries(entries []Entry, bucket string, loc *time.Location) []model.Point {
-	points := map[string]*model.Point{}
+	// Points are keyed by their start: an hour's label repeats when clocks
+	// go back.
+	points := map[time.Time]*model.Point{}
 	for _, e := range entries {
 		local := e.Timestamp.In(loc)
-		var key string
+		var date string
 		var at time.Time
 		if bucket == "hour" {
-			start := time.Date(local.Year(), local.Month(), local.Day(), local.Hour(), 0, 0, 0, loc)
-			key, at = start.Format("2006-01-02T15"), start.UTC()
+			start := store.HourStart(local)
+			date, at = start.Format("2006-01-02T15"), start.UTC()
 		} else {
-			key = local.Format("2006-01-02")
-			at, _ = time.ParseInLocation("2006-01-02", key, time.UTC)
+			date = local.Format("2006-01-02")
+			at, _ = time.ParseInLocation("2006-01-02", date, time.UTC)
 		}
-		point := points[key]
+		point := points[at]
 		if point == nil {
-			point = &model.Point{Time: at, Date: key}
-			points[key] = point
+			point = &model.Point{Time: at, Date: date}
+			points[at] = point
 		}
 		point.Usage = point.Usage.Add(e.Usage)
 		point.Modes.Add(e.Usage, e.Mode)

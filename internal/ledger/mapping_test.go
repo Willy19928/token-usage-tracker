@@ -121,16 +121,47 @@ func TestAntigravityRelayNamesPriceAsTheBuiltInModel(t *testing.T) {
 	record := func(name string) AntigravityRecord {
 		return AntigravityRecord{Model: name, Totals: agTotals{Input: 1000, Output: 100, Total: 1100}}
 	}
-	official := priceAntigravity(record("gemini-4-neon"), at, nil)
-	relayed := priceAntigravity(record("relay-gemini-4-neon"), at, nil)
+	official := priceAntigravity(record("gemini-4-neon"), at, nil, time.UTC)
+	relayed := priceAntigravity(record("relay-gemini-4-neon"), at, nil, time.UTC)
 	if !official.Priced || relayed != official {
 		t.Fatalf("relay price = %+v, official = %+v", relayed, official)
 	}
-	if p := priceAntigravity(record("relay-gemini-4-neon"), at, []DatedOverride{{Model: "relay-gemini-4-neon", Unpriced: true}}); p.Priced || p.ReasonKind != "manual_unpriced" {
+	if p := priceAntigravity(record("relay-gemini-4-neon"), at, []DatedOverride{{Model: "relay-gemini-4-neon", Unpriced: true}}, time.UTC); p.Priced || p.ReasonKind != "manual_unpriced" {
 		t.Fatalf("manual unpriced = %+v", p)
 	}
-	hydrogen := priceAntigravity(record("gemini-4-hydrogen"), at, nil)
-	if p := priceAntigravity(record("relay-gemini-4-neon"), at, []DatedOverride{{Model: "relay-gemini-4-neon", AliasOf: "gemini-4-hydrogen"}}); p != hydrogen {
+	hydrogen := priceAntigravity(record("gemini-4-hydrogen"), at, nil, time.UTC)
+	if p := priceAntigravity(record("relay-gemini-4-neon"), at, []DatedOverride{{Model: "relay-gemini-4-neon", AliasOf: "gemini-4-hydrogen"}}, time.UTC); p != hydrogen {
 		t.Fatalf("manual alias = %+v, want %+v", p, hydrogen)
+	}
+}
+
+// A dated rate set in the pricing dialog starts on its day in the measurement
+// time zone, as Codex's do.
+func TestDatedOverrideStartsOnTheMeasurementDay(t *testing.T) {
+	at := mustDate("2026-11-30T20:00:00Z")
+	record := AntigravityRecord{Model: "glm-4.6", Totals: agTotals{Input: 1000, Output: 100, Total: 1100}}
+	rows := []DatedOverride{{Model: "glm-4.6", ValidFrom: "2026-12-01", Input: 2, Output: 8}}
+	if p := priceAntigravity(record, at, rows, time.FixedZone("UTC-5", -5*3600)); p.Priced {
+		t.Fatalf("priced before its day: %+v", p)
+	}
+	if p := priceAntigravity(record, at, rows, time.FixedZone("UTC+8", 8*3600)); !p.Priced {
+		t.Fatalf("not priced on its day: %+v", p)
+	}
+}
+
+// Clocks going back repeat an hour's label; each hour is still its own point.
+func TestRepeatedClockHoursStayApart(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := []Entry{
+		{Timestamp: mustDate("2026-11-01T05:30:00Z"), Usage: model.TokenUsage{Input: 1, Total: 1}},
+		{Timestamp: mustDate("2026-11-01T06:30:00Z"), Usage: model.TokenUsage{Input: 2, Total: 2}},
+	}
+	points := Timeseries(entries, "hour", loc)
+	if len(points) != 2 || points[0].Date != points[1].Date || points[0].Usage.Total != 1 || points[1].Usage.Total != 2 ||
+		!points[1].Time.Equal(mustDate("2026-11-01T06:00:00Z")) {
+		t.Fatalf("points = %+v", points)
 	}
 }

@@ -708,7 +708,7 @@ func (s *Scanner) processRecord(
 			}
 		}
 		at, _ := parseTimestamp(env.Timestamp)
-		return s.applyThreadTier(ctx, home, cursor, payload.TurnID, at)
+		return s.applyThreadTier(ctx, home, cursor, payload.TurnID, s.recordTime(cursor, payload.TurnID, at))
 	case "token_usage_record":
 		closeOpening(cursor)
 		return s.processResponse(ctx, env, path, home, meta, cursor, result)
@@ -721,13 +721,12 @@ func (s *Scanner) processRecord(
 		}
 		switch payload.Type {
 		case "task_started", "task_complete":
-			if payload.Type == "task_started" {
-				at, _ := parseTimestamp(env.Timestamp)
-				if err := s.applyThreadTier(ctx, home, cursor, payload.TurnID, at); err != nil {
-					return err
-				}
+			// The turn's start, once known, times the tier applied at it.
+			if err := s.observeTurnTime(ctx, payload, cursor, result); err != nil || payload.Type != "task_started" {
+				return err
 			}
-			return s.observeTurnTime(ctx, payload, cursor, result)
+			at, _ := parseTimestamp(env.Timestamp)
+			return s.applyThreadTier(ctx, home, cursor, payload.TurnID, s.recordTime(cursor, payload.TurnID, at))
 		case "thread_settings_applied":
 			// A model switch takes effect at the next turn, whose compaction
 			// can write requests before that turn's own turn_context.
@@ -743,25 +742,16 @@ func (s *Scanner) processRecord(
 		default:
 			return nil
 		}
-		if len(payload.Info) == 0 || bytes.Equal(bytes.TrimSpace(payload.Info), []byte("null")) {
-			return nil
-		}
-		var info tokenInfo
-		if err := json.Unmarshal(payload.Info, &info); err != nil {
-			return &recordError{err}
-		}
-		if info.Total.usage().IsZero() {
-			return nil
-		}
-		if !info.Total.usage().NonNegative() {
-			return &recordError{fmt.Errorf("invalid token vector")}
+		info, counted, err := countedInfo(payload.Info)
+		if err != nil || !counted {
+			return err
 		}
 		closeOpening(cursor)
 		trimmed, trimmedID := cursor.Rewrite.Trimmed, cursor.Rewrite.TrimmedID
 		cursor.Rewrite.Trimmed, cursor.Rewrite.TrimmedID = nil, ""
 		cursor.TurnID = firstNonEmpty(payload.TurnID, cursor.TurnID)
 		at, _ := parseTimestamp(env.Timestamp)
-		if err := s.applyThreadTier(ctx, home, cursor, cursor.TurnID, at); err != nil {
+		if err := s.applyThreadTier(ctx, home, cursor, cursor.TurnID, s.recordTime(cursor, cursor.TurnID, at)); err != nil {
 			return err
 		}
 		if err := s.recordPlan(ctx, cursor.SessionID, cursor.TurnID, payload.RateLimits); err != nil {
@@ -1850,4 +1840,23 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// countedInfo is a token_count's usage when it counts: a record with no usage
+// or an empty one is a status line, not a request.
+func countedInfo(raw json.RawMessage) (tokenInfo, bool, error) {
+	var info tokenInfo
+	if raw = bytes.TrimSpace(raw); len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return info, false, nil
+	}
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return info, false, &recordError{err}
+	}
+	if info.Total.usage().IsZero() {
+		return info, false, nil
+	}
+	if !info.Total.usage().NonNegative() {
+		return info, false, &recordError{fmt.Errorf("invalid token vector")}
+	}
+	return info, true, nil
 }

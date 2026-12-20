@@ -247,13 +247,13 @@ func TestLimitWindowsCarryTokensAndCost(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	// The Codex collector records which account each minute's usage belongs to.
+	// The Codex collector records which account each request's usage belongs to.
 	raw, err := sql.Open("sqlite", filepath.Join(limitsDir, "limits.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer raw.Close()
-	if _, err := raw.Exec(`INSERT INTO codex_usage_accounts(home,minute,account) VALUES('h',?,'a'),('h',?,'b'),('h2',?,'b')`,
+	if _, err := raw.Exec(`INSERT INTO codex_usage_accounts(home,at,account) VALUES('h',?,'a'),('h',?,'b'),('h2',?,'b')`,
 		now.Add(-time.Hour).Unix()/60*60, now.Add(-30*time.Minute).Unix()/60*60, now.Add(-time.Hour).Unix()/60*60); err != nil {
 		t.Fatal(err)
 	}
@@ -313,9 +313,8 @@ func TestLimitSeriesCustomRange(t *testing.T) {
 func TestLimitModelMatcherCountsTheLimitsModels(t *testing.T) {
 	models := []string{"claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "gpt-oss-120b", "gemini-3.8-flash", "gemini-4-argon"}
 	at := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
-	argonApart := []geminiFamilySpan{{family: "argon", minutes: 300, start: at.Add(-time.Hour), end: at.Add(time.Hour)}}
-	argonBefore := []geminiFamilySpan{{family: "argon", minutes: 300, start: at.Add(-2 * time.Hour), end: at.Add(-time.Hour)}}
-	argonWeekly := []geminiFamilySpan{{family: "argon", minutes: 10080, start: at.Add(-time.Hour), end: at.Add(time.Hour)}}
+	argonApart := []geminiFamilySpan{{family: "argon", start: at.Add(-time.Hour), end: at.Add(time.Hour)}}
+	argonBefore := []geminiFamilySpan{{family: "argon", start: at.Add(-2 * time.Hour), end: at.Add(-time.Hour)}}
 	for _, tc := range []struct {
 		provider string
 		keys     []string
@@ -327,15 +326,13 @@ func TestLimitModelMatcherCountsTheLimitsModels(t *testing.T) {
 		{limits.Claude, []string{"weekly_scoped:fable"}, nil, "claude-fable-5-1"},
 		{limits.Claude, []string{"seven_day_cowork"}, nil, "-"},
 		{limits.Antigravity, []string{"3p-weekly"}, nil, "claude-opus-5-5,claude-sonnet-5-5,claude-fable-5-1,gpt-oss-120b"},
-		// The shared Gemini buckets leave out a family only while it has a
-		// bucket of its own.
+		// Both shared Gemini buckets leave out a family only while it has a
+		// bucket of its own, even one of another length.
 		{limits.Antigravity, []string{"gemini-5h"}, argonApart, "gemini-3.8-flash"},
+		{limits.Antigravity, []string{"gemini-weekly"}, argonApart, "gemini-3.8-flash"},
 		{limits.Antigravity, []string{"gemini-weekly"}, argonBefore, "gemini-3.8-flash,gemini-4-argon"},
 		{limits.Antigravity, []string{"gemini-weekly"}, nil, "gemini-3.8-flash,gemini-4-argon"},
 		{limits.Antigravity, []string{"gemini-argon-wtu-weekly"}, argonApart, "gemini-4-argon"},
-		// A family's own weekly bucket leaves it in the shared 5-hour one.
-		{limits.Antigravity, []string{"gemini-5h"}, argonWeekly, "gemini-3.8-flash,gemini-4-argon"},
-		{limits.Antigravity, []string{"gemini-weekly"}, argonWeekly, "gemini-3.8-flash"},
 		// A generation number is no family.
 		{limits.Antigravity, []string{"gemini-4-argon-weekly"}, nil, "gemini-4-argon"},
 		{limits.Antigravity, []string{"gemini-3.8-flash:300"}, nil, "gemini-3.8-flash"},
@@ -631,5 +628,57 @@ func TestClaudeLimitWindowsSplitByAccount(t *testing.T) {
 	}
 	if got["a"] != 110 || got["b"] != 1000 {
 		t.Fatalf("tokens by account = %v, want a=110 b=1000; %s", got, w.Body.String())
+	}
+}
+
+func TestLimitUsageStartsBeforeTheReportedStart(t *testing.T) {
+	start := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	window := func(provider string, endedAt time.Time, resets time.Time) limits.Window {
+		return limits.Window{Provider: provider, Account: "a", Key: "k", WindowMinutes: 300, ResetsAt: resets, EndedAt: endedAt}
+	}
+	for _, tc := range []struct {
+		name     string
+		provider string
+		previous limits.Window
+		early    bool
+		want     time.Time
+	}{
+		{"after a pause", limits.Antigravity, window(limits.Antigravity, time.Time{}, start.Add(-time.Hour)), false, start.Add(-windowLead)},
+		{"right after the previous window", limits.Codex, window(limits.Codex, time.Time{}, start.Add(-30*time.Second)), false, start.Add(-30 * time.Second)},
+		{"straight on from the previous window", limits.Codex, window(limits.Codex, start, start.Add(time.Hour)), false, start},
+		{"at an early reset", limits.Antigravity, window(limits.Antigravity, time.Time{}, start.Add(-time.Hour)), true, start},
+		{"claude", limits.Claude, window(limits.Claude, time.Time{}, start.Add(-time.Hour)), false, start},
+	} {
+		ix := indexWindows([]limits.Window{tc.previous})
+		if got := ix.usageStart(tc.provider, "a", []string{"k"}, start, tc.early); !got.Equal(tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestGeminiFamilyEndsWhenTheSharedBucketsTakeItBack(t *testing.T) {
+	t0 := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	retired := t0.Add(72 * time.Hour)
+	regroup := retired.Add(-7 * time.Minute)
+	family := limits.Window{Provider: limits.Antigravity, Account: "a", Key: "gemini-argon-wtu-weekly", WindowMinutes: 10080,
+		ResetsAt: t0.Add(7 * 24 * time.Hour), FirstSeen: t0, LastSeen: retired, EndedAt: retired}
+	shared := func(start, firstSeen time.Time) limits.Window {
+		return limits.Window{Provider: limits.Antigravity, Account: "a", Key: "gemini-5h", WindowMinutes: 300,
+			ResetsAt: start.Add(5 * time.Hour), FirstSeen: firstSeen, LastSeen: firstSeen}
+	}
+	// A 5-hour window that began while the family had its own bucket, one
+	// read before the family's last reading, and the window the regroup
+	// started, read only after it.
+	ordinary := shared(t0.Add(24*time.Hour), t0.Add(24*time.Hour+time.Minute))
+	before := shared(t0.Add(-time.Hour), t0.Add(-time.Hour))
+	taken := shared(regroup, retired.Add(2*time.Minute))
+	spans := indexWindows([]limits.Window{family, ordinary, before, taken}).geminiFamilySpans()["a"]
+	if len(spans) != 1 || !spans[0].start.Equal(t0) || !spans[0].end.Equal(regroup.Add(-windowLead)) {
+		t.Fatalf("spans = %+v", spans)
+	}
+	// Without the regroup's window the family ends when it was last read.
+	spans = indexWindows([]limits.Window{family, ordinary, before}).geminiFamilySpans()["a"]
+	if len(spans) != 1 || !spans[0].end.Equal(retired) {
+		t.Fatalf("spans without the regroup = %+v", spans)
 	}
 }

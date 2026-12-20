@@ -59,14 +59,14 @@ func TestCodexZeroPercentOfCountingWindowNamesItsAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	minute := first.Truncate(time.Minute)
-	want := fmt.Sprint([]TimeRange{{Since: minute, Until: minute.Add(11 * time.Minute)}})
+	used := first
+	want := fmt.Sprint([]TimeRange{{Since: used, Until: used.Add(11 * time.Minute)}})
 	if fmt.Sprint(timeRanges(ranges)) != want {
 		t.Fatalf("history ranges = %v, want %v", ranges, want)
 	}
 
 	// The signed-in account reads the same window: the whole history, the
-	// 0% minute included, becomes its own.
+	// 0% reading included, becomes its own.
 	now = start.Add(time.Hour)
 	write("10", "rollout-d.jsonl", rateLine(start.Add(30*time.Minute), "plus", weekly(4, reset), nil))
 	if err := collector.Collect(ctx); err != nil {
@@ -85,11 +85,11 @@ func TestCodexZeroPercentOfCountingWindowNamesItsAccount(t *testing.T) {
 	}
 	var left int
 	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM codex_usage_accounts WHERE account LIKE ?`, HistoryPrefix+"%").Scan(&left); err != nil || left != 0 {
-		t.Fatalf("history minutes left = %d %v", left, err)
+		t.Fatalf("history readings left = %d %v", left, err)
 	}
 }
 
-// An installation upgraded from a version that gave such minutes no account
+// An installation upgraded from a version that gave such readings no account
 // gets them once, from the windows it has recorded. Nothing recorded is
 // changed: a window reassigned by hand keeps its account.
 func TestCodexCountingMinutesAreBackfilledOnce(t *testing.T) {
@@ -116,9 +116,9 @@ func TestCodexCountingMinutesAreBackfilledOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The state an earlier version leaves, after a hand edit of the account.
-	minute := first.Truncate(time.Minute)
+	used := first
 	for _, stmt := range []string{
-		`DELETE FROM meta WHERE key='` + countingBackfilled + `'`,
+		`DELETE FROM meta WHERE key='codex_counting_backfilled'`,
 		`UPDATE windows SET account='edited'`,
 		`UPDATE codex_usage_accounts SET account='edited'`,
 	} {
@@ -126,14 +126,14 @@ func TestCodexCountingMinutesAreBackfilledOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := st.db.ExecContext(ctx, `DELETE FROM codex_usage_accounts WHERE minute=?`, minute.Unix()); err != nil {
+	if _, err := st.db.ExecContext(ctx, `DELETE FROM codex_usage_accounts WHERE at=?`, used.Unix()); err != nil {
 		t.Fatal(err)
 	}
 	if err := collector.Collect(ctx); err != nil {
 		t.Fatal(err)
 	}
-	ranges, err := st.CodexUsageRanges(ctx, "edited", minute.Add(-time.Hour), start)
-	want := fmt.Sprint([]TimeRange{{Since: minute, Until: minute.Add(11 * time.Minute)}})
+	ranges, err := st.CodexUsageRanges(ctx, "edited", used.Add(-time.Hour), start)
+	want := fmt.Sprint([]TimeRange{{Since: used, Until: used.Add(11 * time.Minute)}})
 	if err != nil || fmt.Sprint(timeRanges(ranges)) != want {
 		t.Fatalf("ranges = %v %v, want %v", ranges, err, want)
 	}
@@ -141,15 +141,15 @@ func TestCodexCountingMinutesAreBackfilledOnce(t *testing.T) {
 	if err != nil || len(windows) != 1 || windows[0].Account != "edited" {
 		t.Fatalf("windows = %+v %v", windows, err)
 	}
-	// Done once: a minute removed later stays removed.
-	if _, err := st.db.ExecContext(ctx, `DELETE FROM codex_usage_accounts WHERE minute=?`, minute.Unix()); err != nil {
+	// Done once: a time removed later stays removed.
+	if _, err := st.db.ExecContext(ctx, `DELETE FROM codex_usage_accounts WHERE at=?`, used.Unix()); err != nil {
 		t.Fatal(err)
 	}
 	if err := collector.Collect(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var n int
-	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM codex_usage_accounts WHERE minute=?`, minute.Unix()).Scan(&n); err != nil || n != 0 {
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM codex_usage_accounts WHERE at=?`, used.Unix()).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("backfill ran again: %d %v", n, err)
 	}
 }

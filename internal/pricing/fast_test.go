@@ -105,3 +105,13 @@ func TestFastAliasOverridesAndOverflow(t *testing.T) {
 		t.Fatalf("custom relay price took the built-in Fast multiplier: %+v", r)
 	}
 }
+
+// FastMultiplier returns the Fast multiplier of a model name as the built-in
+// catalog resolves it.
+func FastMultiplier(name string) (int64, int64, bool) {
+	rate, found, err := Resolve(name, nil)
+	if err != nil || !found {
+		rate = ResolvedRate{CanonicalModel: name}
+	}
+	return fastMultiplier(rate)
+}

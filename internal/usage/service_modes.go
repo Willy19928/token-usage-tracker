@@ -94,9 +94,15 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 	}
 	// turn follows the live scan's turn; contextTurn its last turn_context.
 	turn, contextTurn, last := "", "", ""
-	// at is the record's time: thread settings give a turn's requests read
-	// before then no tier.
+	// at is the record's time, by its turn in a rollout Codex rewrote with
+	// one time on every record: thread settings give a turn's requests up to
+	// then no tier.
 	var at time.Time
+	var clock TurnClock
+	flat, flatErr := parseTimestamp(cursor.Rewrite.MetaAt)
+	if !cursor.Rewrite.Rewritten || flatErr != nil {
+		flat = time.Time{}
+	}
 	add := func(turn, tier, source string) {
 		if turn == "" {
 			return
@@ -146,7 +152,9 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 		if json.Unmarshal(record, &env) != nil {
 			continue
 		}
+		clock.Observe(record)
 		at, _ = parseTimestamp(env.Timestamp)
+		at = clock.TimeOf(firstNonEmpty(clock.Turn(), turn), at, flat)
 		switch env.Type {
 		case "turn_context":
 			var p turnContextPayload

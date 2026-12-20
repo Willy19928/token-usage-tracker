@@ -57,6 +57,9 @@ func migrateServiceModes(ctx context.Context, tx *sql.Tx) error {
 			return err
 		}
 	}
+	if err := execMigration(ctx, tx, `ALTER TABLE turn_service_modes ADD COLUMN since INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
+	}
 	// Newer Codex writes the service tier only in thread settings, which
 	// earlier passes ignored: read every rollout's modes once more.
 	return resetBackfills(ctx, tx, "mode_backfill_version", modeBackfillVersion, "mode_file_backfills")
@@ -72,7 +75,9 @@ func migrateServiceModes(ctx context.Context, tx *sql.Tx) error {
 // tier in effect at its own record, where earlier versions left a turn whose
 // tier was switched while it ran unknown. Version 6 reads them again so the
 // requests a turn ran before a tier was applied within it keep no tier.
-const modeBackfillVersion = "6"
+// Version 7 reads them again to time that by the turn in a rollout Codex
+// rewrote with one time on every record, and to keep the time with the turn.
+const modeBackfillVersion = "7"
 
 // SessionFileBefore returns the turn and the thread's service tier where the
 // session's file read just before path left off: the one whose name sorts
@@ -128,7 +133,9 @@ type TurnMode struct {
 	Home, SessionID, TurnID string
 	Mode                    model.ServiceMode
 	// Since, when set, is when thread settings gave the turn this tier: the
-	// turn's requests read before then had none, and keep none.
+	// turn's requests up to then had none, and keep none. A request already
+	// read in the same second is one of them; those read later carry the tier
+	// themselves or take it when stored.
 	Since time.Time
 }
 
@@ -139,14 +146,21 @@ type EventMode struct {
 	Mode model.ServiceMode
 }
 
-func (s *Store) ModeForTurn(ctx context.Context, home, session, turn string) (model.ServiceMode, error) {
+// ModeForTurn is a turn's mode, and when thread settings gave it (zero for
+// any other source).
+func (s *Store) ModeForTurn(ctx context.Context, home, session, turn string) (model.ServiceMode, time.Time, error) {
 	m := model.ServiceMode{}
-	err := s.reader().QueryRowContext(ctx, `SELECT service_mode,service_tier,mode_source FROM turn_service_modes
-		WHERE codex_home=? AND session_id=? AND turn_id=?`, fspath.Key(home), session, turn).Scan(&m.ServiceMode, &m.ServiceTier, &m.ModeSource)
+	var since int64
+	err := s.reader().QueryRowContext(ctx, `SELECT service_mode,service_tier,mode_source,since FROM turn_service_modes
+		WHERE codex_home=? AND session_id=? AND turn_id=?`, fspath.Key(home), session, turn).Scan(&m.ServiceMode, &m.ServiceTier, &m.ModeSource, &since)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
 	}
-	return m.Normalized(), err
+	var at time.Time
+	if since > 0 {
+		at = time.Unix(since, 0).UTC()
+	}
+	return m.Normalized(), at, err
 }
 
 // Service modes come from three sources. An explicit turn_context tier and a
@@ -259,9 +273,14 @@ func putTurnModes(ctx context.Context, tx database, items []TurnMode) error {
 				continue
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO turn_service_modes VALUES(?,?,?,?,?,?)
-			ON CONFLICT(codex_home,session_id,turn_id) DO UPDATE SET service_mode=excluded.service_mode,
-			service_tier=excluded.service_tier,mode_source=excluded.mode_source`, key, item.SessionID, item.TurnID, m.ServiceMode, m.ServiceTier, m.ModeSource); err != nil {
+		since := int64(0)
+		if !item.Since.IsZero() {
+			since = item.Since.Unix()
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO turn_service_modes(codex_home,session_id,turn_id,service_mode,service_tier,mode_source,since)
+			VALUES(?,?,?,?,?,?,?) ON CONFLICT(codex_home,session_id,turn_id) DO UPDATE SET service_mode=excluded.service_mode,
+			service_tier=excluded.service_tier,mode_source=excluded.mode_source,since=excluded.since`,
+			key, item.SessionID, item.TurnID, m.ServiceMode, m.ServiceTier, m.ModeSource, since); err != nil {
 			return err
 		}
 		// A whole-turn mode reaches every request with weaker or equal
@@ -271,12 +290,8 @@ func putTurnModes(ctx context.Context, tx database, items []TurnMode) error {
 		if rank == rankThreadSettings {
 			below = rank
 		}
-		since := int64(0)
-		if !item.Since.IsZero() {
-			since = item.Since.Unix()
-		}
 		_, err = tx.ExecContext(ctx, `UPDATE usage_events SET service_mode=?,service_tier=?,mode_source=?
-			WHERE session_id=? AND turn_id=? AND tu_home_key(codex_home)=? AND tu_mode_rank(mode_source)<? AND usage_at>=?`,
+			WHERE session_id=? AND turn_id=? AND tu_home_key(codex_home)=? AND tu_mode_rank(mode_source)<? AND usage_at>?`,
 			m.ServiceMode, m.ServiceTier, m.ModeSource, item.SessionID, item.TurnID, key, below, since)
 		if err != nil {
 			return err

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -675,8 +676,10 @@ func TestClaudeCollectorRereadsTheLoginAfterUnauthorized(t *testing.T) {
 			}
 			fmt.Fprint(w, `{"five_hour":{"utilization":1,"resets_at":"2026-11-08T10:00:00Z"}}`)
 		case "/profile":
+			// The new login is another account's: the user switched.
 			profiles++
-			fmt.Fprint(w, `{"account":{"uuid":"u1","has_claude_pro":true}}`)
+			account := map[string]string{"Bearer old": "u1", "Bearer theirs": "u2"}[r.Header.Get("Authorization")]
+			fmt.Fprintf(w, `{"account":{"uuid":%q,"has_claude_pro":true}}`, account)
 		}
 	}))
 	defer server.Close()
@@ -687,8 +690,44 @@ func TestClaudeCollectorRereadsTheLoginAfterUnauthorized(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if refreshes != 0 || profiles != 1 {
+	if refreshes != 0 || profiles != 2 {
 		t.Fatalf("refreshes=%d profiles=%d", refreshes, profiles)
+	}
+	windows, err := st.Windows(context.Background(), Claude, 10)
+	if err != nil || len(windows) != 1 || windows[0].Account != "u2" {
+		t.Fatalf("windows = %+v %v; want the reading under the account now signed in", windows, err)
+	}
+}
+
+// A refresh that finds the saved login changed meanwhile, refreshed by Claude
+// Code or another sign-in, leaves the newer login as it is.
+func TestClaudeRefreshKeepsALoginChangedMeanwhile(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 8, 6, 0, 0, 0, time.UTC)
+	save := func(access string, expires time.Time) {
+		t.Helper()
+		data, _ := json.Marshal(map[string]any{"claudeAiOauth": map[string]any{
+			"accessToken": access, "refreshToken": "r-" + access, "expiresAt": expires.UnixMilli(),
+		}})
+		if err := os.WriteFile(filepath.Join(dir, ".credentials.json"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("old", now.Add(time.Minute))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Another account signs in while this refresh runs.
+		save("other", now.Add(6*time.Hour))
+		fmt.Fprint(w, `{"access_token":"ours","refresh_token":"r-ours","expires_in":3600}`)
+	}))
+	defer server.Close()
+	collector := &ClaudeCollector{ConfigDir: dir, Now: func() time.Time { return now }, TokenURL: server.URL}
+	token, err := collector.accessToken(context.Background(), "")
+	if err != nil || token != "other" {
+		t.Fatalf("token = %q %v", token, err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, ".credentials.json"))
+	if err != nil || !strings.Contains(string(data), `"r-other"`) || strings.Contains(string(data), "ours") {
+		t.Fatalf("saved login = %s %v", data, err)
 	}
 }
 
@@ -1201,7 +1240,7 @@ func TestOpenReopensWindowsOfBucketsStillReported(t *testing.T) {
 		t.Fatalf("ended before upgrade = %v", got)
 	}
 	// The store above was opened after the repair; make it one from before.
-	if _, err := st.db.ExecContext(ctx, `DELETE FROM meta WHERE key=?`, reportedWindowsReopened); err != nil {
+	if _, err := st.db.ExecContext(ctx, `DELETE FROM meta WHERE key=?`, "antigravity_reported_windows_reopened"); err != nil {
 		t.Fatal(err)
 	}
 	st.Close()
@@ -1252,4 +1291,127 @@ func timeRanges(ranges []HomeRange) []TimeRange {
 		out[i] = r.TimeRange
 	}
 	return out
+}
+
+// A window's first reading can round its reset up a second. The window keeps
+// the earliest reset read for it, from here on and, once, for windows stored
+// before.
+func TestWindowKeepsItsEarliestReset(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	at := time.Date(2026, 11, 27, 15, 11, 6, 0, time.UTC)
+	reset := at.Add(5 * time.Hour)
+	observe := func(percent float64, resets, observed time.Time) {
+		t.Helper()
+		if err := st.Observe(ctx, Observation{Provider: Codex, Account: "a", Key: "codex:300", WindowMinutes: 300,
+			UsedPercent: percent, ResetsAt: resets, ObservedAt: observed}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resets := func() []int64 {
+		t.Helper()
+		var out []int64
+		rows, err := st.db.QueryContext(ctx, `SELECT resets_at FROM windows ORDER BY id`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var r int64
+			if err := rows.Scan(&r); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, r)
+		}
+		return out
+	}
+	observe(1, reset.Add(time.Second), at)
+	observe(2, reset, at.Add(time.Minute))
+	observe(3, reset.Add(time.Second), at.Add(2*time.Minute))
+	if got := resets(); len(got) != 1 || got[0] != reset.Unix() {
+		t.Fatalf("resets = %v, want one window resetting at %d", got, reset.Unix())
+	}
+	// A window stored before keeps the rounded reset until the repair.
+	if _, err := st.db.ExecContext(ctx, `UPDATE windows SET resets_at=?`, reset.Add(time.Second).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx, `DELETE FROM meta WHERE key='window_resets_earliest'`); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if st, err = Open(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if got := resets(); len(got) != 1 || got[0] != reset.Unix() {
+		t.Fatalf("resets after the repair = %v", got)
+	}
+}
+
+// An account adopting history can find its window under several unknown
+// accounts at once; the one window left takes in every copy. An unknown
+// account named after no plan keeps the plan its windows report.
+func TestAdoptedHistoryMergesEveryCopy(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	reset := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC).Unix()
+	insert := func(account, plan string, first, last int64, maxPercent, lastPercent float64) {
+		t.Helper()
+		if _, err := st.db.ExecContext(ctx, `INSERT INTO windows(provider,account,plan,limit_key,label,window_minutes,resets_at,
+			first_seen,last_seen,max_percent,last_percent) VALUES(?,?,?,'codex:10080','codex',10080,?,?,?,?,?)`,
+			Codex, account, plan, reset, first, last, maxPercent, lastPercent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("acct", "plus", 100, 200, 5, 5)
+	insert(HistoryPrefix+"plus:"+fmt.Sprint(reset), "plus", 50, 300, 7, 7)
+	insert(HistoryPrefix+":"+fmt.Sprint(reset+1), "plus", 80, 250, 9, 6)
+	unknown, err := st.HistoryAccounts(ctx, Codex)
+	if err != nil || len(unknown) != 2 || unknown[0].Plan != "plus" || unknown[1].Plan != "plus" {
+		t.Fatalf("unknown = %+v %v", unknown, err)
+	}
+	if err := st.adoptHistory(ctx, "acct", "codex:10080", time.Unix(reset, 0)); err != nil {
+		t.Fatal(err)
+	}
+	windows, err := st.Windows(ctx, Codex, 10)
+	if err != nil || len(windows) != 1 {
+		t.Fatalf("windows = %+v %v", windows, err)
+	}
+	w := windows[0]
+	if w.Account != "acct" || w.FirstSeen.Unix() != 50 || w.LastSeen.Unix() != 300 || w.MaxPercent != 9 || w.LastPercent != 7 {
+		t.Fatalf("window = %+v", w)
+	}
+}
+
+// Antigravity running with no account signed in gives readings that belong to
+// no one: none are kept, and the state says so.
+func TestAntigravityCollectorKeepsNothingSignedOut(t *testing.T) {
+	st := openTestStore(t)
+	gemini := t.TempDir()
+	daemon := filepath.Join(gemini, "antigravity", "daemon")
+	if err := os.MkdirAll(daemon, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"userStatus":{"cascadeModelConfigData":{"clientModelConfigs":[{"label":"Gemini 4 Argon (High)","modelId":"gemini-4-argon-high","quotaInfo":{"remainingFraction":0.25,"resetTime":"2026-11-10T06:00:00Z"}}]}}}`)
+	}))
+	defer server.Close()
+	data, _ := json.Marshal(map[string]any{"httpPort": server.Listener.Addr().(*net.TCPAddr).Port, "csrfToken": "csrf"})
+	if err := os.WriteFile(filepath.Join(daemon, "hub_1.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 8, 6, 0, 0, 0, time.UTC)
+	collector := &AntigravityCollector{Store: st, GeminiHome: gemini, Now: func() time.Time { return now }}
+	if err := collector.Collect(context.Background()); !errors.Is(err, ErrAntigravitySignedOut) {
+		t.Fatalf("error = %v", err)
+	}
+	windows, _ := st.Windows(context.Background(), Antigravity, 10)
+	accounts, _ := st.Accounts(context.Background(), Antigravity)
+	if len(windows) != 0 || len(accounts) != 0 {
+		t.Fatalf("windows = %+v, accounts = %+v", windows, accounts)
+	}
 }

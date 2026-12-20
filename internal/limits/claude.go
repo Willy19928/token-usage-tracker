@@ -136,47 +136,20 @@ func (c *ClaudeCollector) Collect(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if c.profileFor != token {
-		// Readings are kept only under the account they belong to: one
-		// without it would show as a separate, unrecorded account.
-		account, err := c.fetchProfile(ctx, token)
-		if errors.Is(err, errClaudeUnauthorized) {
-			// Without a refreshed login the usage request fails the same way.
-			if token, err = c.accessToken(ctx, token); err != nil {
-				return err
-			}
-			account, err = c.fetchProfile(ctx, token)
-		}
-		if err == nil && account.ID == "" {
-			err = errors.New("沒有帳號識別碼")
-		}
-		switch {
-		case err == nil:
-			c.account, c.profileFor = account, token
-		default:
-			// The profile request can fail or hang for a while. Claude Code
-			// keeps the signed-in account in its own state file; use it, and
-			// ask for the profile again next pass. With neither, this pass
-			// records nothing.
-			local, ok := c.localAccount()
-			if !ok {
-				return fmt.Errorf("claude profile: %w", err)
-			}
-			c.account = local
-		}
+	if token, err = c.readAccount(ctx, token); err != nil {
+		return err
 	}
 	var body map[string]json.RawMessage
 	err = c.get(ctx, cmp.Or(c.UsageURL, claudeUsageURL), token, &body)
 	if errors.Is(err, errClaudeUnauthorized) {
 		// The saved expiry can be wrong, for example after another program
-		// refreshed the login: refresh once and retry. The login is the same,
-		// so the account read for the old token stays.
-		rejected := token
-		if token, err = c.accessToken(ctx, rejected); err == nil {
-			if c.profileFor == rejected {
-				c.profileFor = token
+		// refreshed the login, and the login saved now may be another
+		// account's: take it, read its account again and retry once.
+		if token, err = c.accessToken(ctx, token); err == nil {
+			c.profileFor = ""
+			if token, err = c.readAccount(ctx, token); err == nil {
+				err = c.get(ctx, cmp.Or(c.UsageURL, claudeUsageURL), token, &body)
 			}
-			err = c.get(ctx, cmp.Or(c.UsageURL, claudeUsageURL), token, &body)
 		}
 	}
 	if err != nil {
@@ -298,6 +271,40 @@ func claudeNamedLimits(body map[string]json.RawMessage) []Observation {
 	return out
 }
 
+// readAccount sets the account the login of token belongs to, unless it was
+// read for token already, and returns the token to use: a rejected one is
+// refreshed first. Readings are kept only under the account they belong to:
+// one without it would show as a separate, unrecorded account.
+func (c *ClaudeCollector) readAccount(ctx context.Context, token string) (string, error) {
+	if c.profileFor == token {
+		return token, nil
+	}
+	account, err := c.fetchProfile(ctx, token)
+	if errors.Is(err, errClaudeUnauthorized) {
+		// Without a refreshed login the usage request fails the same way.
+		if token, err = c.accessToken(ctx, token); err != nil {
+			return "", err
+		}
+		account, err = c.fetchProfile(ctx, token)
+	}
+	if err == nil && account.ID == "" {
+		err = errors.New("沒有帳號識別碼")
+	}
+	if err == nil {
+		c.account, c.profileFor = account, token
+		return token, nil
+	}
+	// The profile request can fail or hang for a while. Claude Code keeps the
+	// signed-in account in its own state file; use it, and ask for the
+	// profile again next pass. With neither, this pass records nothing.
+	local, ok := c.localAccount()
+	if !ok {
+		return "", fmt.Errorf("claude profile: %w", err)
+	}
+	c.account = local
+	return token, nil
+}
+
 // accessToken returns a valid access token, refreshing and saving the login
 // first when it expires soon or is rejected, the token a request was just
 // refused with. A rejected token is refreshed only while it is still the
@@ -370,10 +377,19 @@ func (c *ClaudeCollector) accessToken(ctx context.Context, rejected string) (str
 		owned["refreshTokenExpiresAt"] = now.Add(time.Duration(refreshed.RefreshTokenExpiresIn) * time.Second).UnixMilli()
 	}
 	// Re-read right before writing so a concurrent Claude Code save wins
-	// for every field this refresh does not own.
+	// for every field this refresh does not own. A login that changed
+	// meanwhile, refreshed by Claude Code or another sign-in, is newer than
+	// this refresh and stays.
 	file, oauth, onDisk, err := loadClaudeLogin(path)
 	if err != nil {
 		return "", err
+	}
+	if onDisk != refresh {
+		access, _ := oauth["accessToken"].(string)
+		if access == "" {
+			return "", ErrClaudeSignedOut
+		}
+		return access, nil
 	}
 	for key, value := range owned {
 		oauth[key] = value

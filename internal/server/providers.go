@@ -97,9 +97,7 @@ func formatRevision(revisions ...uint64) string {
 func mergeSummary(a, b model.Summary) model.Summary {
 	out := a
 	out.Usage = a.Usage.Add(b.Usage)
-	out.Modes.Regular = a.Modes.Regular.Add(b.Modes.Regular)
-	out.Modes.Fast = a.Modes.Fast.Add(b.Modes.Fast)
-	out.Modes.Unknown = a.Modes.Unknown.Add(b.Modes.Unknown)
+	out.Modes = a.Modes.Plus(b.Modes)
 	out.GrandTotal = out.Usage.Total
 	out.EventCount += b.EventCount
 	out.SessionCount += b.SessionCount
@@ -113,22 +111,22 @@ func mergeSummary(a, b model.Summary) model.Summary {
 	return out
 }
 
+// mergePoints adds points of the same start: an hour's label repeats when
+// clocks go back.
 func mergePoints(a, b []model.Point) []model.Point {
-	byKey := make(map[string]int, len(a))
+	byKey := make(map[int64]int, len(a))
 	out := append([]model.Point{}, a...)
 	for index, point := range out {
-		byKey[point.Date] = index
+		byKey[point.Time.Unix()] = index
 	}
 	for _, point := range b {
-		if index, ok := byKey[point.Date]; ok {
+		if index, ok := byKey[point.Time.Unix()]; ok {
 			current := &out[index]
 			current.Usage = current.Usage.Add(point.Usage)
-			current.Modes.Regular = current.Modes.Regular.Add(point.Modes.Regular)
-			current.Modes.Fast = current.Modes.Fast.Add(point.Modes.Fast)
-			current.Modes.Unknown = current.Modes.Unknown.Add(point.Modes.Unknown)
+			current.Modes = current.Modes.Plus(point.Modes)
 			continue
 		}
-		byKey[point.Date] = len(out)
+		byKey[point.Time.Unix()] = len(out)
 		out = append(out, point)
 	}
 	ledger.SortPoints(out)
@@ -145,9 +143,7 @@ func mergeBreakdown(a, b []model.BreakdownItem) []model.BreakdownItem {
 		if index, ok := byKey[item.Key]; ok {
 			current := &out[index]
 			current.Usage = current.Usage.Add(item.Usage)
-			current.Modes.Regular = current.Modes.Regular.Add(item.Modes.Regular)
-			current.Modes.Fast = current.Modes.Fast.Add(item.Modes.Fast)
-			current.Modes.Unknown = current.Modes.Unknown.Add(item.Modes.Unknown)
+			current.Modes = current.Modes.Plus(item.Modes)
 			current.Events += item.Events
 			current.Sessions += item.Sessions
 			continue

@@ -46,7 +46,7 @@ func (s *Store) RetimeTurnEvents(ctx context.Context, sessionID, turnID string, 
 		}
 		result, err := s.writer().ExecContext(ctx, `UPDATE usage_events SET usage_at=?,local_date=?,local_hour=?,hour_start=?
 			WHERE provenance='session_jsonl' AND session_id=? AND turn_id=? AND usage_at=?`,
-			to.Unix(), local.Format("2006-01-02"), local.Format("2006-01-02T15"), unixOrZero(hourStart(local)),
+			to.Unix(), local.Format("2006-01-02"), local.Format("2006-01-02T15"), unixOrZero(HourStart(local)),
 			sessionID, turnID, at.Unix())
 		if err != nil {
 			return moved, err

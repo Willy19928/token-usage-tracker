@@ -24,8 +24,8 @@ const (
 // Status describes the latest collection attempt for one provider.
 type Status struct {
 	State       string    `json:"state"`
-	LastAttempt time.Time `json:"last_attempt,omitempty"`
-	LastSuccess time.Time `json:"last_success,omitempty"`
+	LastAttempt time.Time `json:"last_attempt,omitzero"`
+	LastSuccess time.Time `json:"last_success,omitzero"`
 	Error       string    `json:"error,omitempty"`
 }
 
@@ -201,7 +201,7 @@ func (m *Manager) Collect(ctx context.Context, provider string) {
 		switch {
 		case err == nil:
 			s.State, s.Error, s.LastSuccess = StateOK, "", started
-		case errors.Is(err, ErrClaudeSignedOut):
+		case errors.Is(err, ErrClaudeSignedOut), errors.Is(err, ErrAntigravitySignedOut):
 			s.State, s.Error = StateSignedOut, ""
 		case errors.Is(err, ErrAntigravityClosed):
 			s.State, s.Error = StateClosed, ""

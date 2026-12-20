@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -172,17 +173,17 @@ func TestAntigravityRenamedGeminiKeepsItsHistory(t *testing.T) {
 
 func TestAntigravityPricesHeliumCacheWritesAndFlashLite(t *testing.T) {
 	writes := AntigravityRecord{Model: "gemini-helium", Totals: agTotals{Input: 1000, CacheCreation: 1000000, Output: 100, Total: 1001100}}
-	if p := priceAntigravity(writes, time.Date(2027, 1, 11, 0, 0, 0, 0, time.UTC), nil); p.Priced || p.ReasonKind != "cache_write_rate_missing" {
+	if p := priceAntigravity(writes, time.Date(2027, 1, 11, 0, 0, 0, 0, time.UTC), nil, time.UTC); p.Priced || p.ReasonKind != "cache_write_rate_missing" {
 		t.Errorf("helium cache writes before 2027-01-12 = %+v", p)
 	}
-	if p := priceAntigravity(writes, time.Date(2027, 1, 12, 0, 0, 0, 0, time.UTC), nil); !p.Priced || p.CacheWriteNano != usdNano(1000000, 1.875) {
+	if p := priceAntigravity(writes, time.Date(2027, 1, 12, 0, 0, 0, 0, time.UTC), nil, time.UTC); !p.Priced || p.CacheWriteNano != usdNano(1000000, 1.875) {
 		t.Errorf("helium cache writes from 2027-01-12 = %+v", p)
 	}
 	lite := AntigravityRecord{Model: "gemini-3.5-flash-lite", Totals: agTotals{Input: 1000, Cached: 2000, Output: 100, Total: 3100}}
-	if p := priceAntigravity(lite, time.Date(2026, 7, 20, 0, 0, 0, 0, time.UTC), nil); p.Priced {
+	if p := priceAntigravity(lite, time.Date(2026, 7, 20, 0, 0, 0, 0, time.UTC), nil, time.UTC); p.Priced {
 		t.Errorf("flash-lite before its release = %+v", p)
 	}
-	p := priceAntigravity(lite, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), nil)
+	p := priceAntigravity(lite, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), nil, time.UTC)
 	if !p.Priced || p.RegularNano != usdNano(1000, .3) || p.CachedNano != usdNano(2000, .03) || p.OutputNano != usdNano(100, 2.5) {
 		t.Errorf("flash-lite = %+v", p)
 	}
@@ -454,5 +455,87 @@ func TestAntigravityStepUsageBesideContextSize(t *testing.T) {
 	e := antigravityEntries(t, openAntigravityHome(t, home))["1"]
 	if e.Model != "gemini-4-neon" || e.TokenSource != "steps-metadata" || e.Usage.Total != 550 {
 		t.Fatalf("step = %+v", e)
+	}
+}
+
+// A model chosen again in the transcript after a picker choice it never saw
+// applies again: a choice is an event, not a state the transcript keeps.
+func TestAntigravityTranscriptChoiceAfterPickerChoice(t *testing.T) {
+	home := t.TempDir()
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	writeAntigravityDB(t, filepath.Join(home, "antigravity", "conversations", "conv-1.db"),
+		agTestStep{idx: 1, at: at, model: "claude-opus-5-5", genUsage: agTestUsageID(100, 0, 0, 10, "resp-1")},
+		agTestStep{idx: 2, at: at.Add(time.Minute), model: "gemini-4-neon", label: "Gemini 4 Neon (XHigh)", genUsage: agTestUsageID(200, 0, 0, 20, "resp-2")},
+		agTestStep{idx: 3, at: at.Add(3 * time.Minute), noGenMeta: true, checkpoint: true, stepUsage: agTestUsageID(3000, 0, 0, 100, "resp-3")},
+	)
+	writeLines(t, agTranscriptPath(home, "conv-1"),
+		"{\"type\":\"USER_INPUT\",\"content\":\"The user changed setting `Model Selection` from A to Claude Opus 5.5 (Thinking).\",\"created_at\":\"2026-12-01T00:00:00Z\"}",
+		`{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-01T00:00:00Z","content":"a"}`,
+		`{"type":"USER_INPUT","created_at":"2026-12-01T00:00:30Z","content":"next"}`,
+		`{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-12-01T00:01:00Z","content":"b"}`,
+		`{"type":"TASK_COMPLETED","created_at":"2026-12-01T00:01:30Z"}`,
+		"{\"type\":\"USER_INPUT\",\"content\":\"The user changed setting `Model Selection` from Gemini 4 Neon (XHigh) to Claude Opus 5.5 (Thinking).\",\"created_at\":\"2026-12-01T00:02:00Z\"}",
+		`{"type":"CHECKPOINT","step_index":3,"created_at":"2026-12-01T00:03:00Z","content":"summary"}`,
+	)
+	entries := antigravityEntries(t, openAntigravityHome(t, home))
+	want := map[string]string{"1": "claude-opus-5-5", "2": "gemini-4-neon", "3": "claude-opus-5-5"}
+	for step, model := range want {
+		if entries[step].Model != model {
+			t.Errorf("step %s = %+v, want %s", step, entries[step], model)
+		}
+	}
+}
+
+// Antigravity trims the start of a long conversation from its transcript; the
+// steps there still set the model a first step that names none runs on.
+func TestAntigravityTrimmedStartSetsTheModel(t *testing.T) {
+	home := t.TempDir()
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	writeAntigravityDB(t, filepath.Join(home, "antigravity", "conversations", "conv-1.db"),
+		agTestStep{idx: 1, at: at, model: "gemini-4-neon", label: "Gemini 4 Neon (XHigh)", genUsage: agTestUsageID(100, 0, 0, 10, "resp-1")},
+		agTestStep{idx: 2, at: at.Add(time.Minute), noGenMeta: true, checkpoint: true, stepUsage: agTestUsageID(3000, 0, 0, 100, "resp-2")},
+	)
+	writeLines(t, agTranscriptPath(home, "conv-1"),
+		`{"type":"CHECKPOINT","step_index":2,"created_at":"2026-12-01T00:01:00Z","content":"summary"}`,
+	)
+	entries := antigravityEntries(t, openAntigravityHome(t, home))
+	if len(entries) != 2 || entries["1"].Model != "gemini-4-neon" || entries["2"].Model != "gemini-4-neon" {
+		t.Fatalf("entries = %+v", entries)
+	}
+}
+
+// A worker step's record shows the worker's own label whether the
+// conversation is read with its transcript or from its database alone.
+func TestAntigravityWorkerStepLabelIsTheSameEitherWay(t *testing.T) {
+	home := t.TempDir()
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	db := filepath.Join(home, "antigravity", "conversations", "conv-1.db")
+	writeAntigravityDB(t, db,
+		agTestStep{idx: 1, at: at, model: "gemini-pro-orchestrator-neon-a", label: "Orchestrator (Neon)", genUsage: agTestUsageID(100, 0, 0, 10, "resp-1")},
+		agTestStep{idx: 2, at: at.Add(time.Minute), model: "gemini-hydrogen-worker", label: "Gemini Flash", genUsage: agTestUsageID(200, 0, 0, 20, "resp-2")},
+		agTestStep{idx: 3, at: at.Add(2 * time.Minute), model: "gemini-pro-orchestrator-neon-a", genUsage: agTestUsageID(300, 0, 0, 30, "resp-3")},
+	)
+	transcript := agTranscriptPath(home, "conv-1")
+	writeLines(t, transcript,
+		`{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-01T00:00:00Z","content":"a"}`,
+		`{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-12-01T00:01:00Z","content":"b"}`,
+		`{"type":"PLANNER_RESPONSE","step_index":3,"created_at":"2026-12-01T00:02:00Z","content":"c"}`,
+	)
+	labels := func(source agSource) map[int64]string {
+		t.Helper()
+		records, _, _ := parseAntigravityConversation(context.Background(), source)
+		out := map[int64]string{}
+		for _, r := range records {
+			if r.StepIndex != nil && r.SelectedModel != nil {
+				out[*r.StepIndex] = *r.SelectedModel
+			}
+		}
+		return out
+	}
+	with := labels(agSource{Path: transcript, Transcript: transcript, DB: db})
+	alone := labels(agSource{Path: transcript, DB: db})
+	want := map[int64]string{1: "Orchestrator (Neon)", 2: "Gemini Flash", 3: "Orchestrator (Neon)"}
+	if fmt.Sprint(with) != fmt.Sprint(want) || fmt.Sprint(alone) != fmt.Sprint(want) {
+		t.Fatalf("with transcript %v, alone %v, want %v", with, alone, want)
 	}
 }

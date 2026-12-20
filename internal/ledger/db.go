@@ -126,13 +126,6 @@ func parseJSTime(value string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-var taipei = func() *time.Location {
-	loc, err := time.LoadLocation("Asia/Taipei")
-	if err != nil {
-		return time.FixedZone("Asia/Taipei", 8*3600)
-	}
-	return loc
-}()
-
-// taipeiDay is the calendar day used for date-effective rates.
-func taipeiDay(value time.Time) string { return value.In(taipei).Format("2006-01-02") }
+// dayIn is the calendar day a dated rate set in the pricing dialog is
+// matched on: the measurement time zone's, as for Codex.
+func dayIn(value time.Time, loc *time.Location) string { return value.In(loc).Format("2006-01-02") }

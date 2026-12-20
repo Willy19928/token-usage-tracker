@@ -56,3 +56,8 @@ func (m *ModeUsage) Add(usage TokenUsage, mode string) {
 }
 
 func (m *ModeUsage) Complete(total TokenUsage) { m.Regular = total.Sub(m.Fast) }
+
+// Plus is both usages' modes together.
+func (m ModeUsage) Plus(o ModeUsage) ModeUsage {
+	return ModeUsage{Regular: m.Regular.Add(o.Regular), Fast: m.Fast.Add(o.Fast), Unknown: m.Unknown.Add(o.Unknown)}
+}

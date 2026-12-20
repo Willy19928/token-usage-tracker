@@ -589,3 +589,50 @@ func TestTierAppliedWithinTurnLeavesEarlierRequests(t *testing.T) {
 	}
 	check("rebuilt")
 }
+
+// A rollout Codex rewrote has one time on every record; the turn's start
+// times its records, so a tier applied within the turn still leaves the
+// requests before it.
+func TestTierAppliedWithinRewrittenTurnLeavesEarlierRequests(t *testing.T) {
+	ctx := context.Background()
+	st, home, _, dbPath := settingsFixture(t)
+	const flat = "2026-09-08T01:00:00Z"
+	started, err := time.Parse(time.RFC3339, flat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, "sessions", "rollout-2026-09-08T01-00-00-"+settingsThread+".jsonl")
+	appendAccounting(t, path, `{"timestamp":"`+flat+`","type":"session_meta","payload":{"id":"`+settingsThread+`"}}`+"\n"+
+		`{"timestamp":"`+flat+`","type":"compacted","payload":{"message":"","window_number":2,"replacement_history":[]}}`+"\n"+
+		fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"task_started","turn_id":"switched","started_at":%d}}`, flat, started.Unix()+300)+"\n"+
+		newerTurnContext("switched", "gpt-6.3-astra")+modelRecord("switched", "before", "", 10)+
+		settingsLine(settingsThread, "gpt-6.3-astra", `"priority"`)+modelRecordTotal("switched", "after", "", 20, 30))
+	check := func(label string) {
+		t.Helper()
+		if a, b := requestMode(t, st, "before"), requestMode(t, st, "after"); a.ServiceMode != model.ModeUnknown || b.ServiceMode != model.ModeFast {
+			t.Fatalf("%s: before=%+v after=%+v", label, a, b)
+		}
+	}
+	scanResponses(t, st, home)
+	check("live")
+	st.Close()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`UPDATE meta SET value='6' WHERE key='mode_backfill_version'`)
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err = store.Open(dbPath); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	scanResponses(t, st, home)
+	check("read again")
+	if _, err := (&Scanner{Store: st}).Scan(ctx, []string{home}, true); err != nil {
+		t.Fatal(err)
+	}
+	check("rebuilt")
+}

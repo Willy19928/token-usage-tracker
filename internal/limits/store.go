@@ -150,7 +150,8 @@ CREATE TABLE IF NOT EXISTS account_log (
 CREATE TABLE IF NOT EXISTS file_cursors (
 	path TEXT PRIMARY KEY,
 	offset INTEGER NOT NULL,
-	size INTEGER NOT NULL
+	size INTEGER NOT NULL,
+	boundary TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS meta (
 	key TEXT PRIMARY KEY,
@@ -158,11 +159,11 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 CREATE TABLE IF NOT EXISTS codex_usage_accounts (
 	home TEXT NOT NULL,
-	minute INTEGER NOT NULL,
+	at INTEGER NOT NULL,
 	account TEXT NOT NULL,
-	PRIMARY KEY(home, minute)
+	PRIMARY KEY(home, at)
 );
-CREATE INDEX IF NOT EXISTS codex_usage_accounts_time ON codex_usage_accounts(minute);
+CREATE INDEX IF NOT EXISTS codex_usage_accounts_time ON codex_usage_accounts(at);
 CREATE INDEX IF NOT EXISTS codex_usage_accounts_account ON codex_usage_accounts(account);
 CREATE TABLE IF NOT EXISTS hidden_accounts (
 	provider TEXT NOT NULL,
@@ -184,6 +185,10 @@ func Open(directory string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	if err := migrateColumns(ctx, db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if _, err := db.ExecContext(ctx, schema); err != nil {
 		db.Close()
 		return nil, err
@@ -195,46 +200,102 @@ func Open(directory string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{db: db}
-	if err := s.reopenReportedWindows(ctx); err != nil {
+	if err := s.repair(ctx); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-// reportedWindowsReopened marks that Antigravity windows ended by a bucket
-// that was only missing from some readings have been reopened.
-const reportedWindowsReopened = "antigravity_reported_windows_reopened"
-
-// reopenReportedWindows runs once. Before 1.1.20 an Antigravity window ended
-// at its last reading whenever its bucket was missing from a summary: while a
-// disabled bucket reported no reset, or once the bucket left after its reset.
-// A bucket read again after that end had not gone, so its window runs to its
-// reset; one never read again is a bucket that is gone, and keeps its end.
-func (s *Store) reopenReportedWindows(ctx context.Context) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+// migrateColumns brings the tables of an earlier version to the schema's
+// columns. Before 1.1.24 the account that used Codex was kept per minute, in
+// a column named after it; rows written then still stand for their minute.
+func migrateColumns(ctx context.Context, db *sql.DB) error {
+	columns := func(table string) (map[string]bool, error) {
+		rows, err := db.QueryContext(ctx, `SELECT name FROM pragma_table_info(?)`, table)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		out := map[string]bool{}
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return nil, err
+			}
+			out[name] = true
+		}
+		return out, rows.Err()
+	}
+	accounts, err := columns("codex_usage_accounts")
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	var done string
-	switch err := tx.QueryRowContext(ctx, `SELECT value FROM meta WHERE key=?`, reportedWindowsReopened).Scan(&done); {
-	case err == nil:
-		return nil
-	case !errors.Is(err, sql.ErrNoRows):
+	if accounts["minute"] {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE codex_usage_accounts RENAME COLUMN minute TO at`); err != nil {
+			return err
+		}
+	}
+	cursors, err := columns("file_cursors")
+	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE windows SET ended_at=0 WHERE provider=? AND ended_at>0 AND ended_at=last_seen
+	if len(cursors) > 0 && !cursors["boundary"] {
+		_, err = db.ExecContext(ctx, `ALTER TABLE file_cursors ADD COLUMN boundary TEXT NOT NULL DEFAULT ''`)
+	}
+	return err
+}
+
+// repairs run once each, in order, on an existing database. Each is named by
+// the meta key that marks it done.
+var repairs = []struct {
+	key  string
+	stmt string
+	args []any
+}{
+	// Before 1.1.20 an Antigravity window ended at its last reading whenever
+	// its bucket was missing from a summary: while a disabled bucket reported
+	// no reset, or once the bucket left after its reset. A bucket read again
+	// after that end had not gone, so its window runs to its reset; one never
+	// read again is a bucket that is gone, and keeps its end.
+	{"antigravity_reported_windows_reopened", `UPDATE windows SET ended_at=0 WHERE provider=? AND ended_at>0 AND ended_at=last_seen
 		AND (EXISTS (SELECT 1 FROM readings AS r WHERE r.provider=windows.provider AND r.account=windows.account
 			AND r.limit_key=windows.limit_key AND r.observed_at>windows.ended_at)
 		OR EXISTS (SELECT 1 FROM latest AS l WHERE l.provider=windows.provider AND l.account=windows.account
-			AND l.limit_key=windows.limit_key AND l.observed_at>windows.ended_at))`, Antigravity); err != nil {
-		return err
+			AND l.limit_key=windows.limit_key AND l.observed_at>windows.ended_at))`, []any{Antigravity}},
+	// Before 1.1.24 a window kept the reset of its first reading, which can
+	// be rounded up a second; the earliest reading of the window is its reset.
+	{"window_resets_earliest", `UPDATE windows SET resets_at=(SELECT MIN(r.resets_at) FROM readings AS r
+		WHERE r.provider=windows.provider AND r.account=windows.account AND r.limit_key=windows.limit_key
+		AND r.resets_at BETWEEN windows.resets_at-? AND windows.resets_at)
+		WHERE EXISTS (SELECT 1 FROM readings AS r WHERE r.provider=windows.provider AND r.account=windows.account
+		AND r.limit_key=windows.limit_key AND r.resets_at BETWEEN windows.resets_at-? AND windows.resets_at-1)`,
+		[]any{int64(resetTolerance.Seconds()), int64(resetTolerance.Seconds())}},
+}
+
+// repair runs the repairs not yet done.
+func (s *Store) repair(ctx context.Context) error {
+	for _, r := range repairs {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		var done string
+		err = tx.QueryRowContext(ctx, `SELECT value FROM meta WHERE key=?`, r.key).Scan(&done)
+		if errors.Is(err, sql.ErrNoRows) {
+			if _, err = tx.ExecContext(ctx, r.stmt, r.args...); err == nil {
+				_, err = tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES(?,'1')`, r.key)
+			}
+			if err == nil {
+				err = tx.Commit()
+			}
+		}
+		tx.Rollback()
+		if err != nil {
+			return err
+		}
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES(?,'1')`, reportedWindowsReopened); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -337,9 +398,9 @@ func (s *Store) Observe(ctx context.Context, o Observation) error {
 			window_minutes=MAX(window_minutes, ?),
 			last_percent=CASE WHEN ?>=last_seen THEN ? ELSE last_percent END,
 			first_seen=MIN(first_seen, ?), last_seen=MAX(last_seen, ?),
-			max_percent=MAX(max_percent, ?) WHERE id=?`,
+			max_percent=MAX(max_percent, ?), resets_at=MIN(resets_at, ?) WHERE id=?`,
 			observed, o.Plan, o.Plan, observed, o.Label, o.Label, o.WindowMinutes,
-			observed, o.UsedPercent, observed, observed, o.UsedPercent, id)
+			observed, o.UsedPercent, observed, observed, o.UsedPercent, resets, id)
 	}
 	if err != nil {
 		return err
@@ -719,13 +780,19 @@ func (s *Store) adoptHistory(ctx context.Context, account, anchorKey string, res
 			return err
 		}
 	}
-	// The adopted window may already exist under the known account too.
-	if _, err := tx.ExecContext(ctx, `UPDATE windows AS w SET
+	// The adopted window may already exist under the known account too, more
+	// than once: the first copy takes in all the others.
+	if _, err := tx.ExecContext(ctx, `WITH copies AS (SELECT k.id AS keep, x.first_seen, x.max_percent, x.last_seen, x.last_percent
+			FROM windows AS k JOIN windows AS x ON x.provider=k.provider AND x.account=k.account AND x.limit_key=k.limit_key
+			AND x.started_at=k.started_at AND x.id>k.id AND ABS(x.resets_at-k.resets_at)<=?
+			WHERE k.provider=? AND k.account=?)
+		UPDATE windows AS w SET
 		first_seen=MIN(w.first_seen, d.first_seen), max_percent=MAX(w.max_percent, d.max_percent),
 		last_percent=CASE WHEN d.last_seen>w.last_seen THEN d.last_percent ELSE w.last_percent END,
 		last_seen=MAX(w.last_seen, d.last_seen)
-		FROM windows AS d WHERE w.provider=? AND w.account=? AND d.provider=w.provider AND d.account=w.account
-		AND d.limit_key=w.limit_key AND d.started_at=w.started_at AND d.id>w.id AND ABS(d.resets_at-w.resets_at)<=?`, Codex, account, tolerance); err != nil {
+		FROM (SELECT keep, MIN(first_seen) AS first_seen, MAX(max_percent) AS max_percent, MAX(last_seen) AS last_seen,
+			(SELECT c.last_percent FROM copies AS c WHERE c.keep=g.keep ORDER BY c.last_seen DESC LIMIT 1) AS last_percent
+			FROM copies AS g GROUP BY keep) AS d WHERE w.id=d.keep`, tolerance, Codex, account); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM windows WHERE provider=? AND account=? AND EXISTS (
@@ -742,10 +809,10 @@ func (s *Store) adoptHistory(ctx context.Context, account, anchorKey string, res
 	return nil
 }
 
-// putUsageAccounts records which account used Codex in each minute (Unix
-// seconds) of a home. With keep, minutes already recorded stay as they are.
-func (s *Store) putUsageAccounts(ctx context.Context, home string, minutes map[int64]string, keep bool) error {
-	if len(minutes) == 0 {
+// putUsageAccounts records which account used Codex at each time (Unix
+// seconds) in a home. With keep, times already recorded stay as they are.
+func (s *Store) putUsageAccounts(ctx context.Context, home string, times map[int64]string, keep bool) error {
+	if len(times) == 0 {
 		return nil
 	}
 	verb := "INSERT OR REPLACE"
@@ -757,9 +824,9 @@ func (s *Store) putUsageAccounts(ctx context.Context, home string, minutes map[i
 		return err
 	}
 	defer tx.Rollback()
-	for minute, account := range minutes {
-		if _, err := tx.ExecContext(ctx, verb+` INTO codex_usage_accounts(home,minute,account) VALUES(?,?,?)`,
-			home, minute, account); err != nil {
+	for at, account := range times {
+		if _, err := tx.ExecContext(ctx, verb+` INTO codex_usage_accounts(home,at,account) VALUES(?,?,?)`,
+			home, at, account); err != nil {
 			return err
 		}
 	}
@@ -768,6 +835,19 @@ func (s *Store) putUsageAccounts(ctx context.Context, home string, minutes map[i
 	}
 	s.usageAccounts.Add(1)
 	return nil
+}
+
+// usageAccountAt is the account recorded as using Codex in home at a time,
+// or "" when none is: one written at that second, or before 1.1.24 for its
+// minute.
+func (s *Store) usageAccountAt(ctx context.Context, home string, at int64) (string, error) {
+	var account string
+	err := s.db.QueryRowContext(ctx, `SELECT account FROM codex_usage_accounts WHERE home=? AND at BETWEEN ? AND ?
+		ORDER BY at DESC LIMIT 1`, home, at/60*60, at).Scan(&account)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return account, err
 }
 
 // TimeRange is a half-open span of time.
@@ -782,9 +862,15 @@ type HomeRange struct {
 // CodexUsageRanges returns the spans within [since, until) in which account
 // was the one counting Codex usage, each in the home where it did: two homes
 // signed in to different accounts at once count each to its own account.
+// Each recorded time holds until the home's next one: up to a minute when it
+// is another account's, as a time written before 1.1.24 stands for its whole
+// minute, and on to the next time when it is the same account's. The time
+// just before since tells whose the start of the span is.
 func (s *Store) CodexUsageRanges(ctx context.Context, account string, since, until time.Time) ([]HomeRange, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT home, minute, account FROM codex_usage_accounts WHERE minute>=? AND minute<?
-		ORDER BY home, minute`, since.Unix()/60*60, until.Unix())
+	// SQLite takes a bare column of a MAX() group from the row with the maximum.
+	rows, err := s.db.QueryContext(ctx, `SELECT home, at, account FROM codex_usage_accounts WHERE at>=? AND at<?
+		UNION ALL SELECT home, MAX(at), account FROM codex_usage_accounts WHERE at<? GROUP BY home
+		ORDER BY 1, 2`, since.Unix(), until.Unix(), since.Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -793,17 +879,23 @@ func (s *Store) CodexUsageRanges(ctx context.Context, account string, since, unt
 	open := false
 	for rows.Next() {
 		var home, owner string
-		var minute int64
-		if err := rows.Scan(&home, &minute, &owner); err != nil {
+		var at int64
+		if err := rows.Scan(&home, &at, &owner); err != nil {
 			return nil, err
 		}
+		start := time.Unix(at, 0).UTC()
+		last := len(out) - 1
+		sameHome := open && out[last].Home == home
 		if owner != account {
+			if sameHome && start.Before(out[last].Until) {
+				out[last].Until = start
+			}
 			open = false
 			continue
 		}
-		start, end := time.Unix(minute, 0).UTC(), time.Unix(minute+60, 0).UTC()
-		if open && out[len(out)-1].Home == home {
-			out[len(out)-1].Until = end
+		end := start.Add(time.Minute)
+		if sameHome {
+			out[last].Until = end
 		} else {
 			out = append(out, HomeRange{Home: home, TimeRange: TimeRange{Since: start, Until: end}})
 			open = true
@@ -812,15 +904,19 @@ func (s *Store) CodexUsageRanges(ctx context.Context, account string, since, unt
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	for i := range out {
-		if out[i].Since.Before(since) {
-			out[i].Since = since
+	kept := out[:0]
+	for _, r := range out {
+		if r.Since.Before(since) {
+			r.Since = since
 		}
-		if out[i].Until.After(until) {
-			out[i].Until = until
+		if r.Until.After(until) {
+			r.Until = until
+		}
+		if r.Until.After(r.Since) {
+			kept = append(kept, r)
 		}
 	}
-	return out, nil
+	return kept, nil
 }
 
 func abs64(value int64) int64 {
@@ -1050,7 +1146,8 @@ func (s *Store) HistoryAccounts(ctx context.Context, provider string) ([]Account
 		a.FirstSeen, a.LastSeen = time.Unix(first, 0).UTC(), time.Unix(last, 0).UTC()
 		parts := strings.Split(strings.TrimPrefix(a.ID, HistoryPrefix), ":")
 		if len(parts) == 2 {
-			a.Plan = parts[0]
+			// A name without a plan keeps the plan its windows report.
+			a.Plan = cmp.Or(parts[0], a.Plan)
 			if unix, err := strconv.ParseInt(parts[1], 10, 64); err == nil {
 				a.AnchorResetsAt = time.Unix(unix, 0).UTC()
 			}
@@ -1080,17 +1177,25 @@ func (s *Store) Accounts(ctx context.Context, provider string) ([]Account, error
 	return out, rows.Err()
 }
 
-func (s *Store) cursor(ctx context.Context, path string) (offset, size int64, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT offset,size FROM file_cursors WHERE path=?`, path).Scan(&offset, &size)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, 0, nil
-	}
-	return offset, size, err
+// fileCursor is how far a rollout was read: offset into it, its size then,
+// and a hash of the bytes before offset ("" when not known).
+type fileCursor struct {
+	offset, size int64
+	boundary     string
 }
 
-func (s *Store) putCursor(ctx context.Context, path string, offset, size int64) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO file_cursors(path,offset,size) VALUES(?,?,?)
-		ON CONFLICT(path) DO UPDATE SET offset=excluded.offset,size=excluded.size`, path, offset, size)
+func (s *Store) cursor(ctx context.Context, path string) (fileCursor, error) {
+	var c fileCursor
+	err := s.db.QueryRowContext(ctx, `SELECT offset,size,boundary FROM file_cursors WHERE path=?`, path).Scan(&c.offset, &c.size, &c.boundary)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fileCursor{}, nil
+	}
+	return c, err
+}
+
+func (s *Store) putCursor(ctx context.Context, path string, c fileCursor) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO file_cursors(path,offset,size,boundary) VALUES(?,?,?,?)
+		ON CONFLICT(path) DO UPDATE SET offset=excluded.offset,size=excluded.size,boundary=excluded.boundary`, path, c.offset, c.size, c.boundary)
 	return err
 }
 

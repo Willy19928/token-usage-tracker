@@ -23,6 +23,10 @@ func OpenRolloutAt(path string, offset int64) (io.ReadCloser, error) {
 	return openRolloutAt(path, offset)
 }
 
+// RolloutBoundary identifies the bytes of a rollout that end at offset, so a
+// reader resuming there can tell whether what it read is still in place.
+func RolloutBoundary(path string, offset int64) (string, error) { return hashBoundary(path, offset) }
+
 // RolloutOpenedAt is the outer timestamp of a rollout's session_meta line.
 // Codex repeats it on every record of a rollout it rewrote from a later
 // compaction window.

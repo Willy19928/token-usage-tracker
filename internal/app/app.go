@@ -36,7 +36,7 @@ import (
 )
 
 var (
-	Version   = "1.1.23"
+	Version   = "1.1.24"
 	Commit    = "dev"
 	BuildDate = "unknown"
 )
@@ -228,7 +228,7 @@ func openState() (*runtimeState, error) {
 		},
 		Address: cfg.ListenAddress, Port: cfg.Port, Version: Version,
 	}
-	ledgers, err := openLedgers(paths, scanInterval(cfg))
+	ledgers, err := openLedgers(paths, scanInterval(cfg), st.Location())
 	if err != nil {
 		st.Close()
 		return nil, err
@@ -273,8 +273,8 @@ func scanInterval(cfg config.Config) time.Duration {
 }
 
 // openLedgers opens the Claude Code and Antigravity ledgers in their
-// subfolders of the service folder.
-func openLedgers(paths config.Paths, interval time.Duration) ([]*ledger.Provider, error) {
+// subfolders of the service folder; loc is the measurement time zone.
+func openLedgers(paths config.Paths, interval time.Duration, loc *time.Location) ([]*ledger.Provider, error) {
 	claudeDir, agDir := ledgerDirs(paths)
 	claude, err := ledger.OpenClaude(claudeDir, nil)
 	if err != nil {
@@ -287,7 +287,7 @@ func openLedgers(paths config.Paths, interval time.Duration) ([]*ledger.Provider
 	}
 	providers := []*ledger.Provider{claude, ag}
 	for _, p := range providers {
-		p.ScanInterval = interval
+		p.ScanInterval, p.Location = interval, loc
 		if err := p.Reload(context.Background()); err != nil {
 			log.Printf("%s ledger load: %v", p.Label, err)
 		}

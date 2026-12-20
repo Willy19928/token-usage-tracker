@@ -243,7 +243,7 @@ func TestIngestFailureRollsBackEventModesAndCursor(t *testing.T) {
 			if after.Offset != before.Offset {
 				t.Fatal("cursor advanced on rollback")
 			}
-			mode, err := st.ModeForTurn(ctx, home, "scope-test", "two")
+			mode, _, err := st.ModeForTurn(ctx, home, "scope-test", "two")
 			if err != nil || mode.ServiceMode != "unknown" {
 				t.Fatalf("mode escaped rollback: %+v %v", mode, err)
 			}

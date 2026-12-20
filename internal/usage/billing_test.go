@@ -3,6 +3,7 @@ package usage
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -266,5 +267,68 @@ func TestPlanBackfillCorrectsReviewTurns(t *testing.T) {
 	}
 	if got := billingTotal(t, st, "api"); got != 7 {
 		t.Fatalf("api total after reading the rollouts again = %d", got)
+	}
+}
+
+// The plan backfill reads a file as the live scan does: a request record moves
+// the file to the turn it names, and a token count with no usage names no plan.
+func TestPlanBackfillMatchesLiveScan(t *testing.T) {
+	st, home, _ := accountingFixture(t)
+	ctx := context.Background()
+	const session = "plan-turns"
+	at := "2026-09-08T01:00:00Z"
+	count := func(limits, info string) string {
+		return fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"token_count","rate_limits":%s,"info":%s}}`, at, limits, info) + "\n"
+	}
+	appendAccounting(t, filepath.Join(home, "sessions", session+".jsonl"), `{"type":"session_meta","payload":{"id":"`+session+`"}}`+"\n"+
+		accountingTurn("first")+
+		count(plusLimits, fmt.Sprintf(`{"total_token_usage":%s,"last_token_usage":%s}`, usage(10, 0, 0, 0, 0, 10), usage(10, 0, 0, 0, 0, 10)))+
+		accountingTurn("second")+count(noPlan, "null")+
+		fmt.Sprintf(`{"timestamp":%q,"type":"token_usage_record","payload":{"thread_id":%q,"turn_id":"third","response_id":"r3","usage":%s,"turn_token_usage":%s}}`,
+			at, session, usage(5, 0, 0, 0, 0, 5), usage(5, 0, 0, 0, 0, 5))+"\n"+
+		count(plusLimits, fmt.Sprintf(`{"total_token_usage":%s,"last_token_usage":%s}`, usage(15, 0, 0, 0, 0, 15), usage(5, 0, 0, 0, 0, 5))))
+	scan := &Scanner{Store: st}
+	if _, err := scan.Scan(ctx, []string{home}, false); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", st.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	plans := func() string {
+		t.Helper()
+		rows, err := db.Query(`SELECT turn_id, plan FROM turn_plans WHERE session_id=? ORDER BY turn_id`, session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var turn, plan string
+			if err := rows.Scan(&turn, &plan); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, turn+"="+plan)
+		}
+		return strings.Join(out, ",")
+	}
+	const want = "first=plus,third=plus"
+	if got := plans(); got != want {
+		t.Fatalf("live plans = %s, want %s", got, want)
+	}
+	if _, err := db.Exec(`DELETE FROM turn_plans; DELETE FROM plan_backfills; UPDATE meta SET value='2' WHERE key='plan_backfill_version'`); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if st, err = store.Open(st.DBPath()); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := (&Scanner{Store: st}).Scan(ctx, []string{home}, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := plans(); got != want {
+		t.Fatalf("backfilled plans = %s, want %s", got, want)
 	}
 }

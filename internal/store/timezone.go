@@ -18,7 +18,9 @@ func (s *Store) Location() *time.Location {
 	return time.Local
 }
 
-func hourStart(t time.Time) time.Time {
+// HourStart is the start of t's hour in t's own zone; two hours that share a
+// clock reading when clocks go back stay apart.
+func HourStart(t time.Time) time.Time {
 	return t.Add(-time.Duration(t.Minute())*time.Minute - time.Duration(t.Second())*time.Second - time.Duration(t.Nanosecond()))
 }
 
@@ -95,7 +97,7 @@ func (s *Store) initTimezone(ctx context.Context) error {
 		}
 		defer statement.Close()
 		for _, row := range pending {
-			if _, err = statement.ExecContext(ctx, hourStart(time.Unix(row.at, 0).In(s.location)).Unix(), row.id); err != nil {
+			if _, err = statement.ExecContext(ctx, HourStart(time.Unix(row.at, 0).In(s.location)).Unix(), row.id); err != nil {
 				return err
 			}
 		}

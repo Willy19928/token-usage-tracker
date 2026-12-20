@@ -275,9 +275,13 @@ func (s *Server) handleSessionPage(w http.ResponseWriter, r *http.Request, onlyE
 		return
 	}
 	w.Header().Set("Server-Timing", timing)
+	// An empty page is an empty list, never null.
+	if items == nil {
+		items = []store.SessionRow{}
+	}
 	var response any = items
 	if onlyEstimates {
-		response = estimates
+		response = append([]sessionEstimateResponseItem{}, estimates...)
 	} else if includeSessionEstimates(r) {
 		bySession := make(map[string]pricing.Estimate, len(estimates))
 		for _, item := range estimates {

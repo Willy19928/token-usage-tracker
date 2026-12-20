@@ -1593,7 +1593,8 @@ function codeText(key, codes = LIMIT_CODES) {
 function limitTime(value, options = {}) {
   if (!validTime(value)) return "—";
   const date = new Date(value);
-  const year = date.getFullYear() === new Date().getFullYear() ? {} : { year: "numeric" };
+  // The year is shown when it differs from this year in the measurement time zone.
+  const year = measuredDateKey(date).slice(0, 4) === measuredDateKey(new Date()).slice(0, 4) ? {} : { year: "numeric" };
   return i18n.formatDateTime(date, { timeZone: measurementTimezone, ...year, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", ...options });
 }
 
@@ -2044,8 +2045,9 @@ const LIMIT_RESET_TOLERANCE_MS = 2 * 60_000;
 function limitSegments(series, until) {
   const segments = [];
   for (const point of series.points || []) {
-    const resets = new Date(point.resets_at).getTime();
-    let segment = segments.find((item) => Math.abs(item.resets - resets) <= LIMIT_RESET_TOLERANCE_MS);
+    // A reading with no reset time runs until the chart's end.
+    const resets = validTime(point.resets_at) ? new Date(point.resets_at).getTime() : Infinity;
+    let segment = segments.find((item) => item.resets === resets || Math.abs(item.resets - resets) <= LIMIT_RESET_TOLERANCE_MS);
     if (!segment) segments.push(segment = { resets, points: [] });
     segment.points.push(point);
   }

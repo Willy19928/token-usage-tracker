@@ -165,7 +165,7 @@ func OpenClaude(directory string, roots []string) (*Provider, error) {
 		notes: []string{"fast", "us_region", "haiku_long_context"},
 	}
 	p.scan = func(ctx context.Context) error { _, err := scanClaude(ctx, db, roots, p.ScanInterval); return err }
-	p.load = func(ctx context.Context) ([]Entry, error) { return loadClaude(ctx, db) }
+	p.load = func(ctx context.Context) ([]Entry, error) { return loadClaude(ctx, db, p.location()) }
 	return p, nil
 }
 
@@ -663,7 +663,7 @@ func scanClaude(ctx context.Context, db *ledgerDB, homes []string, interval time
 			// A copy in the main conversation shows the saved sidechain row
 			// is the conversation's own request, not a replay; a main row
 			// stays one.
-			kept.IsSidechain = kept.IsSidechain && before.IsSidechain
+			kept.IsSidechain = r.IsSidechain && before.IsSidechain
 			if !merges || (kept.Totals == before.Totals && kept.IsSidechain == before.IsSidechain) {
 				continue
 			}
@@ -767,14 +767,14 @@ func uniqueStrings(values []string) []string {
 	return out
 }
 
-func priceClaude(r ClaudeRecord, overrides []DatedOverride) Price {
+func priceClaude(r ClaudeRecord, overrides []DatedOverride, loc *time.Location) Price {
 	at, _ := parseJSTime(r.Timestamp)
 	prompt := r.Totals.Input + r.Totals.Cached + r.Totals.CacheCreation
 	canonical, how := claudeRules.resolve(overrides, r.Model)
 	if how == mapUnpriced {
 		return unpriced("manual_unpriced", "已手動設為未定價")
 	}
-	manual := pickOverride(overrides, r.Model, taipeiDay(at), prompt, claudeCanonical)
+	manual := pickOverride(overrides, r.Model, dayIn(at, loc), prompt, claudeCanonical)
 	card := claudeRules.rate(canonical, at, prompt)
 	if manual == nil && card == nil {
 		return unpriced("unverified_rate", "模型或使用日期尚無已核實費率")
@@ -820,7 +820,7 @@ func priceClaude(r ClaudeRecord, overrides []DatedOverride) Price {
 	}
 }
 
-func loadClaude(ctx context.Context, db *ledgerDB) ([]Entry, error) {
+func loadClaude(ctx context.Context, db *ledgerDB, loc *time.Location) ([]Entry, error) {
 	rows, err := db.records(ctx)
 	if err != nil {
 		return nil, err
@@ -853,7 +853,7 @@ func loadClaude(ctx context.Context, db *ledgerDB) ([]Entry, error) {
 				Input: t.Input + t.Cached + t.CacheCreation, CachedInput: t.Cached, CacheWriteInput: t.CacheCreation,
 				Output: t.Output + t.Reasoning, ReasoningOutput: t.Reasoning, Total: t.Total,
 			},
-			Price: priceClaude(r, overrides),
+			Price: priceClaude(r, overrides, loc),
 			API:   claudeAPI(r.Model),
 		})
 	}

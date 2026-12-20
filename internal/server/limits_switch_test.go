@@ -86,7 +86,7 @@ func TestEndedCodexWindowTotalsFollowTheAccountMinutes(t *testing.T) {
 	if _, err := raw.Exec(`INSERT INTO meta(key,value) VALUES('codex_accounts_since',?)`, now.Add(-10*time.Hour).UTC().Format(time.RFC3339)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := raw.Exec(`INSERT INTO codex_usage_accounts(home,minute,account) VALUES(?,?,?)`, home, first.Unix()/60*60, account); err != nil {
+	if _, err := raw.Exec(`INSERT INTO codex_usage_accounts(home,at,account) VALUES(?,?,?)`, home, first.Unix()/60*60, account); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Observe(ctx, limits.Observation{Provider: limits.Codex, Account: account, Plan: "plus", Key: "codex:300", Label: "codex",

@@ -589,11 +589,12 @@ func (s *Store) InsertEvent(ctx context.Context, event model.UsageEvent, originP
 		event.MachineID = s.machine.ID
 	}
 	// A request keeps the mode found at its own record unless its turn has
-	// stronger evidence.
+	// stronger evidence. Thread settings reach a request read after them,
+	// even in the same second (a later file of the turn), but not one older.
 	event.ServiceMode = event.ServiceMode.Normalized()
-	if turn, err := s.ModeForTurn(ctx, event.CodexHome, event.SessionID, event.TurnID); err != nil {
+	if turn, since, err := s.ModeForTurn(ctx, event.CodexHome, event.SessionID, event.TurnID); err != nil {
 		return false, err
-	} else if modeRank(turn.ModeSource) > modeRank(event.ModeSource) {
+	} else if modeRank(turn.ModeSource) > modeRank(event.ModeSource) && (since.IsZero() || event.Timestamp.Unix() >= since.Unix()) {
 		event.ServiceMode = turn
 	}
 	event.Usage = event.Usage.Compatible()
@@ -616,7 +617,7 @@ func (s *Store) InsertEvent(ctx context.Context, event model.UsageEvent, originP
 		event.SessionID, event.TurnID, event.Model, event.Source, defaultAgent(event.AgentType),
 		event.ProjectPath, event.ThreadTitle, event.Usage.Input, event.Usage.CachedInput,
 		event.Usage.CacheWriteInput, event.Usage.Output, event.Usage.ReasoningOutput,
-		event.Usage.Total, event.Provenance, event.Confidence, event.CodexHome, originPath, event.ServiceMode.ServiceMode, event.ServiceTier, event.ModeSource, unixOrZero(hourStart(event.Timestamp.In(s.Location()))))
+		event.Usage.Total, event.Provenance, event.Confidence, event.CodexHome, originPath, event.ServiceMode.ServiceMode, event.ServiceTier, event.ModeSource, unixOrZero(HourStart(event.Timestamp.In(s.Location()))))
 	if err != nil {
 		return false, err
 	}
@@ -1069,7 +1070,7 @@ func (s *Store) Warnings(ctx context.Context, limit int) ([]model.Warning, error
 		return nil, err
 	}
 	defer rows.Close()
-	var out []model.Warning
+	out := []model.Warning{}
 	for rows.Next() {
 		var item model.Warning
 		var created, first int64
@@ -1188,7 +1189,7 @@ func (s *Store) Timeseries(ctx context.Context, filter model.Filter, bucket stri
 		return nil, err
 	}
 	defer rows.Close()
-	var out []model.Point
+	out := []model.Point{}
 	for rows.Next() {
 		var key string
 		var usage model.TokenUsage
@@ -1198,15 +1199,13 @@ func (s *Store) Timeseries(ctx context.Context, filter model.Filter, bucket stri
 			&usage.Total}, modeUsageDest(&modes)...)...); err != nil {
 			return nil, err
 		}
-		layout := "2006-01-02"
-		if bucket == "hour" {
-			layout = "2006-01-02T15"
-		}
-		parsed, _ := time.ParseInLocation(layout, key, time.UTC)
+		var parsed time.Time
 		if bucket == "hour" {
 			unix, _ := strconv.ParseInt(key, 10, 64)
 			parsed = time.Unix(unix, 0).UTC()
 			key = parsed.In(s.Location()).Format("2006-01-02T15")
+		} else {
+			parsed, _ = time.ParseInLocation("2006-01-02", key, time.UTC)
 		}
 		modes.Complete(usage)
 		out = append(out, model.Point{Time: parsed, Date: key, Usage: usage, Modes: modes})
@@ -1247,7 +1246,7 @@ func (s *Store) Breakdown(ctx context.Context, filter model.Filter, dimension st
 		return nil, err
 	}
 	defer rows.Close()
-	var out []model.BreakdownItem
+	out := []model.BreakdownItem{}
 	for rows.Next() {
 		var item model.BreakdownItem
 		if err := rows.Scan(append([]any{&item.Key, &item.Usage.Input, &item.Usage.CachedInput,
@@ -1433,32 +1432,6 @@ func (s *Store) WalkEvents(ctx context.Context, filter model.Filter, fn func(mod
 		input_tokens,cached_input_tokens,cache_write_input_tokens,output_tokens,
 		reasoning_output_tokens,total_tokens,provenance,confidence,codex_home,service_mode,service_tier,mode_source
 		FROM usage_events e WHERE `+where+` ORDER BY e.usage_at DESC,e.observed_at DESC,e.id DESC`, args...)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		item, scanErr := scanUsageEvent(rows)
-		if scanErr != nil {
-			return scanErr
-		}
-		if err := fn(item); err != nil {
-			return err
-		}
-	}
-	return rows.Err()
-}
-
-// WalkPricingEvents streams the canonical pricing view through one SQL query.
-// Cost estimation does not require event ordering, so this avoids repeatedly
-// sorting and rescanning the same canonical view for OFFSET pages.
-func (s *Store) WalkPricingEvents(ctx context.Context, filter model.Filter, fn func(model.UsageEvent) error) error {
-	where, args := canonicalWhere(filter)
-	rows, err := s.reader().QueryContext(ctx, `SELECT id,usage_at,local_date,local_hour,observed_at,machine_id,
-		session_id,turn_id,model,source,agent_type,project_path,thread_title,
-		input_tokens,cached_input_tokens,cache_write_input_tokens,output_tokens,
-		reasoning_output_tokens,total_tokens,provenance,confidence,codex_home,service_mode,service_tier,mode_source
-		FROM usage_events e WHERE `+where, args...)
 	if err != nil {
 		return err
 	}

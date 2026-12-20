@@ -137,3 +137,17 @@ func TestLocalMinuteDSTBoundaries(t *testing.T) {
 		})
 	}
 }
+
+// Providers' points are added by their start: clocks going back repeat an
+// hour's label for two hours.
+func TestMergePointsKeepsRepeatedClockHoursApart(t *testing.T) {
+	first := time.Date(2026, 11, 1, 5, 0, 0, 0, time.UTC)
+	second := first.Add(time.Hour)
+	point := func(at time.Time, n int64) model.Point {
+		return model.Point{Time: at, Date: "2026-11-01T01", Usage: model.TokenUsage{Input: n, Total: n}}
+	}
+	got := mergePoints([]model.Point{point(first, 1)}, []model.Point{point(second, 2), point(first, 4)})
+	if len(got) != 2 || got[0].Usage.Total != 5 || got[1].Usage.Total != 2 {
+		t.Fatalf("points = %+v", got)
+	}
+}

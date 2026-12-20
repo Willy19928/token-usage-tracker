@@ -1,6 +1,7 @@
 package ledger
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -109,7 +110,7 @@ func OpenAntigravity(directory, geminiHome string) (*Provider, error) {
 		_, err := scanAntigravity(ctx, db, geminiHome, p.ScanInterval)
 		return err
 	}
-	p.load = func(ctx context.Context) ([]Entry, error) { return loadAntigravity(ctx, db) }
+	p.load = func(ctx context.Context) ([]Entry, error) { return loadAntigravity(ctx, db, p.location()) }
 	return p, nil
 }
 
@@ -224,7 +225,7 @@ type agFingerprint struct {
 
 // antigravityParserVersion must change whenever the same files would give
 // different records, so every conversation is read again once.
-const antigravityParserVersion = 5
+const antigravityParserVersion = 6
 
 // fingerprint stats the conversation's files; ok is false when one could not
 // be checked.
@@ -832,12 +833,16 @@ func contextTokensOf(event jsValue) int64 {
 	return tokens
 }
 
-func selectionTimeline(events []jsValue, parsed []bool) []string {
-	selected, pending, active := "", "", false
+// selectionChoices finds the model choices a transcript records, on the line
+// where each takes effect: a choice made during a turn applies from the next
+// input. Lines where none takes effect hold "". A choice is an event, not a
+// state: choosing a model again after a picker choice the transcript never
+// saw still applies.
+func selectionChoices(events []jsValue, parsed []bool) []string {
+	pending, active := "", false
 	out := make([]string, len(events))
 	for i, event := range events {
 		if !parsed[i] {
-			out[i] = selected
 			continue
 		}
 		kind, _ := event.str("type")
@@ -851,22 +856,17 @@ func selectionTimeline(events []jsValue, parsed []bool) []string {
 		}
 		switch {
 		case kind == "USER_INPUT":
-			if change != "" {
-				selected = change
-			} else if pending != "" {
-				selected = pending
-			}
+			out[i] = cmp.Or(change, pending)
 			pending, active = "", true
 		case change != "":
 			if active {
 				pending = change
 			} else {
-				selected = change
+				out[i] = change
 			}
 		case kind == "TASK_COMPLETED" || kind == "TURN_END" || kind == "CANCELLED":
 			active = false
 		}
-		out[i] = selected
 	}
 	return out
 }
@@ -924,6 +924,35 @@ func parseAntigravityConversation(ctx context.Context, source agSource) (records
 	return records, invalid, readFully && !unfinished
 }
 
+// agStepLabel is the choice a step's record shows: the step's own label, which
+// for an Orchestrator worker is the worker's, else the conversation's latest
+// choice.
+func agStepLabel(turn *agTurn, selected string) string {
+	if turn != nil && turn.SelectedLabel != "" {
+		return turn.SelectedLabel
+	}
+	return selected
+}
+
+// agModelBefore follows a conversation's model through the database steps
+// Antigravity trimmed from the transcript's start: those before first, the
+// first step the transcript holds.
+func agModelBefore(conv agConversation, first int64) (model, planner, selected string) {
+	for _, idx := range conv.Billed {
+		if idx >= first {
+			break
+		}
+		if turn, ok := conv.Turns[idx]; ok {
+			planner = agNextPlanner(planner, turn.SelectedLabel, turn.Model)
+			model = agNextModel(model, turn.SelectedLabel, turn.Model)
+			if turn.SelectedLabel != "" && !agWorkerStep(turn.Model) {
+				selected = turn.SelectedLabel
+			}
+		}
+	}
+	return model, planner, selected
+}
+
 // agDatabaseRecords reads a conversation from its database alone, emitting one
 // record per billed step with recorded usage. The model is followed as the
 // transcript would follow it: the choice each step names, and the
@@ -931,7 +960,7 @@ func parseAntigravityConversation(ctx context.Context, source agSource) (records
 // model carries on.
 func agDatabaseRecords(conv agConversation, session string) []AntigravityRecord {
 	var out []AntigravityRecord
-	currentModel, planner := "", ""
+	currentModel, planner, selected := "", "", ""
 	for _, idx := range conv.Billed {
 		turn, found := conv.Turns[idx]
 		if !found {
@@ -939,6 +968,9 @@ func agDatabaseRecords(conv agConversation, session string) []AntigravityRecord 
 		}
 		planner = agNextPlanner(planner, turn.SelectedLabel, turn.Model)
 		currentModel = agNextModel(currentModel, turn.SelectedLabel, turn.Model)
+		if turn.SelectedLabel != "" && !agWorkerStep(turn.Model) {
+			selected = turn.SelectedLabel
+		}
 		at, hasTime := conv.Times[idx]
 		if turn.Usage == nil || !hasTime {
 			continue
@@ -957,8 +989,8 @@ func agDatabaseRecords(conv agConversation, session string) []AntigravityRecord 
 			Precision: "recorded", TokenSource: turn.UsageSource, OutputSplit: turn.Usage.OutputSplit,
 			Totals: totals, Session: session, AccountingRevision: antigravityAccountingRevision, Source: agSourceDatabase,
 		}
-		if turn.SelectedLabel != "" {
-			record.SelectedModel = strPtr(turn.SelectedLabel)
+		if label := agStepLabel(&turn, selected); label != "" {
+			record.SelectedModel = strPtr(label)
 		}
 		record.setTurn(&turn)
 		out = append(out, record)
@@ -996,7 +1028,7 @@ func parseAntigravityTranscript(file string, conv agConversation, data []byte) (
 		invalid, unfinished = invalid-1, true
 	}
 	steps := conv.Turns
-	selections := selectionTimeline(events, parsed)
+	choices := selectionChoices(events, parsed)
 	session := hashText(agSessionName(file))
 	// The line and time of the latest billed step for each step index. Only
 	// that step may take the step's database record.
@@ -1032,16 +1064,25 @@ func parseAntigravityTranscript(file string, conv agConversation, data []byte) (
 		}
 	}
 
-	// selectedLabel is the latest choice, from the transcript or the database.
-	// A transcript choice applies once, on the line where it takes effect: a
-	// later choice made in the picker reaches only the database, and a step
-	// that names no choice (a checkpoint, a rewound response) keeps it.
-	currentModel, planner, selectedLabel, lastSelection := "", "", "", ""
+	// selectedLabel is the latest choice, from the transcript or the database:
+	// a choice made in the picker reaches only the database, and a step that
+	// names no choice (a checkpoint, a rewound response) keeps it. Steps that
+	// Antigravity trimmed from the transcript's start set where it begins.
+	first, seen := int64(0), false
+	for n := range latest {
+		if !seen || n < first {
+			first, seen = n, true
+		}
+	}
+	currentModel, planner, selectedLabel := agModelBefore(conv, first)
 	var contextTokens, previousContext int64
 	lastPlannerModel, hasLastPlanner := "", false
 	for i := range lines {
 		if !parsed[i] {
 			continue
+		}
+		if choices[i] != "" {
+			selectedLabel = choices[i]
 		}
 		event := events[i]
 		kind, _ := event.str("type")
@@ -1071,9 +1112,6 @@ func parseAntigravityTranscript(file string, conv agConversation, data []byte) (
 		reportedModel := ""
 		if turn != nil {
 			reportedModel = turn.Model
-		}
-		if selections[i] != lastSelection {
-			selectedLabel, lastSelection = selections[i], selections[i]
 		}
 		if turn != nil && turn.SelectedLabel != "" && !agWorkerStep(reportedModel) {
 			selectedLabel = turn.SelectedLabel
@@ -1161,8 +1199,8 @@ func parseAntigravityTranscript(file string, conv agConversation, data []byte) (
 				record.StepIndex = &n
 			}
 		}
-		if selectedLabel != "" {
-			record.SelectedModel = strPtr(selectedLabel)
+		if label := agStepLabel(turn, selectedLabel); label != "" {
+			record.SelectedModel = strPtr(label)
 		}
 		if turn != nil {
 			record.setTurn(turn)
@@ -1522,7 +1560,7 @@ func agCanonical(name string) string {
 	return key
 }
 
-func priceAntigravity(r AntigravityRecord, at time.Time, overrides []DatedOverride) Price {
+func priceAntigravity(r AntigravityRecord, at time.Time, overrides []DatedOverride, loc *time.Location) Price {
 	// The routing ID alone is ambiguous; price only the records with an
 	// explicit Gemini 3.1 Pro choice, never guess from the ID.
 	if r.ReportedModel != nil && *r.ReportedModel == "gemini-pro-default" &&
@@ -1537,7 +1575,7 @@ func priceAntigravity(r AntigravityRecord, at time.Time, overrides []DatedOverri
 	// Unlike Claude's, this prompt size leaves out cache writes.
 	prompt := t.Input + t.Cached
 	var rate *rateRow
-	manual := pickOverride(overrides, r.Model, taipeiDay(at), prompt, agCanonical)
+	manual := pickOverride(overrides, r.Model, dayIn(at, loc), prompt, agCanonical)
 	if manual != nil {
 		rate = &rateRow{Input: manual.Input, Output: manual.Output, CacheRead: manual.CacheRead, CacheWrite: manual.CacheWrite}
 	} else {
@@ -1555,7 +1593,7 @@ func priceAntigravity(r AntigravityRecord, at time.Time, overrides []DatedOverri
 	}
 }
 
-func loadAntigravity(ctx context.Context, db *ledgerDB) ([]Entry, error) {
+func loadAntigravity(ctx context.Context, db *ledgerDB, loc *time.Location) ([]Entry, error) {
 	rows, err := db.records(ctx)
 	if err != nil {
 		return nil, err
@@ -1649,7 +1687,7 @@ func loadAntigravity(ctx context.Context, db *ledgerDB) ([]Entry, error) {
 				Input: t.Input + t.Cached + t.CacheCreation, CachedInput: t.Cached, CacheWriteInput: t.CacheCreation,
 				Output: t.Output + t.Reasoning, ReasoningOutput: t.Reasoning, Total: t.Total,
 			},
-			Price: priceAntigravity(r, at, overrides),
+			Price: priceAntigravity(r, at, overrides, loc),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Timestamp.Before(out[j].Timestamp) })

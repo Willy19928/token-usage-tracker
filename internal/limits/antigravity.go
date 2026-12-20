@@ -22,6 +22,10 @@ import (
 // ErrAntigravityClosed means no Antigravity language server is running.
 var ErrAntigravityClosed = errors.New("antigravity is not running")
 
+// ErrAntigravitySignedOut means Antigravity runs with no account signed in,
+// so its readings would belong to no one.
+var ErrAntigravitySignedOut = errors.New("antigravity is not signed in")
+
 const (
 	antigravityStatusPath  = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
 	antigravitySummaryPath = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
@@ -150,6 +154,9 @@ func (c *AntigravityCollector) Collect(ctx context.Context) error {
 	}
 	now := c.now().UTC()
 	user := status.UserStatus
+	if user.Email == "" {
+		return ErrAntigravitySignedOut
+	}
 	account := Account{ID: user.Email, Email: user.Email, Plan: cmp.Or(strings.TrimSpace(user.UserTier.Name), user.PlanStatus.PlanInfo.PlanName)}
 	if err := c.Store.RecordAccount(ctx, Antigravity, "", account, now); err != nil {
 		return err

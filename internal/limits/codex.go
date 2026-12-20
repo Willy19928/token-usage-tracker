@@ -78,7 +78,10 @@ func (c *CodexCollector) Collect(ctx context.Context) error {
 		}
 	}
 	tracked, _ := time.Parse(time.RFC3339, since)
-	if err := c.backfillCountingMinutes(ctx, homes, tracked); err != nil {
+	if err := c.backfillCountingSnapshots(ctx, homes, tracked); err != nil {
+		return err
+	}
+	if err := c.backfillRequestTimes(ctx, homes); err != nil {
 		return err
 	}
 	for _, home := range homes {
@@ -101,32 +104,49 @@ func (c *CodexCollector) Collect(ctx context.Context) error {
 	return nil
 }
 
+// pendingRequest is how long a request read before any token count of its
+// conversation waits for one to name its account: a tool call can run for
+// many minutes between a request and its token count.
+const pendingRequest = 2 * time.Hour
+
 func (c *CodexCollector) collectFile(ctx context.Context, home, path string, tracked, now time.Time) error {
 	info, err := usage.StatRollout(path)
 	if err != nil {
 		return err
 	}
-	offset, size, err := c.Store.cursor(ctx, path)
+	cursor, err := c.Store.cursor(ctx, path)
 	if err != nil {
 		return err
 	}
-	if info.Size() == size && offset == size {
+	if info.Size() == cursor.size && cursor.offset == cursor.size {
 		return nil
 	}
-	if info.Size() < offset {
-		// Rewritten or truncated: readings are idempotent, so start over.
-		offset = 0
+	offset := cursor.offset
+	if offset > 0 {
+		// Readings are idempotent: a rollout whose read part was rewritten
+		// or cut is read again from the start.
+		boundary, err := usage.RolloutBoundary(path, offset)
+		if err != nil {
+			return err
+		}
+		if info.Size() < offset || (cursor.boundary != "" && boundary != cursor.boundary) {
+			offset = 0
+		}
 	}
-	snapshots, starts, committed, err := readSnapshots(path, offset)
+	read, err := readRollout(path, offset)
+	if err == nil && read.partial {
+		read, err = readRollout(path, 0)
+	}
 	if err != nil {
 		return err
 	}
-	attribution, err := c.attribution(ctx, home, snapshots, tracked)
+	attribution, err := c.attribution(ctx, home, read.snapshots, tracked)
 	if err != nil {
 		return err
 	}
-	minutes := make([]usageMinute, 0, len(snapshots))
-	for i, snapshot := range snapshots {
+	committed := read.committed
+	points := slices.Clone(read.requests)
+	for i, snapshot := range read.snapshots {
 		account, decided, err := attribution.account(ctx, c.Store, i)
 		if err != nil {
 			return err
@@ -135,34 +155,63 @@ func (c *CodexCollector) collectFile(ctx context.Context, home, path string, tra
 			// Written just before a switch, with nothing yet to tell whose it
 			// is: read it again next pass, when the snapshots after the switch
 			// show which windows the new account is in.
-			committed = starts[i]
+			committed = read.starts[i]
 			break
 		}
-		minute, err := c.observe(ctx, snapshot, account)
+		point, err := c.observe(ctx, snapshot, account)
 		if err != nil {
 			return err
 		}
-		minutes = append(minutes, minute)
+		point.start = read.starts[i]
+		points = append(points, point)
 	}
-	if err := c.Store.putUsageAccounts(ctx, home, fillUsageAccounts(minutes), false); err != nil {
+	points = slices.DeleteFunc(points, func(p usagePoint) bool { return p.start >= committed })
+	slices.SortFunc(points, func(a, b usagePoint) int { return cmp.Compare(a.start, b.start) })
+	times := fillUsageAccounts(points)
+	for _, p := range points {
+		if _, known := times[p.at]; !known && now.Sub(time.Unix(p.at, 0)) < pendingRequest {
+			committed = p.start
+			break
+		}
+	}
+	if err := c.Store.putUsageAccounts(ctx, home, times, false); err != nil {
 		return err
 	}
-	return c.Store.putCursor(ctx, path, committed, info.Size())
+	boundary, err := usage.RolloutBoundary(path, committed)
+	if err != nil {
+		return err
+	}
+	return c.Store.putCursor(ctx, path, fileCursor{offset: committed, size: info.Size(), boundary: boundary})
 }
 
-// readSnapshots reads the rate-limit snapshots of a rollout from offset, with
-// the offset each starts at and the offset up to which complete lines were
-// read.
-func readSnapshots(path string, offset int64) (snapshots []codexSnapshot, starts []int64, committed int64, err error) {
+// rolloutRead is what a rollout holds from some offset on.
+type rolloutRead struct {
+	snapshots []codexSnapshot
+	// starts holds where each snapshot's record starts.
+	starts []int64
+	// requests are the request records, whose account is not yet known.
+	requests []usagePoint
+	// committed is the offset up to which complete lines were read.
+	committed int64
+	// partial is set when a record kept the single time of a rollout Codex
+	// rewrote because its turn began before offset: the rollout must be read
+	// from its start to time it.
+	partial bool
+}
+
+// readRollout reads the rate-limit snapshots and request records of a rollout
+// from offset.
+func readRollout(path string, offset int64) (rolloutRead, error) {
 	reader, err := usage.OpenRolloutAt(path, offset)
 	if err != nil {
-		return nil, nil, 0, err
+		return rolloutRead{}, err
 	}
 	defer reader.Close()
 	buffered := bufio.NewReaderSize(reader, 256<<10)
-	committed = offset
+	out := rolloutRead{committed: offset}
 	var clock usage.TurnClock
-	turns := []string{}
+	var snapshotTurns, requestTurns []string
+	var requestTimes []time.Time
 	for {
 		line, consumed, complete, err := readRecord(buffered)
 		if !complete {
@@ -171,39 +220,69 @@ func readSnapshots(path string, offset int64) (snapshots []codexSnapshot, starts
 		if line != nil {
 			clock.Observe(line)
 			if snapshot, ok := parseCodexSnapshot(line); ok {
-				snapshots = append(snapshots, snapshot)
-				turns = append(turns, clock.Turn())
-				starts = append(starts, committed)
+				out.snapshots = append(out.snapshots, snapshot)
+				out.starts = append(out.starts, out.committed)
+				snapshotTurns = append(snapshotTurns, clock.Turn())
+			} else if at, turn, ok := parseCodexRequest(line); ok {
+				out.requests = append(out.requests, usagePoint{start: out.committed})
+				requestTimes = append(requestTimes, at)
+				requestTurns = append(requestTurns, cmp.Or(turn, clock.Turn()))
 			}
 		}
-		committed += consumed
+		out.committed += consumed
 		if err != nil {
 			break
 		}
 	}
-	if len(snapshots) > 0 {
-		// A rollout Codex rewrote repeats its session_meta time on every
-		// record; each reading takes the time its turn reports instead.
-		if flat, ok := usage.RolloutOpenedAt(path); ok {
-			for i := range snapshots {
-				snapshots[i].at = clock.TimeOf(turns[i], snapshots[i].at, flat)
-			}
-		}
+	if len(out.snapshots)+len(out.requests) == 0 {
+		return out, nil
 	}
-	return snapshots, starts, committed, nil
+	// A rollout Codex rewrote repeats its session_meta time on every record;
+	// each record takes the time its turn reports instead, which is unknown
+	// here for a turn that began before offset.
+	flat, ok := usage.RolloutOpenedAt(path)
+	retime := func(at time.Time, turn string) time.Time {
+		if !ok {
+			return at
+		}
+		timed := clock.TimeOf(turn, at, flat)
+		if offset > 0 && at.Equal(flat) && timed.Equal(at) {
+			out.partial = true
+		}
+		return timed
+	}
+	for i := range out.snapshots {
+		out.snapshots[i].at = retime(out.snapshots[i].at, snapshotTurns[i])
+	}
+	for i := range out.requests {
+		out.requests[i].at = retime(requestTimes[i], requestTurns[i]).Unix()
+	}
+	return out, nil
 }
 
-// countingBackfilled marks that the minutes of 0% snapshots of counting
-// windows, which earlier versions did not attribute, have been added.
-const countingBackfilled = "codex_counting_backfilled"
+// parseCodexRequest reads a request record: when it was written, and its turn.
+func parseCodexRequest(line []byte) (time.Time, string, bool) {
+	var record struct {
+		Timestamp string `json:"timestamp"`
+		Type      string `json:"type"`
+		Payload   struct {
+			TurnID string `json:"turn_id"`
+		} `json:"payload"`
+	}
+	if json.Unmarshal(line, &record) != nil || record.Type != "token_usage_record" {
+		return time.Time{}, "", false
+	}
+	at, err := time.Parse(time.RFC3339Nano, record.Timestamp)
+	return at, record.Payload.TurnID, err == nil
+}
 
-// backfillCountingMinutes runs once. Rollouts read before account tracking
-// began may hold a 0% snapshot of a window already counting down, read by an
-// earlier version as naming no account. Each such minute goes to the account
-// whose recorded window it is. Only missing minutes are added: windows,
-// readings and minutes already recorded stay as they are.
-func (c *CodexCollector) backfillCountingMinutes(ctx context.Context, homes []string, tracked time.Time) error {
-	done, err := c.Store.meta(ctx, countingBackfilled)
+// backfill runs once, marked done by key. It reads again each rollout already
+// read in part, from its start, and records the times f returns for it; times
+// already recorded stay as they are. f gets the offset read up to: what
+// follows is read with the current rules.
+func (c *CodexCollector) backfill(ctx context.Context, homes []string, key string,
+	f func(home string, read rolloutRead, offset int64) (map[int64]string, error)) error {
+	done, err := c.Store.meta(ctx, key)
 	if err != nil || done != "" {
 		return err
 	}
@@ -212,45 +291,89 @@ func (c *CodexCollector) backfillCountingMinutes(ctx context.Context, homes []st
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			// Only what was already read; the rest is read with the current rules.
-			offset, _, err := c.Store.cursor(ctx, path)
+			cursor, err := c.Store.cursor(ctx, path)
 			if err != nil {
 				return err
 			}
-			if offset == 0 {
+			if cursor.offset == 0 {
 				continue
 			}
-			snapshots, _, _, err := readSnapshots(path, 0)
+			read, err := readRollout(path, 0)
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
 			if err != nil {
 				return err
 			}
-			minutes := map[int64]string{}
-			for _, snapshot := range snapshots {
-				if !snapshot.at.Before(tracked) || snapshot.anchorUsed > 0 || !snapshot.counting() {
-					continue
-				}
-				account, err := c.Store.windowAccount(ctx, snapshot.plan, snapshot.anchorKey, snapshot.anchorReset)
-				if err != nil {
-					return err
-				}
-				if account != "" {
-					minutes[snapshot.at.Unix()/60*60] = account
-				}
+			times, err := f(home, read, cursor.offset)
+			if err != nil {
+				return err
 			}
-			if err := c.Store.putUsageAccounts(ctx, home, minutes, true); err != nil {
+			if err := c.Store.putUsageAccounts(ctx, home, times, true); err != nil {
 				return err
 			}
 		}
 	}
-	return c.Store.setMeta(ctx, countingBackfilled, "1")
+	return c.Store.setMeta(ctx, key, "1")
+}
+
+// backfillCountingSnapshots: rollouts read before account tracking began may
+// hold a 0% snapshot of a window already counting down, read by an earlier
+// version as naming no account. Each goes to the account whose recorded
+// window it is.
+func (c *CodexCollector) backfillCountingSnapshots(ctx context.Context, homes []string, tracked time.Time) error {
+	return c.backfill(ctx, homes, "codex_counting_backfilled", func(_ string, read rolloutRead, _ int64) (map[int64]string, error) {
+		times := map[int64]string{}
+		for _, snapshot := range read.snapshots {
+			if !snapshot.at.Before(tracked) || snapshot.anchorUsed > 0 || !snapshot.counting() {
+				continue
+			}
+			account, err := c.Store.windowAccount(ctx, snapshot.plan, snapshot.anchorKey, snapshot.anchorReset)
+			if err != nil {
+				return nil, err
+			}
+			if account != "" {
+				times[snapshot.at.Unix()] = account
+			}
+		}
+		return times, nil
+	})
+}
+
+// backfillRequestTimes: before 1.1.24 only token counts named who used Codex
+// when, while a request is written before its tool calls run and its token
+// count after them, possibly past a reset. Each request already read takes
+// the account of its conversation's recorded token counts.
+func (c *CodexCollector) backfillRequestTimes(ctx context.Context, homes []string) error {
+	return c.backfill(ctx, homes, "codex_request_times_backfilled", func(home string, read rolloutRead, offset int64) (map[int64]string, error) {
+		var points []usagePoint
+		for i, snapshot := range read.snapshots {
+			if read.starts[i] >= offset {
+				break
+			}
+			account, err := c.Store.usageAccountAt(ctx, home, snapshot.at.Unix())
+			if err != nil {
+				return nil, err
+			}
+			points = append(points, usagePoint{at: snapshot.at.Unix(), account: account, start: read.starts[i]})
+		}
+		requests := slices.DeleteFunc(read.requests, func(p usagePoint) bool { return p.start >= offset })
+		points = append(points, requests...)
+		slices.SortFunc(points, func(a, b usagePoint) int { return cmp.Compare(a.start, b.start) })
+		known := fillUsageAccounts(points)
+		times := map[int64]string{}
+		for _, r := range requests {
+			if account, ok := known[r.at]; ok {
+				times[r.at] = account
+			}
+		}
+		return times, nil
+	})
 }
 
 // readRecord returns the next complete line when it may hold a rate-limit
-// snapshot or mark a turn, skipping large unrelated records without keeping
-// them in memory. A record's type is at its start, so its first fragment says
+// snapshot, mark a turn or record a request, skipping large unrelated records
+// without keeping them in memory. A record's type is at its start, so its first fragment says
 // whether it marks a turn; a line longer than the buffer is kept, within
 // maxLimitRecord, until its end shows whether it holds a snapshot.
 func readRecord(reader *bufio.Reader) (line []byte, consumed int64, complete bool, err error) {
@@ -260,7 +383,7 @@ func readRecord(reader *bufio.Reader) (line []byte, consumed int64, complete boo
 		fragment, readErr := reader.ReadSlice('\n')
 		consumed += int64(len(fragment))
 		if !started && len(fragment) > 0 {
-			turn = usage.TurnLine(fragment)
+			turn = usage.TurnLine(fragment) || bytes.Contains(fragment, []byte(`"type":"token_usage_record"`))
 			relevant = turn || bytes.Contains(fragment, []byte(`"rate_limits"`)) || errors.Is(readErr, bufio.ErrBufferFull)
 			started = true
 		}
@@ -329,14 +452,14 @@ func parseCodexSnapshot(line []byte) (codexSnapshot, bool) {
 // observe records a snapshot's windows under account, the one signed in when
 // it was written ("" before account tracking began), and returns the account
 // that used the token count on the same line, or none when that is not known.
-func (c *CodexCollector) observe(ctx context.Context, snapshot codexSnapshot, account string) (usageMinute, error) {
+func (c *CodexCollector) observe(ctx context.Context, snapshot codexSnapshot, account string) (usagePoint, error) {
 	var err error
-	used := usageMinute{minute: snapshot.at.Unix() / 60 * 60, account: account}
+	used := usagePoint{at: snapshot.at.Unix(), account: account}
 	if account == "" {
 		// Before tracking, the account is unknown but still distinct: name it
 		// after its window until a tracked reading of that window claims it.
 		if account, err = c.Store.historyAccount(ctx, snapshot.plan, snapshot.anchorKey, snapshot.anchorReset); err != nil {
-			return usageMinute{}, err
+			return usagePoint{}, err
 		}
 		// An untouched window read at 0% keeps sliding and names no account;
 		// the conversation's other snapshots do. A window already counting
@@ -345,7 +468,7 @@ func (c *CodexCollector) observe(ctx context.Context, snapshot codexSnapshot, ac
 			used.account = account
 		}
 	} else if err := c.Store.adoptHistory(ctx, account, snapshot.anchorKey, snapshot.anchorReset); err != nil {
-		return usageMinute{}, err
+		return usagePoint{}, err
 	}
 	current := map[string]bool{}
 	for _, window := range snapshot.windows {
@@ -359,13 +482,13 @@ func (c *CodexCollector) observe(ctx context.Context, snapshot codexSnapshot, ac
 			Key: key, Label: snapshot.limitID, WindowMinutes: window.WindowMinutes,
 			UsedPercent: window.UsedPercent, ResetsAt: time.Unix(window.ResetsAt, 0), ObservedAt: snapshot.at,
 		}); err != nil {
-			return usageMinute{}, err
+			return usagePoint{}, err
 		}
 	}
 	// A snapshot lists every window of its limit the account has, so a limit
 	// it no longer reports, like a 5-hour one after a change of plan, is gone.
 	if err := c.Store.retireLatest(ctx, Codex, account, snapshot.limitID+":", current, snapshot.at); err != nil {
-		return usageMinute{}, err
+		return usagePoint{}, err
 	}
 	return used, nil
 }
@@ -511,33 +634,35 @@ func (s codexSnapshot) usesReset(minutes int, reset time.Time) bool {
 	return false
 }
 
-// usageMinute is the account that used Codex in one minute (Unix seconds).
-type usageMinute struct {
-	minute  int64
+// usagePoint is a time (Unix seconds) Codex was used in a rollout, the
+// account that used it when known, and where its record starts.
+type usagePoint struct {
+	at      int64
 	account string
+	start   int64
 }
 
-// fillUsageAccounts gives the snapshots of one rollout whose account is not
+// fillUsageAccounts gives the points of one rollout whose account is not
 // known the account of the nearest known one before them, else after them:
 // a conversation runs under one sign-in.
-func fillUsageAccounts(minutes []usageMinute) map[int64]string {
+func fillUsageAccounts(points []usagePoint) map[int64]string {
 	out := map[int64]string{}
 	last := ""
-	for _, m := range minutes {
-		if m.account != "" {
-			last = m.account
+	for _, p := range points {
+		if p.account != "" {
+			last = p.account
 		}
 		if last != "" {
-			out[m.minute] = last
+			out[p.at] = last
 		}
 	}
 	next := ""
-	for i := len(minutes) - 1; i >= 0; i-- {
-		if minutes[i].account != "" {
-			next = minutes[i].account
+	for i := len(points) - 1; i >= 0; i-- {
+		if points[i].account != "" {
+			next = points[i].account
 		}
-		if _, ok := out[minutes[i].minute]; !ok && next != "" {
-			out[minutes[i].minute] = next
+		if _, ok := out[points[i].at]; !ok && next != "" {
+			out[points[i].at] = next
 		}
 	}
 	return out

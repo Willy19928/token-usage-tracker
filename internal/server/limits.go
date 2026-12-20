@@ -37,7 +37,10 @@ type limitWindow struct {
 	MaxPercent    float64   `json:"max_percent"`
 	LastPercent   float64   `json:"last_percent"`
 	Active        bool      `json:"active"`
-	Tokens        *int64    `json:"tokens,omitempty"`
+	// startedEarly says StartsAt is an early reset the provider reported,
+	// not a full window before ResetsAt.
+	startedEarly bool
+	Tokens       *int64 `json:"tokens,omitempty"`
 	// The API-equivalent cost of the same usage, priced like the dashboard.
 	Estimate *pricing.Estimate `json:"estimate,omitempty"`
 }
@@ -145,7 +148,8 @@ func (s *Server) handleLimits(w http.ResponseWriter, r *http.Request) {
 	revision, cacheable := s.limitUsageRevision(ctx, provider, overrides)
 	cached, _ := s.limitUsageCache.get(revision)
 	totals := map[string]limitUsageTotal{}
-	apart := geminiFamilySpans(windows)
+	index := indexWindows(windows)
+	apart := index.geminiFamilySpans()
 	for n, list := range [][]limitWindow{out.Current, out.Windows} {
 		for i := range list {
 			window := &list[i]
@@ -163,14 +167,15 @@ func (s *Server) handleLimits(w http.ResponseWriter, r *http.Request) {
 				end = minTime(end, window.EndedAt)
 			}
 			until := minTime(end, now)
-			key := fmt.Sprintf("%s|%s|%d|%d|%v", window.Account, strings.Join(window.Keys, ","), window.StartsAt.Unix(), until.Unix(), spans)
+			since := index.usageStart(provider, window.Account, window.Keys, window.StartsAt, window.startedEarly)
+			key := fmt.Sprintf("%s|%s|%d|%d|%v", window.Account, strings.Join(window.Keys, ","), since.Unix(), until.Unix(), spans)
 			ended := cacheable && !end.After(now)
 			if usage, ok := cached[key]; ok && ended {
 				totals[key] = usage
 				window.Tokens, window.Estimate = &usage.tokens, &usage.estimate
 				continue
 			}
-			if tokens, estimate, ok := s.limitUsage(ctx, provider, window.Account, window.StartsAt, until, match, overrides); ok {
+			if tokens, estimate, ok := s.limitUsage(ctx, provider, window.Account, since, until, match, overrides); ok {
 				window.Tokens, window.Estimate = &tokens, &estimate
 				if ended {
 					totals[key] = limitUsageTotal{tokens: tokens, estimate: estimate}
@@ -375,11 +380,7 @@ func foldLimitWindows(windows []limits.Window, now time.Time) []limitWindow {
 			LastSeen: window.LastSeen, MaxPercent: window.MaxPercent, LastPercent: window.LastPercent,
 			EndedAt: window.EndedAt, Active: window.ResetsAt.After(now) && (window.EndedAt.IsZero() || window.EndedAt.After(now)),
 		}
-		if !window.StartedAt.IsZero() {
-			entry.StartsAt = window.StartedAt
-		} else if window.WindowMinutes > 0 {
-			entry.StartsAt = window.ResetsAt.Add(-time.Duration(window.WindowMinutes) * time.Minute)
-		}
+		entry.StartsAt, entry.startedEarly = windowStart(window), !window.StartedAt.IsZero()
 		out = append(out, entry)
 	}
 	for i := range out {
@@ -407,49 +408,104 @@ func minTime(a, b time.Time) time.Time {
 	return b
 }
 
+// windowStart is when a window began: at an early reset, else a full window
+// before its reset. It is zero for a window of unknown length.
+func windowStart(w limits.Window) time.Time {
+	switch {
+	case !w.StartedAt.IsZero():
+		return w.StartedAt
+	case w.WindowMinutes > 0:
+		return w.ResetsAt.Add(-time.Duration(w.WindowMinutes) * time.Minute)
+	}
+	return time.Time{}
+}
+
+// windowEnd is when a window stopped counting: its reset, or earlier when it
+// ended before it.
+func windowEnd(w limits.Window) time.Time {
+	if !w.EndedAt.IsZero() {
+		return minTime(w.ResetsAt, w.EndedAt)
+	}
+	return w.ResetsAt
+}
+
+// windowLead is how long before its reported start a window's first request
+// can be written. Codex and Antigravity start a window when its first request
+// is counted and report the reset from then, while the request is written when
+// it was sent (Codex also drops the milliseconds).
+const windowLead = 90 * time.Second
+
+// windowIndex holds a provider's windows by account and limit.
+type windowIndex map[string][]limits.Window
+
+func indexWindows(windows []limits.Window) windowIndex {
+	out := windowIndex{}
+	for _, w := range windows {
+		key := w.Account + "\x00" + w.Key
+		out[key] = append(out[key], w)
+	}
+	return out
+}
+
+// usageStart is when usage starts counting toward a window that began at
+// start. A Codex or Antigravity window takes in the requests written up to
+// windowLead before it, back to where the same limit's previous window ended;
+// one that follows straight on from the previous window, or began at an early
+// reset, starts exactly at start, so no request counts twice.
+func (ix windowIndex) usageStart(provider, account string, keys []string, start time.Time, startedEarly bool) time.Time {
+	if startedEarly || start.IsZero() || (provider != limits.Codex && provider != limits.Antigravity) {
+		return start
+	}
+	since := start.Add(-windowLead)
+	for _, key := range keys {
+		for _, w := range ix[account+"\x00"+key] {
+			if !windowStart(w).Before(start) {
+				continue
+			}
+			end := windowEnd(w)
+			if !end.Before(start) {
+				return start
+			}
+			if end.After(since) {
+				since = end
+			}
+		}
+	}
+	return since
+}
+
 // geminiFamilySpan is a time a Gemini model family had an Antigravity bucket
-// of its own, of one window length, apart from the shared Gemini one.
+// of its own, apart from the shared Gemini ones.
 type geminiFamilySpan struct {
 	family     string
-	minutes    int
 	start, end time.Time
 }
 
 // geminiFamily names the model family of an Antigravity bucket kept apart
-// from the shared Gemini buckets, and its window length
-// ("gemini-argon-wtu-weekly" is "argon", weekly). A generation number
-// ("gemini-4-argon-weekly") is not a family.
-func geminiFamily(key string) (family string, minutes int) {
+// from the shared Gemini buckets ("gemini-argon-wtu-weekly" is "argon"). A
+// generation number ("gemini-4-argon-weekly") is not a family.
+func geminiFamily(key string) string {
 	bucket, _, _ := strings.Cut(strings.ToLower(key), ":")
 	rest, ok := strings.CutPrefix(bucket, "gemini-")
 	if !ok {
-		return "", 0
+		return ""
 	}
-	if trimmed, ok := strings.CutSuffix(rest, "-weekly"); ok {
-		rest, minutes = trimmed, 10080
-	} else if trimmed, ok := strings.CutSuffix(rest, "-5h"); ok {
-		rest, minutes = trimmed, 300
-	} else {
-		return "", 0
+	trimmed := strings.TrimSuffix(strings.TrimSuffix(rest, "-weekly"), "-5h")
+	if trimmed == rest {
+		return ""
 	}
+	rest = trimmed
 	for _, part := range strings.Split(rest, "-") {
 		if part != "" && strings.Trim(part, "0123456789.") != "" {
-			return part, minutes
+			return part
 		}
 	}
-	return "", 0
+	return ""
 }
 
-// sharedGeminiMinutes is the window length of a shared Gemini bucket, or 0
-// for any other bucket.
-func sharedGeminiMinutes(bucket string) int {
-	switch {
-	case strings.HasPrefix(bucket, "gemini-weekly"):
-		return 10080
-	case strings.HasPrefix(bucket, "gemini-5h"):
-		return 300
-	}
-	return 0
+// sharedGemini says whether a bucket is one of the shared Gemini buckets.
+func sharedGemini(bucket string) bool {
+	return strings.HasPrefix(bucket, "gemini-weekly") || strings.HasPrefix(bucket, "gemini-5h")
 }
 
 // inGeminiFamily says whether a model is of a Gemini family: the family is a
@@ -459,21 +515,38 @@ func inGeminiFamily(model, family string) bool {
 }
 
 // geminiFamilySpans lists, per account, when each family had its own bucket.
-func geminiFamilySpans(windows []limits.Window) map[string][]geminiFamilySpan {
+// While it does, its models use neither shared bucket. When Antigravity
+// regroups a family back into the shared buckets, they start new windows,
+// while the language server can report the family's bucket for minutes more:
+// the family's own bucket ended when the first of those windows began.
+func (ix windowIndex) geminiFamilySpans() map[string][]geminiFamilySpan {
 	out := map[string][]geminiFamilySpan{}
-	for _, w := range windows {
-		family, minutes := geminiFamily(w.Key)
-		if w.Provider != limits.Antigravity || family == "" {
-			continue
+	for _, list := range ix {
+		for _, w := range list {
+			family := geminiFamily(w.Key)
+			if w.Provider != limits.Antigravity || family == "" {
+				continue
+			}
+			start, end := windowStart(w), windowEnd(w)
+			if !w.EndedAt.IsZero() {
+				for key, shared := range ix {
+					account, bucket, _ := strings.Cut(key, "\x00")
+					if account != w.Account || !sharedGemini(strings.ToLower(bucket)) {
+						continue
+					}
+					for _, s := range shared {
+						since := ix.usageStart(limits.Antigravity, s.Account, []string{s.Key}, windowStart(s), !s.StartedAt.IsZero())
+						if !s.FirstSeen.Before(w.LastSeen) && since.After(start) && since.Before(end) {
+							end = since
+						}
+					}
+				}
+			}
+			out[w.Account] = append(out[w.Account], geminiFamilySpan{family: family, start: start, end: end})
 		}
-		start, end := w.StartedAt, w.ResetsAt
-		if start.IsZero() {
-			start = w.ResetsAt.Add(-time.Duration(w.WindowMinutes) * time.Minute)
-		}
-		if !w.EndedAt.IsZero() {
-			end = minTime(end, w.EndedAt)
-		}
-		out[w.Account] = append(out[w.Account], geminiFamilySpan{family: family, minutes: minutes, start: start, end: end})
+	}
+	for _, spans := range out {
+		sort.Slice(spans, func(i, j int) bool { return spans[i].start.Before(spans[j].start) })
 	}
 	return out
 }
@@ -510,20 +583,17 @@ func limitModelMatcher(provider string, keys []string, apart []geminiFamilySpan)
 			}
 		case limits.Antigravity:
 			bucket, _, _ := strings.Cut(key, ":")
-			family, _ := geminiFamily(bucket)
-			shared := sharedGeminiMinutes(bucket)
+			family := geminiFamily(bucket)
 			switch {
 			case family != "":
 				parts = append(parts, modelOnly(func(model string) bool { return inGeminiFamily(model, family) }))
-			case shared > 0:
-				// A family's own weekly bucket leaves its models in the
-				// shared 5-hour one, and the other way round.
+			case sharedGemini(bucket):
 				parts = append(parts, func(model string, at time.Time) bool {
 					if !strings.Contains(model, "gemini") {
 						return false
 					}
 					for _, span := range apart {
-						if span.minutes == shared && inGeminiFamily(model, span.family) && !at.Before(span.start) && at.Before(span.end) {
+						if inGeminiFamily(model, span.family) && !at.Before(span.start) && at.Before(span.end) {
 							return false
 						}
 					}

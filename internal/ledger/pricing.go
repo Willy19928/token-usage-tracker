@@ -95,7 +95,7 @@ func (m modelRules) rate(key string, at time.Time, prompt int64) *rateRow {
 func (m modelRules) catalog(separate1h bool) []RateCard {
 	out := make([]RateCard, 0, len(m.rates))
 	for _, c := range m.rates {
-		validFrom := taipeiDay(c.ValidFrom)
+		validFrom := c.ValidFrom.UTC().Format("2006-01-02")
 		if c.ValidFrom.Equal(claudeLaunchRate) {
 			validFrom = "" // unchanged since the model's release
 		}

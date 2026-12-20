@@ -1,6 +1,7 @@
 package ledger
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -54,9 +55,12 @@ type Provider struct {
 	// ScanInterval is the time between background scans, from which a scan
 	// reports when the next one runs. Set it before the first scan.
 	ScanInterval time.Duration
-	ledger       *ledgerDB
-	scan         func(ctx context.Context) error
-	load         func(ctx context.Context) ([]Entry, error)
+	// Location is the measurement time zone, whose days dated rates are
+	// matched on. Set it before the first load; unset is the system's.
+	Location *time.Location
+	ledger   *ledgerDB
+	scan     func(ctx context.Context) error
+	load     func(ctx context.Context) ([]Entry, error)
 	// rules names and prices the built-in models, notes are the pricing
 	// dialog's notes, and separate1h prices one-hour cache writes apart.
 	rules      modelRules
@@ -77,8 +81,10 @@ type Provider struct {
 }
 
 func (p *Provider) Close() error { return p.ledger.Close() }
-func (p *Provider) Path() string { return p.ledger.path }
-func (p *Provider) Busy() bool   { return p.busy.Load() }
+
+func (p *Provider) location() *time.Location { return cmp.Or(p.Location, time.Local) }
+func (p *Provider) Path() string             { return p.ledger.path }
+func (p *Provider) Busy() bool               { return p.busy.Load() }
 
 // Revision changes whenever the in-memory view of the ledger is reloaded.
 func (p *Provider) Revision() uint64 { return p.revision.Load() }

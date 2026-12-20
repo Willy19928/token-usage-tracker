@@ -114,9 +114,20 @@ func (s *Scanner) backfillPlans(ctx context.Context, path string, cursor store.F
 				if json.Unmarshal(env.Payload, &p) == nil {
 					turn = firstNonEmpty(p.TurnID, turn)
 				}
+			case "token_usage_record":
+				// As in the live scan, a request record moves the file to the
+				// turn it names.
+				var r responseUsageRecord
+				if json.Unmarshal(env.Payload, &r) == nil && r.ThreadID == cursor.SessionID && r.TurnID != "" {
+					turn = r.TurnID
+				}
 			case "event_msg":
 				var p eventPayload
 				if json.Unmarshal(env.Payload, &p) != nil || p.Type != "token_count" {
+					continue
+				}
+				// A token count the live scan does not count names no plan.
+				if _, counted, err := countedInfo(p.Info); err != nil || !counted {
 					continue
 				}
 				turn = firstNonEmpty(p.TurnID, turn)

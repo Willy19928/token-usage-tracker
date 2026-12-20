@@ -219,7 +219,7 @@ func TestAntigravityTextEstimate(t *testing.T) {
 func TestAntigravityPricesSonnet46(t *testing.T) {
 	name := canonicalModel(normalizeAGModel("Claude Sonnet 4.6 (Thinking)"))
 	record := AntigravityRecord{Model: name, Totals: agTotals{Input: 1000, Cached: 2000, Output: 100, Total: 3100}}
-	price := priceAntigravity(record, mustDate("2026-10-01T00:00:00Z"), nil)
+	price := priceAntigravity(record, mustDate("2026-10-01T00:00:00Z"), nil, time.UTC)
 	// 1000×3 + 2000×0.3 + 100×15 USD per million = $0.0051.
 	if cost := price.RegularNano + price.CachedNano + price.CacheWriteNano + price.OutputNano; name != "claude-sonnet-4-6" || !price.Priced || cost != 5_100_000 {
 		t.Fatalf("model %q price %+v", name, price)
@@ -229,12 +229,12 @@ func TestAntigravityPricesSonnet46(t *testing.T) {
 func TestAntigravityRoutingModelNeedsExplicitChoice(t *testing.T) {
 	reported := "gemini-pro-default"
 	record := AntigravityRecord{Model: "gemini-3.1-pro", ReportedModel: &reported, Totals: agTotals{Input: 10, Total: 10}}
-	if price := priceAntigravity(record, mustDate("2026-10-01T00:00:00Z"), nil); price.Priced || price.ReasonKind != "ambiguous_routing_model" {
+	if price := priceAntigravity(record, mustDate("2026-10-01T00:00:00Z"), nil, time.UTC); price.Priced || price.ReasonKind != "ambiguous_routing_model" {
 		t.Fatalf("price = %+v", price)
 	}
 	selected := "Gemini 3.1 Pro (High)"
 	record.SelectedModel = &selected
-	if price := priceAntigravity(record, mustDate("2026-10-01T00:00:00Z"), nil); !price.Priced {
+	if price := priceAntigravity(record, mustDate("2026-10-01T00:00:00Z"), nil, time.UTC); !price.Priced {
 		t.Fatalf("explicit choice should be priced: %+v", price)
 	}
 }
@@ -326,7 +326,7 @@ func TestSelectFiltersBySourceAndDate(t *testing.T) {
 		claudeLine("a", "req_a", "2026-10-01T00:00:00Z", ""),
 		claudeLine("b", "req_b", "2026-10-02T00:00:00Z", ""),
 	)
-	loc := taipei
+	loc := time.FixedZone("UTC+8", 8*3600)
 	if got := len(p.Select(model.Filter{SinceDate: "2026-10-02"}, loc)); got != 1 {
 		t.Fatalf("since filter = %d", got)
 	}
@@ -455,10 +455,10 @@ func TestGemini4CacheWritesPricedFromTheirStartDate(t *testing.T) {
 	before := time.Date(2027, 1, 11, 12, 0, 0, 0, time.UTC)
 	after := time.Date(2027, 1, 12, 0, 0, 0, 0, time.UTC)
 	for name, write := range map[string]float64{"gemini-4-argon": 5, "gemini-4-carbon": 5, "gemini-4-neon": 3.75, "gemini-4-hydrogen": 1.875, "gemini-helium": 1.875} {
-		if p := priceAntigravity(record(name), before, nil); p.Priced || p.ReasonKind != "cache_write_rate_missing" {
+		if p := priceAntigravity(record(name), before, nil, time.UTC); p.Priced || p.ReasonKind != "cache_write_rate_missing" {
 			t.Errorf("%s cache writes before 2027-01-12 = %+v", name, p)
 		}
-		p := priceAntigravity(record(name), after, nil)
+		p := priceAntigravity(record(name), after, nil, time.UTC)
 		if !p.Priced || p.CacheWriteNano != usdNano(1000000, write) {
 			t.Errorf("%s cache writes from 2027-01-12 = %+v, want %v per 1M", name, p, write)
 		}

@@ -779,3 +779,28 @@ func TestResetHistoricalEmptiesEveryDerivedTable(t *testing.T) {
 		}
 	}
 }
+
+// WalkPricingEvents walks the canonical pricing view one request at a time:
+// the reference the aggregated walk the estimator uses is checked against.
+func (s *Store) WalkPricingEvents(ctx context.Context, filter model.Filter, fn func(model.UsageEvent) error) error {
+	where, args := canonicalWhere(filter)
+	rows, err := s.reader().QueryContext(ctx, `SELECT id,usage_at,local_date,local_hour,observed_at,machine_id,
+		session_id,turn_id,model,source,agent_type,project_path,thread_title,
+		input_tokens,cached_input_tokens,cache_write_input_tokens,output_tokens,
+		reasoning_output_tokens,total_tokens,provenance,confidence,codex_home,service_mode,service_tier,mode_source
+		FROM usage_events e WHERE `+where, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		item, scanErr := scanUsageEvent(rows)
+		if scanErr != nil {
+			return scanErr
+		}
+		if err := fn(item); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}

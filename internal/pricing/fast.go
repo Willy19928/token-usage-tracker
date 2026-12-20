@@ -31,16 +31,6 @@ func NewBuilderForBasis(overrides map[string]Override, basis string, loc *time.L
 	return b, nil
 }
 
-// FastMultiplier returns the Fast multiplier of a model name as the built-in
-// catalog resolves it.
-func FastMultiplier(name string) (int64, int64, bool) {
-	rate, found, err := Resolve(name, nil)
-	if err != nil || !found {
-		rate = ResolvedRate{CanonicalModel: name}
-	}
-	return fastMultiplier(rate)
-}
-
 // Deliberate allowlist; mini, Spark, future models and custom rates are not
 // assigned a subscription multiplier merely by sharing a name prefix. Only
 // catalog models, their aliases and dated snapshots resolve to it.

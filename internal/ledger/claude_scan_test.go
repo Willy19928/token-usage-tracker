@@ -288,22 +288,30 @@ func TestClaudeLastLineWithoutLineEnd(t *testing.T) {
 // A request first saved from a sidechain, then found in its main
 // conversation with the same counts, is saved as the main conversation's.
 func TestClaudeSidechainRowFoundInMainConversation(t *testing.T) {
-	home := t.TempDir()
-	writeLines(t, filepath.Join(home, "projects", "demo", "agent-a.jsonl"), claudeLine("a", "req_a", "2026-10-01T00:00:00Z", `,"isSidechain":true`))
-	p := openClaudeHome(t, home)
-	scanOK(t, p)
-	writeLines(t, filepath.Join(home, "projects", "demo", "session-a.jsonl"), claudeLine("a", "req_a", "2026-10-01T00:00:00Z", ""))
-	scanOK(t, p)
-	rows, err := p.ledger.records(context.Background())
-	if err != nil || len(rows) != 1 {
-		t.Fatalf("rows = %+v, %v", rows, err)
-	}
-	var r ClaudeRecord
-	if err := jsonUnmarshal(rows[0].Payload, &r); err != nil || r.IsSidechain || r.Excluded != "" {
-		t.Fatalf("saved = %+v, %v", r, err)
-	}
-	scanOK(t, p)
-	if got := len(p.Entries()); got != 1 {
-		t.Fatalf("entries = %d", got)
+	// The main copy has the same counts, or fewer: an earlier streamed copy.
+	for name, main := range map[string]string{
+		"same":    claudeLine("a", "req_a", "2026-10-01T00:00:00Z", ""),
+		"earlier": strings.Replace(claudeLine("a", "req_a", "2026-10-01T00:00:00Z", ""), `"output_tokens":50`, `"output_tokens":40`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			writeLines(t, filepath.Join(home, "projects", "demo", "agent-a.jsonl"), claudeLine("a", "req_a", "2026-10-01T00:00:00Z", `,"isSidechain":true`))
+			p := openClaudeHome(t, home)
+			scanOK(t, p)
+			writeLines(t, filepath.Join(home, "projects", "demo", "session-a.jsonl"), main)
+			scanOK(t, p)
+			rows, err := p.ledger.records(context.Background())
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("rows = %+v, %v", rows, err)
+			}
+			var r ClaudeRecord
+			if err := jsonUnmarshal(rows[0].Payload, &r); err != nil || r.IsSidechain || r.Excluded != "" || r.Totals.Output+r.Totals.Reasoning != 50 {
+				t.Fatalf("saved = %+v, %v", r, err)
+			}
+			scanOK(t, p)
+			if got := len(p.Entries()); got != 1 {
+				t.Fatalf("entries = %d", got)
+			}
+		})
 	}
 }
