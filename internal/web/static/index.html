@@ -142,7 +142,7 @@
         <div class="trend-pane" id="trendHourlyPane" role="tabpanel" aria-labelledby="trendHourlyTab" hidden>
           <div class="hourly-head">
             <div>
-              <h2 id="hourlyTitle" data-i18n="hourly.title">每小時Token用量</h2>
+              <h2 data-i18n="hourly.title">每小時Token用量</h2>
               <p id="hourlyCaption" data-i18n="hourly.caption">選擇日期，檢視當天的完整小時</p>
             </div>
             <div class="hourly-navigator" aria-label="逐小時日期" data-i18n-aria-label="hourly.navigatorAria">
@@ -195,7 +195,7 @@
         <div class="trend-pane" id="trendDailyPane" role="tabpanel" aria-labelledby="trendDailyTab">
           <div class="section-head trend-daily-head">
             <div>
-              <h2 id="pulseTitle" data-i18n="pulse.title">每日Token用量</h2>
+              <h2 data-i18n="pulse.title">每日Token用量</h2>
               <p id="pulseCaption" data-i18n="pulse.caption">連續本地自然日 · 零用量日保留位置</p>
             </div>
           </div>
@@ -203,7 +203,7 @@
           <div class="pulse-scroll" id="pulseScroll">
             <div class="pulse-belt" id="pulseBelt" role="listbox" aria-label="每日 Token 用量" data-i18n-aria-label="pulse.aria"></div>
           </div>
-          <div class="pulse-inspector" id="pulseInspector" aria-live="polite">
+          <div class="pulse-inspector" aria-live="polite">
             <div><span data-i18n="pulse.selectedDate">選中日期</span><strong id="pulseDate">—</strong></div>
             <div><span data-i18n="mode.totalTokens">總 Token</span><strong id="pulseTotal">—</strong></div>
             <div><span>Fast</span><strong id="pulseIO">—</strong></div>
@@ -450,7 +450,7 @@
   <dialog class="modal-dialog pricing-dialog" id="pricingDialog" aria-labelledby="pricingTitle">
     <div class="dialog-frame">
       <div class="dialog-head"><h2 id="pricingTitle" data-i18n="pricing.title">API 等價成本定價</h2><button class="dialog-close pressable" type="button" data-close aria-label="關閉定價設定" data-i18n-aria-label="action.closePricing">×</button></div>
-      <div class="segmented pricing-tabs" id="pricingTabs" role="tablist" aria-label="定價來源" data-i18n-aria-label="pricing.sourceAria"><button class="pressable" type="button" role="tab" data-pricing-provider="codex">Codex</button><button class="pressable" type="button" role="tab" data-pricing-provider="claude">Claude Code</button><button class="pressable" type="button" role="tab" data-pricing-provider="antigravity">Antigravity</button></div>
+      <div class="segmented pricing-tabs" role="tablist" aria-label="定價來源" data-i18n-aria-label="pricing.sourceAria"><button class="pressable" type="button" role="tab" data-pricing-provider="codex">Codex</button><button class="pressable" type="button" role="tab" data-pricing-provider="claude">Claude Code</button><button class="pressable" type="button" role="tab" data-pricing-provider="antigravity">Antigravity</button></div>
       <p class="dialog-intro" id="pricingIntro" data-i18n="pricing.intro">內建價格隨程式版本儲存，執行時不連網。內部模型保持未定價，除非你明確對映或填寫單價。</p>
       <ul class="pricing-notes" id="pricingNotes" hidden></ul>
       <div class="pricing-meta" id="pricingMeta" data-i18n="pricing.loading">正在讀取本機定價…</div>

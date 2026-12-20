@@ -3,6 +3,7 @@ package pricing
 import (
 	"math"
 	"testing"
+	"time"
 
 	"tokenusage/internal/model"
 )
@@ -29,7 +30,7 @@ func TestFastWeightedPricing(t *testing.T) {
 		{"gpt-5.5-2026-09-01", "87.500000000"}, {"gpt-5.4", "35.000000000"}, {"gpt-5.4-mini", "0.000000000"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			b, _ := NewBuilderForBasis(nil, FastWeightedBasis)
+			b, _ := NewBuilderForBasis(nil, FastWeightedBasis, time.Local)
 			e := model.UsageEvent{Model: tt.name, ServiceMode: model.ModeFromTier("priority", "jsonl_turn_context"), Usage: model.TokenUsage{Input: 1000000, Output: 1000000, Total: 2000000}}
 			if err := b.Add(e); err != nil {
 				t.Fatal(err)
@@ -43,7 +44,7 @@ func TestFastWeightedPricing(t *testing.T) {
 			}
 		})
 	}
-	b, _ := NewBuilderForBasis(nil, FastWeightedBasis)
+	b, _ := NewBuilderForBasis(nil, FastWeightedBasis, time.Local)
 	base, _ := NewBuilder(nil)
 	e := model.UsageEvent{Model: "gpt-6-astra", Usage: model.TokenUsage{Input: 1000000, CachedInput: 100000, CacheWriteInput: 100000, Output: 100000, Total: 1100000}}
 	base.Add(e)
@@ -60,7 +61,7 @@ func TestFastWeightedPricing(t *testing.T) {
 }
 
 func TestFastAliasOverridesAndOverflow(t *testing.T) {
-	b, err := NewBuilderForBasis(map[string]Override{"custom": {AliasOf: "gpt-6-astra"}}, FastWeightedBasis)
+	b, err := NewBuilderForBasis(map[string]Override{"custom": {AliasOf: "gpt-6-astra"}}, FastWeightedBasis, time.Local)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,10 +76,10 @@ func TestFastAliasOverridesAndOverflow(t *testing.T) {
 	if err := b.Add(e); err == nil {
 		t.Fatal("expected weighted overflow")
 	}
-	if _, err := NewBuilderForBasis(nil, "other"); err == nil {
+	if _, err := NewBuilderForBasis(nil, "other", time.Local); err == nil {
 		t.Fatal("unknown basis accepted")
 	}
-	custom, err := NewBuilderForBasis(map[string]Override{"custom": {InputUSDPerMillion: "1", CachedInputUSDPerMillion: "0.1", CacheWriteInputUSDPerMillion: "1.25", OutputUSDPerMillion: "6"}}, FastWeightedBasis)
+	custom, err := NewBuilderForBasis(map[string]Override{"custom": {InputUSDPerMillion: "1", CachedInputUSDPerMillion: "0.1", CacheWriteInputUSDPerMillion: "1.25", OutputUSDPerMillion: "6"}}, FastWeightedBasis, time.Local)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,5 +90,18 @@ func TestFastAliasOverridesAndOverflow(t *testing.T) {
 	r := custom.Report().Summary
 	if r.USD != "0.000000000" || r.StandardBaseUSD != "1.000000000" || r.UnpricedTokens != 1000000 || len(r.Reasons) != 1 || r.Reasons[0].Kind != "fast_multiplier_missing" {
 		t.Fatalf("custom price invented a Fast multiplier: %+v", r)
+	}
+	// A custom price for a name that auto-matches a built-in model is still
+	// the user's own price, not that model's.
+	relay, err := NewBuilderForBasis(map[string]Override{"relay/gpt-5.5": {InputUSDPerMillion: "1", CachedInputUSDPerMillion: "0.1", CacheWriteInputUSDPerMillion: "1.25", OutputUSDPerMillion: "6"}}, FastWeightedBasis, time.Local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Model = "relay/gpt-5.5"
+	if err := relay.Add(e); err != nil {
+		t.Fatal(err)
+	}
+	if r := relay.Report().Summary; r.USD != "0.000000000" || r.UnpricedTokens != 1000000 {
+		t.Fatalf("custom relay price took the built-in Fast multiplier: %+v", r)
 	}
 }

@@ -2,6 +2,7 @@ package limits
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -144,7 +145,7 @@ func (c *AntigravityCollector) Collect(ctx context.Context) error {
 	}
 	now := c.now().UTC()
 	user := status.UserStatus
-	account := Account{ID: user.Email, Email: user.Email, Plan: firstNonEmpty(strings.TrimSpace(user.UserTier.Name), user.PlanStatus.PlanInfo.PlanName)}
+	account := Account{ID: user.Email, Email: user.Email, Plan: cmp.Or(strings.TrimSpace(user.UserTier.Name), user.PlanStatus.PlanInfo.PlanName)}
 	if err := c.Store.RecordAccount(ctx, Antigravity, "", account, now); err != nil {
 		return err
 	}

@@ -62,7 +62,7 @@ func TestMinuteRangeAPIUsesEventBoundariesAndAccountingTimezone(t *testing.T) {
 			get := func(endpoint string, target any) {
 				t.Helper()
 				response := httptest.NewRecorder()
-				handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, endpoint+"?"+query.Encode(), nil))
+				handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+endpoint+"?"+query.Encode(), nil))
 				if response.Code != http.StatusOK {
 					t.Fatalf("%s: status=%d body=%s", endpoint, response.Code, response.Body)
 				}
@@ -102,7 +102,7 @@ func TestMinuteRangeAPIUsesEventBoundariesAndAccountingTimezone(t *testing.T) {
 		{"since": {"2026-09-16T23:60"}, "until": {"2026-09-17T00:01"}},
 	} {
 		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/v1/summary?"+query.Encode(), nil))
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/summary?"+query.Encode(), nil))
 		if response.Code != http.StatusBadRequest {
 			t.Fatalf("invalid range %v: status=%d body=%s", query, response.Code, response.Body)
 		}

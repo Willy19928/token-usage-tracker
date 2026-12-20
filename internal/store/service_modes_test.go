@@ -48,9 +48,9 @@ func TestServiceModeAggregatesFiltersAndPricing(t *testing.T) {
 		if err != nil || len(sessions) != 1 || sessions[0].Modes != s.Modes {
 			t.Fatalf("sessions %+v %v", sessions, err)
 		}
-		raw, _ := pricing.NewBuilderForBasis(nil, pricing.FastWeightedBasis)
-		agg, _ := pricing.NewBuilderForBasis(nil, pricing.FastWeightedBasis)
-		sess, _ := pricing.NewBuilderForBasis(nil, pricing.FastWeightedBasis)
+		raw, _ := pricing.NewBuilderForBasis(nil, pricing.FastWeightedBasis, time.Local)
+		agg, _ := pricing.NewBuilderForBasis(nil, pricing.FastWeightedBasis, time.Local)
+		sess, _ := pricing.NewBuilderForBasis(nil, pricing.FastWeightedBasis, time.Local)
 		if err := st.WalkPricingEvents(ctx, f, raw.Add); err != nil {
 			t.Fatal(err)
 		}
@@ -116,7 +116,7 @@ func TestFastPricingKeepsEventBoundaries(t *testing.T) {
 	for _, walk := range []func(context.Context, model.Filter, func(model.UsageEvent) error) error{st.WalkPricingEvents, st.WalkPricingAggregates, func(ctx context.Context, f model.Filter, fn func(model.UsageEvent) error) error {
 		return st.WalkSessionPricingAggregates(ctx, f, []string{"s"}, fn)
 	}} {
-		b, err := pricing.NewBuilderForBasis(overrides, pricing.FastWeightedBasis)
+		b, err := pricing.NewBuilderForBasis(overrides, pricing.FastWeightedBasis, time.Local)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -130,5 +130,27 @@ func TestFastPricingKeepsEventBoundaries(t *testing.T) {
 		if count != 3 || b.Report().Summary.USD != "0.000001500" {
 			t.Fatalf("event boundaries changed by aggregation: count=%d %+v", count, b.Report().Summary)
 		}
+	}
+}
+
+func TestTurnModeReachesEventsUnderNonASCIIHome(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	home := filepath.Join(t.TempDir(), "Ärger", ".codex")
+	e := model.UsageEvent{ID: "e1", SessionID: "s", TurnID: "t", CodexHome: home, Timestamp: time.Now(),
+		Usage: model.TokenUsage{Input: 100, Total: 100}, Provenance: model.ProvenanceSessionJSONL}
+	if _, err := st.InsertEvent(ctx, e, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutTurnModes(ctx, []TurnMode{{Home: home, SessionID: "s", TurnID: "t", Mode: model.ModeFromTier("priority", "jsonl_turn_context")}}); err != nil {
+		t.Fatal(err)
+	}
+	var mode string
+	if err := st.db.QueryRow(`SELECT service_mode FROM usage_events WHERE id='e1'`).Scan(&mode); err != nil || mode != "fast" {
+		t.Fatalf("service_mode = %q, %v", mode, err)
 	}
 }

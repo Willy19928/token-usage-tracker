@@ -23,6 +23,7 @@ import (
 
 	"tokenusage/internal/cliui"
 	"tokenusage/internal/config"
+	"tokenusage/internal/fspath"
 	"tokenusage/internal/ledger"
 	"tokenusage/internal/limits"
 	"tokenusage/internal/model"
@@ -34,7 +35,7 @@ import (
 )
 
 var (
-	Version   = "1.1.20"
+	Version   = "1.1.21"
 	Commit    = "dev"
 	BuildDate = "unknown"
 )
@@ -727,7 +728,7 @@ func (c CLI) summary(args []string) error {
 		_ = writer.Write([]string{"machine_id", "machine_label", "since", "input", "cached_input", "cache_write_input", "output", "reasoning_output", "attributed_total", "unattributed_total", "grand_total", "events", "sessions"})
 		machine := state.store.Machine()
 		_ = writer.Write([]string{
-			machine.ID, safeCSVText(machine.Label), *since, strconv.FormatInt(value.Usage.Input, 10), strconv.FormatInt(value.Usage.CachedInput, 10),
+			machine.ID, usageServer.CSVText(machine.Label), *since, strconv.FormatInt(value.Usage.Input, 10), strconv.FormatInt(value.Usage.CachedInput, 10),
 			strconv.FormatInt(value.Usage.CacheWriteInput, 10), strconv.FormatInt(value.Usage.Output, 10),
 			strconv.FormatInt(value.Usage.ReasoningOutput, 10), strconv.FormatInt(value.Usage.Total, 10),
 			strconv.FormatInt(value.Unattributed.Total, 10), strconv.FormatInt(value.GrandTotal, 10),
@@ -818,7 +819,7 @@ func (c CLI) install(args []string) error {
 	if err := config.Save(paths, cfg); err != nil {
 		return err
 	}
-	if !sameFilePath(source, destination) {
+	if !sameFile(source, destination) {
 		if err := copyExecutable(source, destination); err != nil {
 			return err
 		}
@@ -1040,7 +1041,7 @@ func (c CLI) doctor(args []string) error {
 			add("warn", "state_db", c.tr("doctor.stateMissing", home, len(discovery.Paths)))
 		}
 		for _, session := range discovery.Sessions {
-			if previous, ok := sessionHomes[session.SessionID]; ok && !sameFilePath(previous, home) {
+			if previous, ok := sessionHomes[session.SessionID]; ok && !fspath.Same(previous, home) {
 				add("warn", "shared_history",
 					c.tr("doctor.sharedHistory", session.SessionID, previous, home))
 				break
@@ -1115,15 +1116,6 @@ func copyExecutable(source, destination string) error {
 	return os.Rename(tempName, destination)
 }
 
-func sameFilePath(a, b string) bool {
-	a, _ = filepath.Abs(a)
-	b, _ = filepath.Abs(b)
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
-	}
-	return filepath.Clean(a) == filepath.Clean(b)
-}
-
 func writePrettyJSON(w io.Writer, value any) error {
 	encoder := json.NewEncoder(w)
 	encoder.SetIndent("", "  ")
@@ -1144,16 +1136,4 @@ func comma(value int64) string {
 		raw = "-" + raw
 	}
 	return raw
-}
-
-func safeCSVText(value string) string {
-	if value == "" {
-		return ""
-	}
-	switch value[0] {
-	case '=', '+', '-', '@', '\t', '\r':
-		return "'" + value
-	default:
-		return value
-	}
 }

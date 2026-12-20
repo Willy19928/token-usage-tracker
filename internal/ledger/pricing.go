@@ -54,75 +54,79 @@ const (
 	geminiPricingSource    = "https://ai.google.dev/gemini-api/docs/pricing"
 )
 
-func claudeCatalog() []RateCard {
-	out := make([]RateCard, 0, len(claudeRateCards))
-	for _, c := range claudeRateCards {
-		write1h := c.Write1h
+// rateRow is one built-in rate in USD per million tokens, effective from
+// ValidFrom for a request whose prompt reaches MinPromptTokens. Write1h is
+// the one-hour cache write, for a ledger that prices it apart.
+type rateRow struct {
+	Model                                         string
+	ValidFrom                                     time.Time
+	MinPromptTokens                               int64
+	Input, Output, CacheRead, CacheWrite, Write1h float64
+	source                                        string
+}
+
+// fromSource copies rows tagged with the price page they were checked against.
+func fromSource(source string, rows []rateRow) []rateRow {
+	out := make([]rateRow, len(rows))
+	for index, row := range rows {
+		row.source = source
+		out[index] = row
+	}
+	return out
+}
+
+// rate returns the newest row for key in effect at at whose prompt
+// threshold is met. Each ledger counts its own prompt size.
+func (m modelRules) rate(key string, at time.Time, prompt int64) *rateRow {
+	var card *rateRow
+	for index := range m.rates {
+		c := &m.rates[index]
+		if c.Model != key || c.ValidFrom.After(at) || prompt < c.MinPromptTokens {
+			continue
+		}
+		if card == nil || c.ValidFrom.After(card.ValidFrom) || (c.ValidFrom.Equal(card.ValidFrom) && c.MinPromptTokens > card.MinPromptTokens) {
+			card = c
+		}
+	}
+	return card
+}
+
+// catalog lists the built-in rates as the pricing dialog shows them.
+func (m modelRules) catalog(separate1h bool) []RateCard {
+	out := make([]RateCard, 0, len(m.rates))
+	for _, c := range m.rates {
 		validFrom := taipeiDay(c.ValidFrom)
 		if c.ValidFrom.Equal(claudeLaunchRate) {
 			validFrom = "" // unchanged since the model's release
 		}
-		out = append(out, RateCard{
+		card := RateCard{
 			Model: c.Model, ValidFrom: validFrom, MinPromptTokens: c.MinPromptTokens,
-			Input: c.Input, Output: c.Output, CacheRead: c.CacheRead, CacheWrite: c.CacheWrite, CacheWrite1h: &write1h,
-			Source: anthropicPricingSource,
-		})
+			Input: c.Input, Output: c.Output, CacheRead: c.CacheRead, CacheWrite: c.CacheWrite, Source: c.source,
+		}
+		if separate1h {
+			write1h := c.Write1h
+			card.CacheWrite1h = &write1h
+		}
+		out = append(out, card)
 	}
-	return sortCatalog(out)
-}
-
-func antigravityCatalog() []RateCard {
-	var out []RateCard
-	for modelName, cards := range agRateCards {
-		source := geminiPricingSource
-		if strings.HasPrefix(modelName, "claude-") {
-			source = anthropicPricingSource
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Model != out[j].Model {
+			return out[i].Model < out[j].Model
 		}
-		for _, c := range cards {
-			validFrom := taipeiDay(c.From)
-			if c.From.Equal(claudeLaunchRate) {
-				validFrom = "" // unchanged since the model's release
-			}
-			out = append(out, RateCard{
-				Model: modelName, ValidFrom: validFrom,
-				Input: c.Input, Output: c.Output, CacheRead: c.CacheRead, CacheWrite: c.CacheWrite, Source: source,
-			})
-			if modelName == "gemini-3.1-pro" {
-				out = append(out, RateCard{
-					Model: modelName, ValidFrom: taipeiDay(c.From), MinPromptTokens: 200001,
-					Input: 4, Output: 18, CacheRead: .4, Source: source,
-				})
-			}
+		if out[i].ValidFrom != out[j].ValidFrom {
+			return out[i].ValidFrom < out[j].ValidFrom
 		}
-	}
-	return sortCatalog(out)
-}
-
-func sortCatalog(rows []RateCard) []RateCard {
-	sort.SliceStable(rows, func(i, j int) bool {
-		if rows[i].Model != rows[j].Model {
-			return rows[i].Model < rows[j].Model
-		}
-		if rows[i].ValidFrom != rows[j].ValidFrom {
-			return rows[i].ValidFrom < rows[j].ValidFrom
-		}
-		return rows[i].MinPromptTokens < rows[j].MinPromptTokens
+		return out[i].MinPromptTokens < out[j].MinPromptTokens
 	})
-	return rows
+	return out
 }
 
 // Pricing reports the built-in rates, saved overrides and currently unpriced
 // usage of this ledger.
 func (p *Provider) Pricing(ctx context.Context) PricingInfo {
-	info := PricingInfo{Provider: p.Name, Label: p.Label, Currency: "USD", Overrides: p.ledger.overrides(ctx)}
-	switch p.Name {
-	case ProviderClaude:
-		info.Catalog = claudeCatalog()
-		info.Separate1h = true
-		info.Notes = []string{"fast", "us_region", "haiku_long_context"}
-	case ProviderAntigravity:
-		info.Catalog = antigravityCatalog()
-		info.Notes = []string{"gemini_long_context", "routing_model"}
+	info := PricingInfo{
+		Provider: p.Name, Label: p.Label, Currency: "USD", Overrides: p.ledger.overrides(ctx),
+		Separate1h: p.separate1h, Catalog: p.rules.catalog(p.separate1h), Notes: p.notes,
 	}
 	if info.Overrides == nil {
 		info.Overrides = []DatedOverride{}
@@ -157,7 +161,7 @@ func (p *Provider) Pricing(ctx context.Context) PricingInfo {
 		info.Unpriced = append(info.Unpriced, *group)
 	}
 	sort.Slice(info.Unpriced, func(i, j int) bool { return info.Unpriced[i].Tokens > info.Unpriced[j].Tokens })
-	rules := p.rules()
+	rules := p.rules
 	info.AutoMapped = []pricing.AutoMapping{}
 	seen := map[string]bool{}
 	add := func(name string, count *usageCount) {
@@ -197,7 +201,7 @@ func (p *Provider) Pricing(ctx context.Context) PricingInfo {
 // SetOverrides validates and replaces this ledger's user-entered rates, then
 // reprices every saved request.
 func (p *Provider) SetOverrides(ctx context.Context, rows []DatedOverride) error {
-	rules := p.rules()
+	rules := p.rules
 	clean := make([]DatedOverride, 0, len(rows))
 	mapped := map[string]bool{} // models with an alias or unpriced row
 	rated := map[string]bool{}  // models with dated rates

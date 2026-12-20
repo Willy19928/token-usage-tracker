@@ -9,10 +9,8 @@ import (
 )
 
 type ServiceResult struct {
-	Installed bool
-	Started   bool
-	Warning   string
-	Detail    string
+	Warning string
+	Detail  string
 }
 
 func WritePID(stateDir string) (func(), error) {

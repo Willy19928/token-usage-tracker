@@ -49,10 +49,9 @@ WantedBy=default.target
 	}
 	if _, err := exec.LookPath("systemctl"); err != nil {
 		if startErr := StartDetached(executable, "daemon"); startErr != nil {
-			return ServiceResult{Installed: true, Warning: "無 systemd --user，且背景啟動失敗: " + startErr.Error()}, nil
+			return ServiceResult{Warning: "無 systemd --user，且背景啟動失敗: " + startErr.Error()}, nil
 		}
 		return ServiceResult{
-			Installed: true, Started: true,
 			Warning: "未偵測到 systemctl；本次已啟動，但需自行設定登入自啟",
 			Detail:  unitPath,
 		}, nil
@@ -63,7 +62,7 @@ WantedBy=default.target
 				err, strings.TrimSpace(string(output)), startErr)
 		}
 		return ServiceResult{
-			Installed: true, Started: true, Detail: unitPath,
+			Detail:  unitPath,
 			Warning: "systemd --user 目前不可用；本次已背景啟動，但登入自啟需在 user bus 可用後執行 systemctl --user enable --now token-usage",
 		}, nil
 	}
@@ -74,11 +73,11 @@ WantedBy=default.target
 				err, strings.TrimSpace(string(output)), startErr)
 		}
 		return ServiceResult{
-			Installed: true, Started: true, Detail: unitPath,
+			Detail:  unitPath,
 			Warning: "systemd unit 已寫入但 enable --now 失敗；本次已背景啟動，請檢查 user bus/linger 後重試",
 		}, nil
 	}
-	result := ServiceResult{Installed: true, Started: true, Detail: unitPath}
+	result := ServiceResult{Detail: unitPath}
 	if user := os.Getenv("USER"); user != "" {
 		if value, err := exec.Command("loginctl", "show-user", user, "-p", "Linger", "--value").Output(); err == nil &&
 			strings.TrimSpace(string(value)) != "yes" {

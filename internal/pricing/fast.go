@@ -15,7 +15,8 @@ func ValidBasis(basis string) bool {
 	return basis == "" || basis == Basis || basis == FastWeightedBasis
 }
 
-func NewBuilderForBasis(overrides map[string]Override, basis string, locations ...*time.Location) (*Builder, error) {
+// NewBuilderForBasis prices on basis and dates usage in loc.
+func NewBuilderForBasis(overrides map[string]Override, basis string, loc *time.Location) (*Builder, error) {
 	if !ValidBasis(basis) {
 		return nil, fmt.Errorf("不支援的計價基準 %q", basis)
 	}
@@ -23,23 +24,31 @@ func NewBuilderForBasis(overrides map[string]Override, basis string, locations .
 	if err != nil {
 		return nil, err
 	}
-	if len(locations) > 0 {
-		b.location = locations[0]
-	}
+	b.location = loc
 	if basis != "" {
 		b.basis = basis
 	}
 	return b, nil
 }
 
-// Deliberate allowlist; mini, Spark, future models and custom rates are not
-// assigned a subscription multiplier merely by sharing a name prefix.
-func FastMultiplier(canonical string) (int64, int64, bool) {
-	// Only catalog aliases and dated snapshots can resolve to this allowlist.
-	if rate, found, err := Resolve(canonical, nil); err == nil && found {
-		canonical = rate.CanonicalModel
+// FastMultiplier returns the Fast multiplier of a model name as the built-in
+// catalog resolves it.
+func FastMultiplier(name string) (int64, int64, bool) {
+	rate, found, err := Resolve(name, nil)
+	if err != nil || !found {
+		rate = ResolvedRate{CanonicalModel: name}
 	}
-	switch canonical {
+	return fastMultiplier(rate)
+}
+
+// Deliberate allowlist; mini, Spark, future models and custom rates are not
+// assigned a subscription multiplier merely by sharing a name prefix. Only
+// catalog models, their aliases and dated snapshots resolve to it.
+func fastMultiplier(rate ResolvedRate) (int64, int64, bool) {
+	if rate.Source == localOverrideSource {
+		return 0, 0, false
+	}
+	switch rate.CanonicalModel {
 	case "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol":
 		return 2, 1, true
 	case "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5":
@@ -76,7 +85,7 @@ func evaluateWithBasis(event model.UsageEvent, overrides map[string]Override, ba
 		rate.CacheWriteNanoPerToken != nil && *rate.CacheWriteNanoPerToken == 0 && rate.OutputNanoPerToken == 0 {
 		return out, nil
 	}
-	n, d, ok := FastMultiplier(rate.CanonicalModel)
+	n, d, ok := fastMultiplier(rate)
 	if !found || !ok {
 		out.reasons = append(out.reasons, UnpricedReason{Kind: "fast_multiplier_missing", Model: event.Model, Tokens: out.pricedTokens, Detail: "沒有已確認的 ChatGPT Codex Fast 額度倍率"})
 		out.unpricedTokens += out.pricedTokens

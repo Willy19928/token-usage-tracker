@@ -31,7 +31,7 @@ func TestModeAPIPriceBasisCacheAndExport(t *testing.T) {
 	get := func(path string) *httptest.ResponseRecorder {
 		t.Helper()
 		w := httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		h.ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1"+path, nil))
 		if w.Code != 200 {
 			t.Fatalf("%s: %d %s", path, w.Code, w.Body.String())
 		}
@@ -70,7 +70,7 @@ func TestModeAPIPriceBasisCacheAndExport(t *testing.T) {
 	}
 	for _, path := range []string{"/api/v1/summary?mode=bogus", "/api/v1/cost-estimate?cost_basis=bogus"} {
 		w := httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		h.ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1"+path, nil))
 		if w.Code != 400 {
 			t.Fatal(path, w.Code)
 		}

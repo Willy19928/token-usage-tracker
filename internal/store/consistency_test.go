@@ -104,3 +104,8 @@ func TestTimezoneBackfillRoundsUniformAndChangingFractionalOffsets(t *testing.T)
 		})
 	}
 }
+
+func (s *Store) Revision() uint64 {
+	revision, _ := s.DataRevision(context.Background())
+	return revision
+}

@@ -33,7 +33,6 @@ type Paths struct {
 	StateDir     string
 	ConfigPath   string
 	Database     string
-	BackupDir    string
 	InstallDir   string
 	InstalledEXE string
 }
@@ -110,7 +109,6 @@ func servicePaths(stateDir, installDir, executable string) Paths {
 		StateDir:     stateDir,
 		ConfigPath:   filepath.Join(stateDir, "config.json"),
 		Database:     filepath.Join(stateDir, "codex", databaseName),
-		BackupDir:    filepath.Join(stateDir, "backups"),
 		InstallDir:   installDir,
 		InstalledEXE: executable,
 	}

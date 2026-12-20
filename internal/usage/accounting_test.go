@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"tokenusage/internal/fspath"
 	"tokenusage/internal/model"
 	"tokenusage/internal/store"
 )
@@ -255,6 +256,51 @@ func TestIngestFailureRollsBackEventModesAndCursor(t *testing.T) {
 			accountingTotal(t, st, 200)
 		})
 	}
+}
+
+// A file that cannot be ingested rolls back alone: the files and homes after
+// it are still counted, and the failure is still reported.
+func TestFailingFileDoesNotBlockLaterFilesOrHomes(t *testing.T) {
+	st, home, path := accountingFixture(t)
+	ctx := context.Background()
+	appendAccounting(t, path, `{"type":"session_meta","payload":{"id":"failing"}}`+"\n"+accountingToken(100, 100))
+	appendAccounting(t, filepath.Join(home, "sessions", "b.jsonl"), `{"type":"session_meta","payload":{"id":"later-file"}}`+"\n"+accountingToken(20, 20))
+	other := filepath.Join(filepath.Dir(home), "other")
+	if err := os.MkdirAll(filepath.Join(other, "sessions"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	appendAccounting(t, filepath.Join(other, "sessions", "c.jsonl"), `{"type":"session_meta","payload":{"id":"later-home"}}`+"\n"+accountingToken(3, 3))
+	db, err := sql.Open("sqlite", st.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec(`CREATE TRIGGER fail_one BEFORE INSERT ON usage_events WHEN NEW.session_id='failing' BEGIN SELECT RAISE(FAIL,'injected disk error'); END`); err != nil {
+		t.Fatal(err)
+	}
+	scan := &Scanner{Store: st}
+	if _, err := scan.Scan(ctx, []string{home, other}, false); err == nil {
+		t.Fatal("storage error was swallowed")
+	}
+	accountingTotal(t, st, 23)
+	warnings, err := st.Warnings(ctx, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reported := false
+	for _, warning := range warnings {
+		reported = reported || warning.Kind == "rollout_scan" && fspath.Same(warning.Path, path)
+	}
+	if !reported {
+		t.Fatalf("failing file was not reported: %+v", warnings)
+	}
+	if _, err = db.Exec(`DROP TRIGGER fail_one`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scan.Scan(ctx, []string{home, other}, false); err != nil {
+		t.Fatal(err)
+	}
+	accountingTotal(t, st, 123)
 }
 
 func TestPartialRecordBeforeTypeIsRetried(t *testing.T) {

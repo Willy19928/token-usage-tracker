@@ -188,7 +188,6 @@ const measuredMinute = (date) => {
 };
 const emptyUsage = () => ({ input: 0, cached_input: 0, cache_write_input: 0, output: 0, reasoning_output: 0, total: 0 });
 const usageTotal = (usage = {}) => Number(usage.total || (Number(usage.input || 0) + Number(usage.output || 0)) || 0);
-const hourKey = (date) => `${dateKey(date)}T${pad2(date.getHours())}`;
 
 function latestCompleteHour(now = new Date()) {
   const parts = Object.fromEntries(new Intl.DateTimeFormat("en",{timeZone:measurementTimezone,minute:"2-digit",second:"2-digit"}).formatToParts(now).map(p=>[p.type,p.value]));
@@ -442,12 +441,6 @@ function costRulesDate(report = {}) {
 function costModes(estimate = {}) {
   return `${t("mode.regular")} ${formatUSD(estimate.regular_mode_usd ?? estimate.usd ?? 0)} / Fast ${formatUSD(estimate.fast_mode_usd || 0)}`;
 }
-document.addEventListener("click", (event) => {
-  const button = event.target.closest?.("[data-mode-filter]");
-  if (!button) return;
-  state.filters.mode = button.dataset.modeFilter;
-  resetDataSelections(); syncFilterForm(); renderFilterChips(); loadCurrentView();
-});
 
 function estimateTokens(estimate = {}) {
   return Number(estimate.priced_tokens || 0) + Number(estimate.unpriced_tokens || 0);
@@ -1664,11 +1657,17 @@ function limitOrder(provider, window) {
 
 // Accounts seen before tracking began are still told apart by their plan and
 // the reset of their longest window, until a tracked reading claims them.
+// Each unidentified account spans one window, so the filter offers one choice
+// per plan ("history:<plan>:") while every row still names its own window.
+const LIMIT_UNKNOWN_FILTER = "history:";
+const isUnknownAccount = (id) => String(id).startsWith(LIMIT_UNKNOWN_FILTER);
+const limitAccountMatches = (filter, id = "") => filter === null || (filter.startsWith(LIMIT_UNKNOWN_FILTER) && filter.endsWith(":") ? id.startsWith(filter) : id === filter);
+
 function limitAccountLabel(payload, id) {
   if (!id) return t("limits.account.unrecorded");
   const account = (payload.accounts || []).find((item) => item.id === id);
   // Unidentified accounts are only known by plan; each row names its own window.
-  if (account?.unknown || id.startsWith("history:")) {
+  if (account?.unknown || isUnknownAccount(id)) {
     const plan = planName(account?.plan || id.split(":")[1] || "", payload.provider);
     return plan ? t("limits.account.unknownPlan", { plan }) : t("limits.account.unknown");
   }
@@ -1676,7 +1675,7 @@ function limitAccountLabel(payload, id) {
 }
 
 function limitAccountPlan(payload, id, window) {
-  if (id.startsWith("history:")) return "";
+  if (isUnknownAccount(id)) return "";
   const account = (payload.accounts || []).find((item) => item.id === id);
   return planName(account?.plan || window?.plan || "", payload.provider);
 }
@@ -1691,17 +1690,12 @@ function limitAccountIds(payload) {
   return ids;
 }
 
-// Each unidentified account spans one window, so the filter offers one choice
-// per plan ("history:<plan>:") while every row still names its own window.
-const LIMIT_UNKNOWN_FILTER = "history:";
-const limitAccountMatches = (filter, id = "") => filter === null || (filter.startsWith(LIMIT_UNKNOWN_FILTER) && filter.endsWith(":") ? id.startsWith(filter) : id === filter);
-
 function renderLimitsAccounts(payload) {
   const select = $("#limitsAccount");
   const ids = limitAccountIds(payload);
-  const known = ids.filter((id) => !id.startsWith(LIMIT_UNKNOWN_FILTER));
+  const known = ids.filter((id) => !isUnknownAccount(id));
   const plans = new Map();
-  for (const id of ids.filter((item) => item.startsWith(LIMIT_UNKNOWN_FILTER))) {
+  for (const id of ids.filter(isUnknownAccount)) {
     const prefix = `${LIMIT_UNKNOWN_FILTER}${id.split(":")[1] || ""}:`;
     plans.set(prefix, (plans.get(prefix) || 0) + 1);
   }
@@ -1777,56 +1771,68 @@ function limitTokensLine(window) {
   return `<small class="limit-tokens" title="${escapeHTML(t("limits.tokensExact", { tokens: fullToken(window.tokens) }))}">${escapeHTML(t("limits.windowTokens", { tokens: formatToken(window.tokens) }))}</small>${cost}`;
 }
 
+// What both card layouts show for one window: usage level, reset countdown and
+// whether the reading is stale.
+function limitWindowState(window) {
+  const last = limitPercentValue(window.last_percent);
+  const max = limitPercentValue(window.max_percent);
+  const resetsAt = validTime(window.resets_at) ? new Date(window.resets_at) : null;
+  const remaining = resetsAt ? resetsAt.getTime() - Date.now() : NaN;
+  return {
+    last,
+    max,
+    level: last >= 90 ? " critical" : last >= 70 ? " high" : "",
+    resetText: resetsAt ? t("limits.resetsAt", { time: limitTime(window.resets_at) }) : t("limits.resetUnknown"),
+    countdown: !resetsAt ? "" : remaining > 0 ? t("limits.countdown", { time: limitDuration(remaining) }) : t("limits.resetDue"),
+    // A tool may stop reporting a limit while another one binds (Antigravity's
+    // weekly quota under its 5-hour one); show when this one was last read.
+    stale: validTime(window.last_seen) && Date.now() - new Date(window.last_seen).getTime() > 15 * 60_000
+  };
+}
+
+function limitMeter(title, { last, max }) {
+  return `<div class="limit-meter" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${last}" aria-label="${escapeHTML(t("limits.usedAria", { title, percent: limitPercent(last) }))}"><i style="width:${last}%"></i>${max > last ? `<span class="limit-peak" style="left:${max}%" title="${escapeHTML(t("limits.peak", { percent: limitPercent(max) }))}"></span>` : ""}</div>`;
+}
+
+function limitStaleLine(window, { stale }) {
+  return stale ? `<small class="limit-card-stale">${escapeHTML(t("limits.readAt", { time: limitTime(window.last_seen) }))}</small>` : "";
+}
+
 // In a model row the row names the group, so a card names only its window.
 function limitCard(payload, window, { inRow = false } = {}) {
   const named = limitTitle(payload.provider, window);
   const title = inRow ? limitWindowName(window.window_minutes) : named.title;
   const detail = inRow ? "" : named.detail;
-  const last = limitPercentValue(window.last_percent);
-  const max = limitPercentValue(window.max_percent);
-  const level = last >= 90 ? " critical" : last >= 70 ? " high" : "";
-  const resetsAt = validTime(window.resets_at) ? new Date(window.resets_at) : null;
-  const remaining = resetsAt ? resetsAt.getTime() - Date.now() : NaN;
-  const countdown = !resetsAt ? "" : remaining > 0 ? t("limits.countdown", { time: limitDuration(remaining) }) : t("limits.resetDue");
-  // A tool may stop reporting a limit while another one binds (Antigravity's
-  // weekly quota under its 5-hour one); show when this one was last read.
-  const stale = validTime(window.last_seen) && Date.now() - new Date(window.last_seen).getTime() > 15 * 60_000;
-  return `<article class="limit-card${level}">
+  const reading = limitWindowState(window);
+  return `<article class="limit-card${reading.level}">
       <div class="limit-card-head">
         <div class="limit-card-title"><strong>${escapeHTML(title)}</strong>${detail ? `<small title="${escapeHTML(detail)}">${escapeHTML(detail)}</small>` : ""}</div>
-        <div class="limit-card-value"><b>${escapeHTML(limitPercent(last))}</b>${max > last ? `<small>${escapeHTML(t("limits.peak", { percent: limitPercent(max) }))}</small>` : ""}</div>
+        <div class="limit-card-value"><b>${escapeHTML(limitPercent(reading.last))}</b>${reading.max > reading.last ? `<small>${escapeHTML(t("limits.peak", { percent: limitPercent(reading.max) }))}</small>` : ""}</div>
       </div>
-      <div class="limit-meter" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${last}" aria-label="${escapeHTML(t("limits.usedAria", { title, percent: limitPercent(last) }))}"><i style="width:${last}%"></i>${max > last ? `<span class="limit-peak" style="left:${max}%" title="${escapeHTML(t("limits.peak", { percent: limitPercent(max) }))}"></span>` : ""}</div>
+      ${limitMeter(title, reading)}
       <div class="limit-card-foot">
-        <time datetime="${escapeHTML(window.resets_at || "")}">${escapeHTML(resetsAt ? t("limits.resetsAt", { time: limitTime(window.resets_at) }) : t("limits.resetUnknown"))}</time>
-        ${countdown ? `<strong>${escapeHTML(countdown)}</strong>` : ""}
+        <time datetime="${escapeHTML(window.resets_at || "")}">${escapeHTML(reading.resetText)}</time>
+        ${reading.countdown ? `<strong>${escapeHTML(reading.countdown)}</strong>` : ""}
       </div>
       ${limitTokensLine(window)}
-      ${stale ? `<small class="limit-card-stale">${escapeHTML(t("limits.readAt", { time: limitTime(window.last_seen) }))}</small>` : ""}
+      ${limitStaleLine(window, reading)}
     </article>`;
 }
 
 // The overview's merged card: one model group, its 5-hour and weekly limits read together.
-function limitModelCard(payload, row, { compact = false } = {}) {
+function limitModelCard(row) {
   const lines = row.slots.filter(Boolean).map((window) => {
     const title = limitWindowName(window.window_minutes);
-    const last = limitPercentValue(window.last_percent);
-    const max = limitPercentValue(window.max_percent);
-    const level = last >= 90 ? " critical" : last >= 70 ? " high" : "";
-    const resetsAt = validTime(window.resets_at) ? new Date(window.resets_at) : null;
-    const remaining = resetsAt ? resetsAt.getTime() - Date.now() : NaN;
-    const countdown = !resetsAt ? "" : remaining > 0 ? t("limits.countdown", { time: limitDuration(remaining) }) : t("limits.resetDue");
-    // A tool may stop reporting a limit while another one binds; say when it was read.
-    const stale = validTime(window.last_seen) && Date.now() - new Date(window.last_seen).getTime() > 15 * 60_000;
-    return `<div class="limit-line${level}">
-        <div class="limit-line-head"><span>${escapeHTML(title)}</span><b>${escapeHTML(limitPercent(last))}</b></div>
-        <div class="limit-meter" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${last}" aria-label="${escapeHTML(t("limits.usedAria", { title: `${row.name || t("limits.window.allModels")} · ${title}`, percent: limitPercent(last) }))}"><i style="width:${last}%"></i>${max > last ? `<span class="limit-peak" style="left:${max}%" title="${escapeHTML(t("limits.peak", { percent: limitPercent(max) }))}"></span>` : ""}</div>
-        <div class="limit-line-foot">${compact ? "" : `<time datetime="${escapeHTML(window.resets_at || "")}">${escapeHTML(resetsAt ? t("limits.resetsAt", { time: limitTime(window.resets_at) }) : t("limits.resetUnknown"))}</time>`}${countdown ? `<strong>${escapeHTML(countdown)}</strong>` : ""}</div>
+    const reading = limitWindowState(window);
+    return `<div class="limit-line${reading.level}">
+        <div class="limit-line-head"><span>${escapeHTML(title)}</span><b>${escapeHTML(limitPercent(reading.last))}</b></div>
+        ${limitMeter(`${row.name || t("limits.window.allModels")} · ${title}`, reading)}
+        <div class="limit-line-foot">${reading.countdown ? `<strong>${escapeHTML(reading.countdown)}</strong>` : ""}</div>
         ${limitTokensLine(window)}
-        ${stale ? `<small class="limit-card-stale">${escapeHTML(t("limits.readAt", { time: limitTime(window.last_seen) }))}</small>` : ""}
+        ${limitStaleLine(window, reading)}
       </div>`;
   }).join("");
-  return `<article class="limit-card limit-model-card${compact ? " compact" : ""}">
+  return `<article class="limit-card limit-model-card">
       <h4>${escapeHTML(row.name || t("limits.window.allModels"))}</h4>
       ${lines}
     </article>`;
@@ -1860,7 +1866,7 @@ function renderLimitsCurrent(payload, active) {
     const plan = limitAccountPlan(payload, id, items[0]);
     const label = limitAccountLabel(payload, id);
     const rows = limitModelRows(payload.provider, items);
-    const remove = id && !id.startsWith(LIMIT_UNKNOWN_FILTER)
+    const remove = id && !isUnknownAccount(id)
       ? `<button class="text-button pressable limits-hide" type="button" data-limits-hide="${escapeHTML(id)}" title="${escapeHTML(t("limits.hideTitle"))}">${escapeHTML(t("limits.hide"))}</button>`
       : "";
     return `<section class="limits-account-group">
@@ -1923,8 +1929,9 @@ function limitModelRows(provider, items) {
   }).sort((a, b) => Number(Boolean(a.name)) - Number(Boolean(b.name)) || a.order - b.order || a.name.localeCompare(b.name));
 }
 
-// Past windows, the 5-hour ones and the weekly ones each in their own list.
-const LIMIT_HISTORY_KINDS = [
+// Windows split by length: 5-hour and weekly limits read differently, so the
+// history and the chart each show one kind at a time.
+const LIMIT_KINDS = [
   { key: "fiveHour", match: (minutes) => minutes === 300 },
   { key: "weekly", match: (minutes) => minutes === 10080 },
   { key: "other", match: (minutes) => minutes !== 300 && minutes !== 10080 }
@@ -1961,7 +1968,7 @@ function renderLimitsHistory(payload, windows) {
   const head = `<div class="limits-history-head" aria-hidden="true"><span>${escapeHTML(t("limits.account"))}</span><span>${escapeHTML(t("limits.headerWindow"))}</span><span>${escapeHTML(t("limits.headerPeriod"))}</span><span>${escapeHTML(t("limits.headerMax"))}</span><span>${escapeHTML(t("limits.headerTokens"))}</span><span>${escapeHTML(t("limits.headerCost"))}</span></div>`;
   // Both the 5-hour and the weekly button are always there, so every tool's
   // history looks alike before its first weekly window has ended.
-  const kinds = LIMIT_HISTORY_KINDS.map((kind) => ({ ...kind, rows: past.filter((window) => kind.match(Number(window.window_minutes) || 0)) }))
+  const kinds = LIMIT_KINDS.map((kind) => ({ ...kind, rows: past.filter((window) => kind.match(Number(window.window_minutes) || 0)) }))
     .filter((kind) => kind.key !== "other" || kind.rows.length).map((kind) => ({ ...kind, count: kind.rows.length }));
   pickLimitKind(kinds);
   container.innerHTML = limitKindSwitch(kinds) + kinds.filter((kind) => kind.key === state.limitsKind).map((kind) => {
@@ -2064,12 +2071,6 @@ function limitValueAt(series, time, until) {
 // Draws one chart per window length: 5-hour limits and weekly limits read
 // differently, and mixing them made both unreadable. Unidentified accounts
 // are hidden until asked for, so the signed-in accounts stay legible.
-const LIMIT_CHART_GROUPS = [
-  { key: "fiveHour", match: (minutes) => minutes === 300 },
-  { key: "weekly", match: (minutes) => minutes === 10080 },
-  { key: "other", match: (minutes) => minutes !== 300 && minutes !== 10080 }
-];
-const isUnknownAccount = (id = "") => id.startsWith("history:");
 
 function renderLimitsChart(data, payloads) {
   const container = $("#limitsChart");
@@ -2084,7 +2085,7 @@ function renderLimitsChart(data, payloads) {
   const toggle = unknown.length
     ? `<button class="text-button pressable limits-unknown-toggle" type="button" data-limits-unknown aria-pressed="${state.limitsShowUnknown}">${escapeHTML(t(state.limitsShowUnknown ? "limits.chart.hideUnknown" : "limits.chart.showUnknown", { count: i18n.formatNumber(unknown.length) }))}</button>`
     : "";
-  const available = LIMIT_CHART_GROUPS.map((group) => ({ ...group, series: series.filter((item) => group.match(Number(item.window_minutes) || 0)) }))
+  const available = LIMIT_KINDS.map((group) => ({ ...group, series: series.filter((item) => group.match(Number(item.window_minutes) || 0)) }))
     .filter((group) => group.series.length).map((group) => ({ ...group, count: group.series.length }));
   pickLimitKind(available);
   const groups = available.filter((group) => group.key === state.limitsKind);
@@ -2196,7 +2197,7 @@ function renderLimitsSummary(payloads) {
     const payload = payloads[provider];
     if (!payload) return "";
     const name = payload.status?.state || "idle";
-    const rows = (payload.current || []).filter((window) => !String(window.account).startsWith("history:"))
+    const rows = (payload.current || []).filter((window) => !isUnknownAccount(window.account))
       .sort((a, b) => String(a.account).localeCompare(String(b.account)) || limitOrder(provider, a) - limitOrder(provider, b));
     let body;
     if (provider === "claude" && !payload.claude_enabled) body = `<p class="limits-summary-note">${escapeHTML(t("limits.empty.claudeDisabled"))}</p>`;
@@ -2214,7 +2215,7 @@ function renderLimitsSummary(payloads) {
         const label = limitAccountLabel(payload, id);
         return `<div class="limits-summary-account">
             <div class="limits-summary-who"><span title="${escapeHTML(label)}">${escapeHTML(label)}</span>${plan ? `<b class="limits-plan">${escapeHTML(plan)}</b>` : ""}</div>
-            <div class="limits-summary-cards">${limitModelRows(provider, windows).map((row) => limitModelCard(payload, row, { compact: true })).join("")}</div>
+            <div class="limits-summary-cards">${limitModelRows(provider, windows).map(limitModelCard).join("")}</div>
           </div>`;
       }).join("");
     }

@@ -95,3 +95,36 @@ func TestCounterScopeMigrationPreservesHistoryAndRequiresExplicitRebuild(t *test
 		}
 	}
 }
+
+func TestSchemaV1WithHistoryOpens(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "usage.sqlite")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.InsertEvent(ctx, model.UsageEvent{
+		ID: "existing", SessionID: "session", TurnID: "turn", Timestamp: time.Now(),
+		Usage:      model.TokenUsage{Input: 170, Total: 170},
+		Provenance: model.ProvenanceSessionJSONL, Confidence: model.ConfidenceExact,
+	}, "original.jsonl"); err != nil {
+		t.Fatal(err)
+	}
+	// v1 had no unique (kind,path) index on warnings.
+	if _, err := st.db.Exec(`DROP INDEX idx_warnings_kind_path;
+		UPDATE meta SET value='1' WHERE key='schema_version'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(path)
+	if err != nil {
+		t.Fatalf("open v1 database: %v", err)
+	}
+	defer st.Close()
+	summary, err := st.Summary(ctx, model.Filter{})
+	if err != nil || summary.GrandTotal != 170 {
+		t.Fatalf("history after upgrade: %+v, %v", summary, err)
+	}
+}

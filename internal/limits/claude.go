@@ -1,6 +1,7 @@
 package limits
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -84,7 +85,7 @@ func (c *ClaudeCollector) client() *http.Client {
 }
 
 func (c *ClaudeCollector) credentialsPath() string {
-	return filepath.Join(firstNonEmpty(c.ConfigDir, ClaudeConfigDir()), ".credentials.json")
+	return filepath.Join(cmp.Or(c.ConfigDir, ClaudeConfigDir()), ".credentials.json")
 }
 
 // statePath is Claude Code's state file: inside the configuration folder when
@@ -166,12 +167,12 @@ func (c *ClaudeCollector) Collect(ctx context.Context) error {
 		}
 	}
 	var body map[string]json.RawMessage
-	err = c.get(ctx, firstNonEmpty(c.UsageURL, claudeUsageURL), token, &body)
+	err = c.get(ctx, cmp.Or(c.UsageURL, claudeUsageURL), token, &body)
 	if errors.Is(err, errClaudeUnauthorized) {
 		// The saved expiry can be wrong, for example after another program
 		// refreshed the login: refresh once and retry.
 		if token, err = c.accessToken(ctx, true); err == nil {
-			err = c.get(ctx, firstNonEmpty(c.UsageURL, claudeUsageURL), token, &body)
+			err = c.get(ctx, cmp.Or(c.UsageURL, claudeUsageURL), token, &body)
 		}
 	}
 	if err != nil {
@@ -233,7 +234,7 @@ func claudeRows(body map[string]json.RawMessage) []Observation {
 			key, label = "seven_day", "seven_day"
 		default:
 			if id, name := claudeScope(row.Scope); id != "" {
-				key, label = row.Kind+":"+id, firstNonEmpty(name, id)
+				key, label = row.Kind+":"+id, cmp.Or(name, id)
 			}
 		}
 		out = append(out, Observation{Key: key, Label: label, WindowMinutes: minutes, UsedPercent: *row.Percent, ResetsAt: resets})
@@ -272,7 +273,7 @@ func claudeScope(raw json.RawMessage) (id, label string) {
 	}
 	id = pick("id", "key", "model", "surface", "name", "value")
 	label = pick("display_label", "display_name", "label", "name")
-	return firstNonEmpty(id, strings.ToLower(label)), label
+	return cmp.Or(id, strings.ToLower(label)), label
 }
 
 // claudeNamedLimits reads the endpoint's named fields, for replies that
@@ -324,7 +325,7 @@ func (c *ClaudeCollector) accessToken(ctx context.Context, force bool) (string, 
 		request["scope"] = strings.Join(names, " ")
 	}
 	payload, _ := json.Marshal(request)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, firstNonEmpty(c.TokenURL, claudeTokenURL), strings.NewReader(string(payload)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cmp.Or(c.TokenURL, claudeTokenURL), strings.NewReader(string(payload)))
 	if err != nil {
 		return "", err
 	}
@@ -355,7 +356,7 @@ func (c *ClaudeCollector) accessToken(ctx context.Context, force bool) (string, 
 	now := c.now()
 	owned := map[string]any{
 		"accessToken":  refreshed.AccessToken,
-		"refreshToken": firstNonEmpty(refreshed.RefreshToken, refresh),
+		"refreshToken": cmp.Or(refreshed.RefreshToken, refresh),
 		"expiresAt":    now.Add(time.Duration(refreshed.ExpiresIn) * time.Second).UnixMilli(),
 	}
 	if refreshed.RefreshTokenExpiresIn > 0 {
@@ -608,7 +609,7 @@ func (c *ClaudeCollector) fetchProfile(ctx context.Context, token string) (Accou
 			SeatTier        any    `json:"seat_tier"`
 		} `json:"organization"`
 	}
-	if err := c.get(ctx, firstNonEmpty(c.Profile, claudeProfileURL), token, &profile); err != nil {
+	if err := c.get(ctx, cmp.Or(c.Profile, claudeProfileURL), token, &profile); err != nil {
 		return Account{}, err
 	}
 	id := profile.Account.UUID

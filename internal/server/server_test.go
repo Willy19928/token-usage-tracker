@@ -126,7 +126,10 @@ func TestDashboardAPIAndExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	var statusPayload struct {
-		Status store.Status `json:"status"`
+		// data_revision is the combined revision string, not the store's number.
+		Status struct {
+			AccountingMode string `json:"accounting_mode"`
+		} `json:"status"`
 	}
 	if err := json.NewDecoder(response.Body).Decode(&statusPayload); err != nil {
 		response.Body.Close()
@@ -434,11 +437,11 @@ func TestPricingOverrideValidationAndBodyLimit(t *testing.T) {
 
 func TestParseSince(t *testing.T) {
 	for _, value := range []string{"today", "7d", "2w", "12h", "2026-07-30", "2026-07-30T01:02:03Z"} {
-		if _, err := ParseSince(value); err != nil {
+		if _, err := parseSinceIn(value, time.Local); err != nil {
 			t.Fatalf("%s: %v", value, err)
 		}
 	}
-	if _, err := ParseSince("banana"); err == nil {
+	if _, err := parseSinceIn("banana", time.Local); err == nil {
 		t.Fatal("expected invalid since error")
 	}
 }
@@ -447,7 +450,7 @@ func TestParseFilterDateUsesOneLocalNaturalDay(t *testing.T) {
 	previousLocal := time.Local
 	time.Local = time.FixedZone("test", 8*60*60)
 	t.Cleanup(func() { time.Local = previousLocal })
-	filter, err := parseFilter(url.Values{"date": {"2026-07-30"}})
+	filter, err := parseFilterIn(url.Values{"date": {"2026-07-30"}}, time.Local)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,11 +462,11 @@ func TestParseFilterDateUsesOneLocalNaturalDay(t *testing.T) {
 		t.Fatalf("unexpected local time interval: since=%v until=%v", filter.Since, filter.Until)
 	}
 
-	filter, err = parseFilter(url.Values{
+	filter, err = parseFilterIn(url.Values{
 		"date":  {"2026-07-30"},
 		"since": {"2026-07-30T12:00:00+08:00"},
 		"until": {"2026-07-30T13:00:00+08:00"},
-	})
+	}, time.Local)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -471,18 +474,18 @@ func TestParseFilterDateUsesOneLocalNaturalDay(t *testing.T) {
 		t.Fatalf("date did not preserve the narrower absolute interval: %#v", filter)
 	}
 
-	if _, err := parseFilter(url.Values{"date": {"2026-07-40"}}); err == nil {
+	if _, err := parseFilterIn(url.Values{"date": {"2026-07-40"}}, time.Local); err == nil {
 		t.Fatal("expected invalid date error")
 	}
 }
 
 func TestCSVTextNeutralizesSpreadsheetFormulas(t *testing.T) {
 	for _, value := range []string{"=1+1", "+cmd", "-2+3", "@SUM(A1:A2)", "\tformula"} {
-		if got := csvText(value); got != "'"+value {
-			t.Fatalf("csvText(%q)=%q", value, got)
+		if got := CSVText(value); got != "'"+value {
+			t.Fatalf("CSVText(%q)=%q", value, got)
 		}
 	}
-	if got := csvText(`C:\work\project`); got != `C:\work\project` {
+	if got := CSVText(`C:\work\project`); got != `C:\work\project` {
 		t.Fatalf("ordinary path changed: %q", got)
 	}
 }

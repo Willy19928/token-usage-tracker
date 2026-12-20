@@ -37,7 +37,6 @@ type CatalogEntry struct {
 }
 
 type ResolvedRate struct {
-	RequestedModel string
 	CanonicalModel string
 	Source         string
 	Custom         bool
@@ -261,7 +260,7 @@ func Resolve(model string, overrides map[string]Override) (ResolvedRate, bool, e
 			if !found {
 				return ResolvedRate{}, false, fmt.Errorf("alias_of %q 不再存在", override.AliasOf)
 			}
-			rate, err := resolvedFromEntry(requested, entry)
+			rate, err := resolvedFromEntry(entry)
 			rate.Custom = true
 			return rate, true, err
 		}
@@ -275,11 +274,11 @@ func Resolve(model string, overrides map[string]Override) (ResolvedRate, bool, e
 			return ResolvedRate{}, false, nil
 		}
 		entry, _ = resolveBuiltIn(target)
-		rate, err := resolvedFromEntry(requested, entry)
+		rate, err := resolvedFromEntry(entry)
 		rate.Auto = true
 		return rate, true, err
 	}
-	rate, err := resolvedFromEntry(requested, entry)
+	rate, err := resolvedFromEntry(entry)
 	return rate, true, err
 }
 
@@ -319,7 +318,7 @@ func modelMatches(model, base string) bool {
 	return err == nil
 }
 
-func resolvedFromEntry(requested string, entry CatalogEntry) (ResolvedRate, error) {
+func resolvedFromEntry(entry CatalogEntry) (ResolvedRate, error) {
 	input, err := parseUSDPerMillion(entry.InputUSDPerMillion)
 	if err != nil {
 		return ResolvedRate{}, err
@@ -341,12 +340,15 @@ func resolvedFromEntry(requested string, entry CatalogEntry) (ResolvedRate, erro
 		cacheWrite = &value
 	}
 	rate := ResolvedRate{
-		RequestedModel: requested, CanonicalModel: entry.Model, Source: entry.Source,
+		CanonicalModel: entry.Model, Source: entry.Source,
 		InputNanoPerToken: input, CachedNanoPerToken: cached,
 		CacheWriteNanoPerToken: cacheWrite, OutputNanoPerToken: output,
 	}
 	return rate, nil
 }
+
+// localOverrideSource marks a rate priced by the user's own numbers.
+const localOverrideSource = "local_override"
 
 func resolvedFromOverride(model string, override Override) (ResolvedRate, error) {
 	input, err := parseUSDPerMillion(override.InputUSDPerMillion)
@@ -370,7 +372,7 @@ func resolvedFromOverride(model string, override Override) (ResolvedRate, error)
 		cacheWrite = &value
 	}
 	return ResolvedRate{
-		RequestedModel: model, CanonicalModel: model, Source: "local_override", Custom: true,
+		CanonicalModel: model, Source: localOverrideSource, Custom: true,
 		InputNanoPerToken: input, CachedNanoPerToken: cached,
 		CacheWriteNanoPerToken: cacheWrite, OutputNanoPerToken: output,
 	}, nil

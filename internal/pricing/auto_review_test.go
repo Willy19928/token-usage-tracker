@@ -2,6 +2,7 @@ package pricing
 
 import (
 	"testing"
+	"time"
 
 	"tokenusage/internal/model"
 )
@@ -13,7 +14,7 @@ func TestAutoReviewDefaultZeroPreservesUsage(t *testing.T) {
 				{Input: 1000, CachedInput: 200, CacheWriteInput: 100, Output: 100, ReasoningOutput: 50, Total: 1100},
 				{Total: 1100},
 			} {
-				b, err := NewBuilderForBasis(nil, basis)
+				b, err := NewBuilderForBasis(nil, basis, time.Local)
 				if err != nil {
 					t.Fatal(err)
 				}

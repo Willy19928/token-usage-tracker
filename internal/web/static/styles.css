@@ -183,7 +183,7 @@ button, select, input, a { font: inherit; }
 button, a { -webkit-tap-highlight-color: transparent; }
 button { color: inherit; }
 a { color: inherit; }
-code, .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+code { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 [hidden], .hidden { display: none !important; }
 .visually-hidden { position: absolute !important; width: 1px !important; height: 1px !important; padding: 0 !important; overflow: hidden !important; clip: rect(0, 0, 0, 0) !important; white-space: nowrap !important; border: 0 !important; }
 
@@ -557,11 +557,6 @@ select, input { width: 100%; min-height: 42px; padding: 9px 11px; border: 1px so
 select:focus, input:focus { border-color: var(--teal); box-shadow: 0 0 0 3px color-mix(in srgb, var(--teal) 13%, transparent); }
 .settings-dialog { width: min(510px, 100%); }
 .settings-dialog .dialog-frame { display: block; padding: 28px; }
-.settings-preview { display: grid; grid-template-columns: minmax(118px, auto) 1fr; align-items: center; gap: 18px; margin: 2px 0 24px; padding: 16px 18px; overflow: hidden; border: 1px solid color-mix(in srgb, var(--teal) 42%, var(--line)); border-radius: 13px; background: linear-gradient(120deg, color-mix(in srgb, var(--teal) 9%, var(--surface-raised)), var(--surface-raised) 58%); }
-.settings-preview > div { display: grid; gap: 2px; }
-.settings-preview span { color: var(--teal-strong); font-family: var(--mono); font-size: var(--type-micro); letter-spacing: .08em; text-transform: uppercase; }
-.settings-preview strong { color: var(--text); font-family: var(--display); font-size: 2rem; line-height: 1; letter-spacing: -.05em; font-variant-numeric: tabular-nums; }
-.settings-preview p { margin: 0; color: var(--text-soft); font-size: var(--type-small); line-height: 1.55; }
 .settings-form { display: grid; gap: 23px; margin-top: 24px; }
 .settings-group { min-width: 0; margin: 0; padding: 0; border: 0; }
 .settings-group legend { margin: 0; padding: 0; color: var(--text); font-family: var(--display); font-size: var(--type-body); font-weight: 670; }
@@ -619,7 +614,6 @@ select:focus, input:focus { border-color: var(--teal); box-shadow: 0 0 0 3px col
 .warning-row time { color: var(--text-faint); font-family: var(--mono); font-size: var(--type-micro); }
 .warning-row time small { display: block; margin-top: 3px; color: var(--text-faint); font: inherit; line-height: 1.35; }
 .warning-row code { color: var(--coral); font-size: var(--type-caption); }
-.warning-row.informational code { color: var(--teal-strong); }
 .warning-row p { grid-column: 2; margin: 0; color: var(--text-soft); font-size: var(--type-small); }
 .warning-row details { grid-column: 2; color: var(--text-soft); font-size: var(--type-caption); }
 .warning-row details summary { cursor: pointer; color: var(--text-faint); }
@@ -717,7 +711,6 @@ select:focus, input:focus { border-color: var(--teal); box-shadow: 0 0 0 3px col
   .filter-context > .text-button { margin-left: auto; white-space: nowrap; }
   .sheet-dialog { width: 100%; height: min(82vh, 690px); margin: auto 0 0; border-width: 1px 0 0; border-radius: 18px 18px 0 0; transform: translateY(22px); }
   .sheet-dialog .dialog-frame { padding: 22px; }
-  .settings-preview { grid-template-columns: 1fr; gap: 7px; }
   .setting-options.three { grid-template-columns: 1fr; }
   .setting-option > span { min-height: 52px; }
   .custom-rate-grid { grid-template-columns: 1fr 1fr; }
@@ -933,18 +926,16 @@ select:focus, input:focus { border-color: var(--teal); box-shadow: 0 0 0 3px col
 .limits-unknown-toggle { margin-top: 14px; font-size: var(--type-caption); }
 .limit-card-stale { display: block; margin-top: 6px; color: var(--text-faint); font-size: var(--type-micro); }
 /* Merged limit card: one model group, its 5-hour and weekly limits stacked. */
-.limit-model-card { gap: 14px; }
+.limit-model-card { gap: 10px; padding: 12px 14px; }
 .limit-model-card h4 { margin: 0; font-size: var(--type-ui); font-weight: 650; }
 .limit-line { --limit-color: var(--teal); display: grid; gap: 7px; }
 .limit-line.high { --limit-color: var(--copper); }
 .limit-line.critical { --limit-color: var(--coral); }
 .limit-line + .limit-line { padding-top: 12px; border-top: 1px solid var(--line); }
 .limit-line-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; color: var(--text-soft); font-size: var(--type-small); }
-.limit-line-head b { color: var(--text); font-family: var(--display); font-size: 1.5rem; line-height: 1; letter-spacing: -.03em; font-variant-numeric: tabular-nums; font-weight: 690; }
+.limit-line-head b { color: var(--text); font-family: var(--display); font-size: 1.15rem; line-height: 1; letter-spacing: -.03em; font-variant-numeric: tabular-nums; font-weight: 690; }
 .limit-line-foot { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; color: var(--text-soft); font-size: var(--type-caption); }
-.limit-model-card.compact { gap: 10px; padding: 12px 14px; }
-.limit-model-card.compact .limit-line-head b { font-size: 1.15rem; }
-.limit-model-card.compact .limit-meter { height: 6px; }
+.limit-model-card .limit-meter { height: 6px; }
 .limits-summary-cards { display: grid; gap: 8px; }
 .limits-summary-account + .limits-summary-account { margin-top: 12px; }
 .limits-summary-who { display: flex; align-items: center; gap: 8px; min-width: 0; margin-bottom: 6px; color: var(--text-soft); font-size: var(--type-caption); }

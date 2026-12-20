@@ -14,15 +14,15 @@ func TestBoundedCacheEvictsLeastRecentlyUsedEntry(t *testing.T) {
 	if _, ok := cache.get(2); ok {
 		t.Fatal("least recently used entry was not evicted")
 	}
-	if cache.len() != 3 {
-		t.Fatalf("cache length=%d want 3", cache.len())
+	if len(cache.entries) != 3 {
+		t.Fatalf("cache length=%d want 3", len(cache.entries))
 	}
 	if value, ok := cache.get(4); !ok || value != "four" {
 		t.Fatalf("cache get(4)=(%q,%v)", value, ok)
 	}
 	cache.clear()
-	if cache.len() != 0 {
-		t.Fatalf("cache length after clear=%d", cache.len())
+	if len(cache.entries) != 0 {
+		t.Fatalf("cache length after clear=%d", len(cache.entries))
 	}
 }
 
@@ -31,8 +31,8 @@ func TestBoundedCacheUsesSafeDefaultLimit(t *testing.T) {
 	for index := 0; index < defaultBoundedCacheLimit+8; index++ {
 		cache.put(index, index)
 	}
-	if cache.len() != defaultBoundedCacheLimit {
-		t.Fatalf("cache length=%d want %d", cache.len(), defaultBoundedCacheLimit)
+	if len(cache.entries) != defaultBoundedCacheLimit {
+		t.Fatalf("cache length=%d want %d", len(cache.entries), defaultBoundedCacheLimit)
 	}
 	if _, ok := cache.get(0); ok {
 		t.Fatal("oldest entry survived default-limit eviction")

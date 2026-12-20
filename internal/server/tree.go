@@ -134,7 +134,7 @@ func (s *Server) handleSessionTree(w http.ResponseWriter, r *http.Request) {
 	}
 	items := []taskNode{}
 	rootsTotal := 0
-	var revision uint64
+	var revision string
 	err = s.Store.ReadSnapshot(r.Context(), func(data *store.Store) error {
 		var err error
 		revision, err = s.combinedRevision(r.Context(), sel)

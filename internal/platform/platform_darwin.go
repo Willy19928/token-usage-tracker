@@ -82,9 +82,9 @@ func InstallService(executable, stateDir string) (ServiceResult, error) {
 		return ServiceResult{}, err
 	}
 	if err = launchctl("bootstrap", launchDomain(), path); err != nil {
-		return ServiceResult{Installed: true, Detail: path, Warning: "LaunchAgent 已儲存。請在 macOS 圖形登入工作階段中重試 install；也可使用 serve 前景執行。"}, err
+		return ServiceResult{Detail: path, Warning: "LaunchAgent 已儲存。請在 macOS 圖形登入工作階段中重試 install；也可使用 serve 前景執行。"}, err
 	}
-	return ServiceResult{Installed: true, Started: true, Detail: path}, nil
+	return ServiceResult{Detail: path}, nil
 }
 func UninstallService(executable, stateDir string) error {
 	if err := stopLaunchAgent(executable, stateDir); err != nil {

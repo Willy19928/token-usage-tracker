@@ -82,12 +82,6 @@ func (s *Store) DataRevision(ctx context.Context) (uint64, error) {
 	return revision, err
 }
 
-// Revision is retained for internal callers that do not cache on failure.
-func (s *Store) Revision() uint64 {
-	revision, _ := s.DataRevision(context.Background())
-	return revision
-}
-
 func (s *Store) SessionAccounting(ctx context.Context, sessionID string) (AccountingState, error) {
 	var raw string
 	err := s.reader().QueryRowContext(ctx, `SELECT accounting_json FROM session_cursors WHERE session_id=?`, sessionID).Scan(&raw)
@@ -132,14 +126,12 @@ func (s *Store) SessionUsage(ctx context.Context, sessionID string) (model.Token
 
 func migrateAccounting(ctx context.Context, tx *sql.Tx, version int) error {
 	if version < 9 {
-		for _, stmt := range []string{
+		if err := execMigration(ctx, tx,
 			`ALTER TABLE usage_events ADD COLUMN hour_start INTEGER NOT NULL DEFAULT 0`,
 			`ALTER TABLE file_cursors ADD COLUMN accounting_json TEXT NOT NULL DEFAULT '{}'`,
 			`ALTER TABLE session_cursors ADD COLUMN accounting_json TEXT NOT NULL DEFAULT '{}'`,
-		} {
-			if _, err := tx.ExecContext(ctx, stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-				return err
-			}
+		); err != nil {
+			return err
 		}
 		// Preserve existing history. Only newly read records use the new parser;
 		// an explicit scan --rebuild can recalculate retained source files.

@@ -8,10 +8,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +17,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"tokenusage/internal/fspath"
 )
 
 // Providers in the order the page shows them.
@@ -81,8 +81,7 @@ type Account struct {
 }
 
 type Store struct {
-	db   *sql.DB
-	path string
+	db *sql.DB
 	// usageAccounts counts changes to which account used Codex in each minute.
 	usageAccounts atomic.Uint64
 	// accountLog counts changes to the log of which account was signed in.
@@ -178,7 +177,7 @@ func Open(directory string) (*Store, error) {
 		return nil, err
 	}
 	path := filepath.Join(directory, "limits.sqlite")
-	db, err := sql.Open("sqlite", sqliteURI(path, "_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"))
+	db, err := sql.Open("sqlite", fspath.SQLiteURI(path, "_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"))
 	if err != nil {
 		return nil, err
 	}
@@ -195,11 +194,10 @@ func Open(directory string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: db, path: path}, nil
+	return &Store{db: db}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
-func (s *Store) Path() string { return s.path }
 
 // UsageAccountsRevision changes whenever the account that used Codex in some
 // minute is recorded or reassigned, so totals derived from it can be cached.
@@ -207,25 +205,6 @@ func (s *Store) UsageAccountsRevision() uint64 { return s.usageAccounts.Load() }
 
 // AccountLogRevision counts changes to the log of signed-in accounts.
 func (s *Store) AccountLogRevision() uint64 { return s.accountLog.Load() }
-
-func sqliteURI(path, rawQuery string) string {
-	if absolute, err := filepath.Abs(path); err == nil {
-		path = absolute
-	}
-	normalized := filepath.ToSlash(path)
-	if runtime.GOOS == "windows" && strings.HasPrefix(normalized, "//") {
-		parts := strings.SplitN(strings.TrimPrefix(normalized, "//"), "/", 2)
-		value := &url.URL{Scheme: "file", Host: parts[0], RawQuery: rawQuery}
-		if len(parts) == 2 {
-			value.Path = "/" + parts[1]
-		}
-		return value.String()
-	}
-	if runtime.GOOS == "windows" && len(normalized) >= 2 && normalized[1] == ':' {
-		normalized = "/" + normalized
-	}
-	return (&url.URL{Scheme: "file", Path: normalized, RawQuery: rawQuery}).String()
-}
 
 // Observe folds a reading into its window, creating the window on first sight.
 func (s *Store) Observe(ctx context.Context, o Observation) error {
@@ -564,7 +543,7 @@ func (s *Store) historyAccount(ctx context.Context, plan, anchorKey string, rese
 	// already be recorded under the reset Codex reported then.
 	used, err := s.historyUsers(ctx, plan, reset.Unix())
 	if err != nil || len(used) > 0 {
-		return firstNonEmpty(used...), err
+		return cmp.Or(used...), err
 	}
 	return HistoryPrefix + plan + ":" + strconv.FormatInt(reset.Unix(), 10), nil
 }
@@ -719,11 +698,15 @@ func (s *Store) adoptHistory(ctx context.Context, account, anchorKey string, res
 	return nil
 }
 
-// recordUsageAccounts notes which account used Codex in each minute (Unix
-// seconds) of a home.
-func (s *Store) recordUsageAccounts(ctx context.Context, home string, minutes map[int64]string) error {
+// putUsageAccounts records which account used Codex in each minute (Unix
+// seconds) of a home. With keep, minutes already recorded stay as they are.
+func (s *Store) putUsageAccounts(ctx context.Context, home string, minutes map[int64]string, keep bool) error {
 	if len(minutes) == 0 {
 		return nil
+	}
+	verb := "INSERT OR REPLACE"
+	if keep {
+		verb = "INSERT OR IGNORE"
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -731,31 +714,7 @@ func (s *Store) recordUsageAccounts(ctx context.Context, home string, minutes ma
 	}
 	defer tx.Rollback()
 	for minute, account := range minutes {
-		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO codex_usage_accounts(home,minute,account) VALUES(?,?,?)`,
-			home, minute, account); err != nil {
-			return err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	s.usageAccounts.Add(1)
-	return nil
-}
-
-// addUsageAccounts records the account of minutes no account is recorded for
-// yet, leaving the ones already recorded as they are.
-func (s *Store) addUsageAccounts(ctx context.Context, home string, minutes map[int64]string) error {
-	if len(minutes) == 0 {
-		return nil
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for minute, account := range minutes {
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO codex_usage_accounts(home,minute,account) VALUES(?,?,?)`,
+		if _, err := tx.ExecContext(ctx, verb+` INTO codex_usage_accounts(home,minute,account) VALUES(?,?,?)`,
 			home, minute, account); err != nil {
 			return err
 		}

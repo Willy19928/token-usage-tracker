@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"strings"
 	"time"
 
 	"tokenusage/internal/model"
@@ -30,11 +29,7 @@ type RolloutRewrite struct {
 }
 
 func migrateRewrites(ctx context.Context, tx *sql.Tx) error {
-	_, err := tx.ExecContext(ctx, `ALTER TABLE file_cursors ADD COLUMN rewrite_json TEXT NOT NULL DEFAULT '{}'`)
-	if err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
-		return err
-	}
-	return nil
+	return execMigration(ctx, tx, `ALTER TABLE file_cursors ADD COLUMN rewrite_json TEXT NOT NULL DEFAULT '{}'`)
 }
 
 // RetimeTurnEvents moves a turn's events that are still at one of the times

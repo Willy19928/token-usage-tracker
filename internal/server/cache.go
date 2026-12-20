@@ -61,9 +61,3 @@ func (c *boundedCache[K, V]) clear() {
 	c.entries = nil
 	c.mu.Unlock()
 }
-
-func (c *boundedCache[K, V]) len() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.entries)
-}

@@ -58,11 +58,7 @@ func makeSessionQueryKey(revision uint64, filter model.Filter, limit, offset int
 	}
 }
 
-func sessionRequestParameters(r *http.Request, locations ...*time.Location) (model.Filter, int, int, bool, error) {
-	loc := time.Local
-	if len(locations) > 0 {
-		loc = locations[0]
-	}
+func sessionRequestParameters(r *http.Request, loc *time.Location) (model.Filter, int, int, bool, error) {
 	filter, err := parseFilterIn(r.URL.Query(), loc)
 	if err != nil {
 		return model.Filter{}, 0, 0, false, err
@@ -196,7 +192,7 @@ func (s *Server) sessionPage(ctx context.Context, filter model.Filter, limit, of
 func (s *Server) handleMixedSessionPage(w http.ResponseWriter, r *http.Request, sel selection, filter model.Filter, limit, offset int, compact, onlyEstimates bool) {
 	var items []store.SessionRow
 	var estimates map[string]pricing.Estimate
-	var revision uint64
+	var revision string
 	err := s.Store.ReadSnapshot(r.Context(), func(data *store.Store) error {
 		var err error
 		if revision, err = s.combinedRevision(r.Context(), sel); err != nil {
@@ -293,5 +289,6 @@ func (s *Server) handleSessionPage(w http.ResponseWriter, r *http.Request, onlyE
 		}
 		response = merged
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": response, "data_revision": key.Revision})
+	// The same form as combinedRevision for Codex alone.
+	writeJSON(w, http.StatusOK, map[string]any{"items": response, "data_revision": formatRevision(key.Revision)})
 }

@@ -103,7 +103,7 @@ func NewBuilder(overrides map[string]Override) (*Builder, error) {
 		return nil, err
 	}
 	return &Builder{
-		overrides: normalized, basis: Basis,
+		overrides: normalized, basis: Basis, location: time.Local,
 		points: map[string]*aggregate{},
 		models: map[string]*aggregate{},
 	}, nil
@@ -131,7 +131,7 @@ type ExternalCost struct {
 func (b *Builder) AddExternal(event model.UsageEvent, cost ExternalCost) error {
 	out := evaluatedEvent{usage: event.Usage, mode: event.ServiceMode.Normalized().ServiceMode}
 	if !cost.Priced {
-		out.unpricedTokens = maxInt64(event.Usage.Total, 0)
+		out.unpricedTokens = max(event.Usage.Total, 0)
 		out.reasons = []UnpricedReason{{Kind: cost.ReasonKind, Model: event.Model, Tokens: out.unpricedTokens, Detail: cost.Reason}}
 		return b.addEvaluated(event, out)
 	}
@@ -212,11 +212,7 @@ func (b *Builder) Report() Report {
 
 // FillDaily inserts quiet zero-value points for local natural days. The until
 // bound remains exclusive when it lands exactly at local midnight.
-func FillDaily(report Report, since, until, now time.Time, locations ...*time.Location) (Report, error) {
-	loc := time.Local
-	if len(locations) > 0 && locations[0] != nil {
-		loc = locations[0]
-	}
+func FillDaily(report Report, since, until, now time.Time, loc *time.Location) (Report, error) {
 	localDay := func(value time.Time) time.Time {
 		local := value.In(loc)
 		return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc)
@@ -273,17 +269,12 @@ func FillDaily(report Report, since, until, now time.Time, locations ...*time.Lo
 	return report, nil
 }
 
-func localDay(value time.Time) time.Time {
-	local := value.In(time.Local)
-	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.Local)
-}
-
 func evaluateEvent(event model.UsageEvent, overrides map[string]Override) (evaluatedEvent, error) {
 	usage := event.Usage
 	out := evaluatedEvent{usage: usage}
 	modelName := strings.TrimSpace(event.Model)
 	if !usage.NonNegative() {
-		out.unpricedTokens = maxInt64(usage.Total, 0)
+		out.unpricedTokens = max(usage.Total, 0)
 		out.reasons = append(out.reasons, UnpricedReason{
 			Kind: "invalid_token_categories", Model: modelName, Tokens: out.unpricedTokens,
 			Detail: "Token 分類關係不一致，未參與費用估算",
@@ -301,7 +292,7 @@ func evaluateEvent(event model.UsageEvent, overrides map[string]Override) (evalu
 	total := usage.Total
 	if usage.CachedInput > usage.Input || usage.CacheWriteInput > usage.Input-usage.CachedInput ||
 		usage.ReasoningOutput > usage.Output {
-		out.unpricedTokens = maxInt64(total, 0)
+		out.unpricedTokens = max(total, 0)
 		out.reasons = append(out.reasons, UnpricedReason{
 			Kind: "invalid_token_categories", Model: modelName, Tokens: out.unpricedTokens,
 			Detail: "Token 分類關係不一致，未參與費用估算",
@@ -539,16 +530,4 @@ func formatNanoUSD(value int64) string {
 	return fmt.Sprintf("%d.%09d", value/1_000_000_000, value%1_000_000_000)
 }
 
-func maxInt64(left, right int64) int64 {
-	if left > right {
-		return left
-	}
-	return right
-}
-
-func (b *Builder) Location() *time.Location {
-	if b.location != nil {
-		return b.location
-	}
-	return time.Local
-}
+func (b *Builder) Location() *time.Location { return b.location }

@@ -131,7 +131,8 @@ func TestBadChecksumNeverAppliesAndCanRetry(t *testing.T) {
 }
 func TestPreferencesAndResultsSurviveRestart(t *testing.T) {
 	m, downloads := testManager(t, false, nil)
-	if err := m.SetAutoCheck(false); err != nil {
+	off, on := false, true
+	if err := m.SetPreferences(&off, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.Check(context.Background()); err != nil {
@@ -163,7 +164,7 @@ func TestPreferencesAndResultsSurviveRestart(t *testing.T) {
 	if n.Status().Phase != "failed" {
 		t.Fatal("interrupted helper not detected")
 	}
-	if err := n.SetAutoCheck(true); err != nil {
+	if err := n.SetPreferences(&on, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !New(m.stateDir, "2.4.1", "windows", "amd64", nil).Status().AutoCheck {

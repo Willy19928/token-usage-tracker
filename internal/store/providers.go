@@ -34,17 +34,12 @@ func init() {
 }
 
 func migrateProviders(ctx context.Context, tx *sql.Tx) error {
-	for _, stmt := range []string{
+	return execMigration(ctx, tx,
 		`ALTER TABLE sessions ADD COLUMN model_provider TEXT NOT NULL DEFAULT ''`,
 		`CREATE TABLE IF NOT EXISTS provider_backfills(path TEXT PRIMARY KEY)`,
 		`CREATE TABLE IF NOT EXISTS turn_plans(session_id TEXT NOT NULL, turn_id TEXT NOT NULL, plan TEXT NOT NULL, PRIMARY KEY(session_id,turn_id))`,
 		`CREATE TABLE IF NOT EXISTS plan_backfills(path TEXT PRIMARY KEY)`,
-	} {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-			return err
-		}
-	}
-	return nil
+	)
 }
 
 // billingWhere restricts events to subscription or API requests.

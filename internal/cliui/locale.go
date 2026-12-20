@@ -232,5 +232,3 @@ func (locale Locale) Text(key string, args ...any) string {
 	}
 	return fmt.Sprintf(format, args...)
 }
-
-func Catalogs() map[Locale]map[string]string { return messages }

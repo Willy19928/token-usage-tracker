@@ -2,6 +2,7 @@ package usage
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -323,9 +324,16 @@ func TestOrdinaryConversationStillCountsEachIncrement(t *testing.T) {
 	checkOutcome(t, "ordinary conversation rebuilt", outcome(t, st), 400)
 }
 
+// forgetSessionPoints empties the point tables, as in a ledger written before
+// they existed.
 func forgetSessionPoints(t *testing.T, st *store.Store) {
 	t.Helper()
-	if err := st.ForgetSessionPointsForTest(context.Background()); err != nil {
+	db, err := sql.Open("sqlite", st.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`DELETE FROM session_points; DELETE FROM session_point_backfills`); err != nil {
 		t.Fatal(err)
 	}
 }

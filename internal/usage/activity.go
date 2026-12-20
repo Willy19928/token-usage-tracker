@@ -3,6 +3,8 @@ package usage
 import (
 	"context"
 	"sync"
+
+	"tokenusage/internal/fspath"
 )
 
 type fileStamp struct {
@@ -33,7 +35,7 @@ func (p *ActivityProbe) Changed(ctx context.Context, homes []string) (bool, erro
 			if err != nil || info.IsDir() {
 				continue
 			}
-			current[pathKey(path)] = fileStamp{size: info.Size(), modifiedNanos: info.ModTime().UnixNano()}
+			current[fspath.Key(path)] = fileStamp{size: info.Size(), modifiedNanos: info.ModTime().UnixNano()}
 		}
 	}
 

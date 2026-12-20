@@ -3,11 +3,14 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"path/filepath"
-	"runtime"
 	"strings"
 
+	"modernc.org/sqlite"
+
+	"tokenusage/internal/fspath"
 	"tokenusage/internal/model"
 )
 
@@ -27,7 +30,7 @@ func modeUsageDest(m *model.ModeUsage) []any {
 }
 
 func migrateServiceModes(ctx context.Context, tx *sql.Tx) error {
-	for _, stmt := range []string{
+	if err := execMigration(ctx, tx,
 		`CREATE TABLE IF NOT EXISTS mode_file_backfills (path TEXT PRIMARY KEY)`,
 		`ALTER TABLE usage_events ADD COLUMN service_mode TEXT NOT NULL DEFAULT 'unknown'`,
 		`ALTER TABLE usage_events ADD COLUMN service_tier TEXT NOT NULL DEFAULT ''`,
@@ -36,10 +39,8 @@ func migrateServiceModes(ctx context.Context, tx *sql.Tx) error {
 		`ALTER TABLE file_cursors ADD COLUMN boundary_hash TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE file_cursors ADD COLUMN context_turn TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE file_cursors ADD COLUMN settings_model TEXT NOT NULL DEFAULT ''`,
-	} {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
-			return err
-		}
+	); err != nil {
+		return err
 	}
 	for _, stmt := range []string{
 		`CREATE INDEX IF NOT EXISTS idx_events_turn_mode ON usage_events(session_id,turn_id,codex_home)`,
@@ -102,7 +103,7 @@ func (s *Store) SessionFileBefore(ctx context.Context, sessionID, path string) (
 			return "", "", err
 		}
 		base := filepath.Base(other)
-		if modeHomeKey(other) == modeHomeKey(path) || base > name || (best != "" && base <= best) {
+		if fspath.Key(other) == fspath.Key(path) || base > name || (best != "" && base <= best) {
 			continue
 		}
 		best, turn, tier = base, otherTurn, otherTier
@@ -119,12 +120,13 @@ func (s *Store) MarkModeFileChecked(ctx context.Context, path string) error {
 	return err
 }
 
-func modeHomeKey(home string) string {
-	home = filepath.Clean(home)
-	if runtime.GOOS == "windows" {
-		home = strings.ToLower(strings.TrimPrefix(home, `\\?\`))
-	}
-	return home
+// SQLite's lower() folds only ASCII, so events are matched to a home with the
+// same key the Go side uses.
+func init() {
+	sqlite.MustRegisterDeterministicScalarFunction("tu_home_key", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		home, _ := args[0].(string)
+		return fspath.Key(home), nil
+	})
 }
 
 type TurnMode struct {
@@ -135,7 +137,7 @@ type TurnMode struct {
 func (s *Store) ModeForTurn(ctx context.Context, home, session, turn string) (model.ServiceMode, error) {
 	m := model.ServiceMode{}
 	err := s.reader().QueryRowContext(ctx, `SELECT service_mode,service_tier,mode_source FROM turn_service_modes
-		WHERE codex_home=? AND session_id=? AND turn_id=?`, modeHomeKey(home), session, turn).Scan(&m.ServiceMode, &m.ServiceTier, &m.ModeSource)
+		WHERE codex_home=? AND session_id=? AND turn_id=?`, fspath.Key(home), session, turn).Scan(&m.ServiceMode, &m.ServiceTier, &m.ModeSource)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
 	}
@@ -166,18 +168,14 @@ func (s *Store) ReplaceThreadSettingsModes(ctx context.Context, home, session st
 	}
 	defer rollback()
 	if session != "" && len(turns) > 0 {
-		key := modeHomeKey(home)
-		homeExpr := "codex_home"
-		if runtime.GOOS == "windows" {
-			homeExpr = "lower(codex_home)"
-		}
+		key := fspath.Key(home)
 		for turn := range turns {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM turn_service_modes WHERE codex_home=? AND session_id=? AND turn_id=?
 				AND mode_source LIKE 'jsonl\_thread\_settings%' ESCAPE '\'`, key, session, turn); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE usage_events SET service_mode='unknown',service_tier='',mode_source='unavailable'
-				WHERE session_id=? AND turn_id=? AND `+homeExpr+`=? AND mode_source LIKE 'jsonl\_thread\_settings%' ESCAPE '\'`, session, turn, key); err != nil {
+				WHERE session_id=? AND turn_id=? AND tu_home_key(codex_home)=? AND mode_source LIKE 'jsonl\_thread\_settings%' ESCAPE '\'`, session, turn, key); err != nil {
 				return err
 			}
 		}
@@ -209,7 +207,7 @@ func putTurnModes(ctx context.Context, tx database, items []TurnMode) error {
 		if item.SessionID == "" || item.TurnID == "" {
 			continue
 		}
-		key := modeHomeKey(item.Home)
+		key := fspath.Key(item.Home)
 		m := item.Mode.Normalized()
 		var old model.ServiceMode
 		err := tx.QueryRowContext(ctx, `SELECT service_mode,service_tier,mode_source FROM turn_service_modes
@@ -237,12 +235,8 @@ func putTurnModes(ctx context.Context, tx database, items []TurnMode) error {
 			service_tier=excluded.service_tier,mode_source=excluded.mode_source`, key, item.SessionID, item.TurnID, m.ServiceMode, m.ServiceTier, m.ModeSource); err != nil {
 			return err
 		}
-		homeExpr := "codex_home"
-		if runtime.GOOS == "windows" {
-			homeExpr = "lower(codex_home)"
-		}
 		_, err = tx.ExecContext(ctx, `UPDATE usage_events SET service_mode=?,service_tier=?,mode_source=?
-			WHERE session_id=? AND turn_id=? AND `+homeExpr+`=?`, m.ServiceMode, m.ServiceTier, m.ModeSource, item.SessionID, item.TurnID, key)
+			WHERE session_id=? AND turn_id=? AND tu_home_key(codex_home)=?`, m.ServiceMode, m.ServiceTier, m.ModeSource, item.SessionID, item.TurnID, key)
 		if err != nil {
 			return err
 		}
@@ -291,7 +285,7 @@ func (s *Store) DiagnosticProgress(ctx context.Context) ([]DiagnosticProgress, e
 }
 
 func OpenDiagnostics(path string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", sqliteURI(path, "mode=ro&_pragma=busy_timeout(500)&_pragma=query_only(1)"))
+	db, err := sql.Open("sqlite", fspath.SQLiteURI(path, "mode=ro&_pragma=busy_timeout(500)&_pragma=query_only(1)"))
 	if err == nil {
 		db.SetMaxOpenConns(1)
 	}

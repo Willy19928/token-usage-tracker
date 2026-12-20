@@ -3,23 +3,17 @@ package store
 import (
 	"context"
 	"database/sql"
-	"strings"
 
 	"tokenusage/internal/model"
 )
 
 func migrateRelationships(ctx context.Context, tx *sql.Tx) error {
-	for _, stmt := range []string{
+	return execMigration(ctx, tx,
 		`ALTER TABLE sessions ADD COLUMN parent_session_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE sessions ADD COLUMN forked_from_id TEXT NOT NULL DEFAULT ''`,
 		`CREATE TABLE IF NOT EXISTS relationship_backfills(path TEXT PRIMARY KEY)`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id)`,
-	} {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-			return err
-		}
-	}
-	return nil
+	)
 }
 
 func (s *Store) PutRelationship(ctx context.Context, id, parent, fork string) error {

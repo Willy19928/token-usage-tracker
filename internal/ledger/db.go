@@ -11,14 +11,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"tokenusage/internal/fspath"
 )
 
 type ledgerDB struct {
@@ -26,31 +26,12 @@ type ledgerDB struct {
 	path string
 }
 
-func sqliteURI(path, rawQuery string) string {
-	if absolute, err := filepath.Abs(path); err == nil {
-		path = absolute
-	}
-	normalized := filepath.ToSlash(path)
-	if runtime.GOOS == "windows" && strings.HasPrefix(normalized, "//") {
-		parts := strings.SplitN(strings.TrimPrefix(normalized, "//"), "/", 2)
-		value := &url.URL{Scheme: "file", Host: parts[0], RawQuery: rawQuery}
-		if len(parts) == 2 {
-			value.Path = "/" + parts[1]
-		}
-		return value.String()
-	}
-	if runtime.GOOS == "windows" && len(normalized) >= 2 && normalized[1] == ':' {
-		normalized = "/" + normalized
-	}
-	return (&url.URL{Scheme: "file", Path: normalized, RawQuery: rawQuery}).String()
-}
-
 func openLedger(directory string, schema string) (*ledgerDB, error) {
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return nil, err
 	}
 	path := filepath.Join(directory, "usage.sqlite")
-	db, err := sql.Open("sqlite", sqliteURI(path, "_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"))
+	db, err := sql.Open("sqlite", fspath.SQLiteURI(path, "_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"))
 	if err != nil {
 		return nil, err
 	}

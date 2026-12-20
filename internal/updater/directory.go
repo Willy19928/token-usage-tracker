@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+
+	"tokenusage/internal/fspath"
 )
 
 // defaultDownloadDirectory keeps update downloads out of the folders people
@@ -137,16 +139,6 @@ func removeFinishedRuns(root string) {
 	}
 }
 
-func samePath(a, b string) bool {
-	if a == "" || b == "" {
-		return false
-	}
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
-	}
-	return filepath.Clean(a) == filepath.Clean(b)
-}
-
 // Earlier versions kept every download in a token-usage folder under the
 // user's Downloads. legacyDownloadsBase is replaced in tests so they never
 // touch the real folder.
@@ -175,7 +167,7 @@ func (m *Manager) RemoveLegacyDownloads() {
 			}
 		}
 		for _, name := range legacyDownloadNames {
-			if dir := filepath.Join(base, name); used && !samePath(dir, chosen) {
+			if dir := filepath.Join(base, name); used && !fspath.Same(dir, chosen) {
 				removeLegacyDownloadDir(dir, name)
 			}
 		}

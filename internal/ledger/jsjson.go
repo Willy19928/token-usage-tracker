@@ -8,7 +8,6 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 )
 
 // jsValue is a JSON value that keeps object key order, so re-encoding it
@@ -261,5 +260,3 @@ func jsTrim(value string) string {
 		return r >= 0x2000 && r <= 0x200A
 	})
 }
-
-func runeCount(value string) int { return utf8.RuneCountInString(value) }

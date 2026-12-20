@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 
 	"tokenusage/internal/model"
 )
@@ -114,25 +113,9 @@ func (s *Store) SessionFileCursors(ctx context.Context, sessionID string) ([]Ses
 }
 
 func migrateSessionPoints(ctx context.Context, tx *sql.Tx) error {
-	for _, stmt := range []string{
+	return execMigration(ctx, tx,
 		sessionPointsSchema,
 		sessionPointBackfillsSchema,
 		`ALTER TABLE file_cursors ADD COLUMN inherited_baseline INTEGER NOT NULL DEFAULT 0`,
-	} {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
-			return err
-		}
-	}
-	return nil
-}
-
-// ForgetSessionPointsForTest empties the point tables, as in a ledger written
-// before they existed.
-func (s *Store) ForgetSessionPointsForTest(ctx context.Context) error {
-	for _, stmt := range []string{`DELETE FROM session_points`, `DELETE FROM session_point_backfills`} {
-		if _, err := s.writer().ExecContext(ctx, stmt); err != nil {
-			return err
-		}
-	}
-	return nil
+	)
 }

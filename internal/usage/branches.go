@@ -116,7 +116,9 @@ func (s *Scanner) followSnapshot(ctx context.Context, cursor *store.FileCursor, 
 	}
 	if ok && progress.Total >= current.Total {
 		if segment > cursor.Segment {
+			// The event just counted stays in the earlier segment.
 			cursor.Segment = segment
+			cursor.LastEventID = ""
 		}
 		return nil
 	}

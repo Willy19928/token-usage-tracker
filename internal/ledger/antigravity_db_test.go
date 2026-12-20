@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"tokenusage/internal/fspath"
 )
 
 func pbVarint(v uint64) []byte {
@@ -56,7 +58,7 @@ func writeAntigravityDB(t *testing.T, path string, steps ...agTestStep) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", sqliteURI(path, ""))
+	db, err := sql.Open("sqlite", fspath.SQLiteURI(path, ""))
 	if err != nil {
 		t.Fatal(err)
 	}

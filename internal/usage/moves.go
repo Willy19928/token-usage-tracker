@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 
+	"tokenusage/internal/fspath"
 	"tokenusage/internal/store"
 )
 
@@ -39,14 +40,14 @@ func (s *Scanner) adoptMovedCursor(ctx context.Context, home, path string, info 
 		return store.FileCursor{}, false, err
 	}
 	for _, old := range paths {
-		if samePath(old, path) || rolloutName(old) != name || !rolloutGone(old) {
+		if fspath.Same(old, path) || rolloutName(old) != name || !rolloutGone(old) {
 			continue
 		}
 		cursor, ok, err := s.Store.GetCursor(ctx, old)
 		if err != nil {
 			return store.FileCursor{}, false, err
 		}
-		if !ok || !samePath(cursor.CodexHome, home) {
+		if !ok || !fspath.Same(cursor.CodexHome, home) {
 			continue
 		}
 		same, err := startsWithRead(path, info.Size(), cursor.Size, cursor.PrefixHash)
@@ -70,11 +71,11 @@ func (s *Scanner) adoptMovedCursor(ctx context.Context, home, path string, info 
 // movedRolloutPath finds the rollout of the home being scanned that a file
 // read at a path now gone moved to. It returns "" when there is none.
 func (s *Scanner) movedRolloutPath(file store.SessionFileCursor) (string, error) {
-	if !samePath(file.CodexHome, s.rolloutHome) {
+	if !fspath.Same(file.CodexHome, s.rolloutHome) {
 		return "", nil
 	}
 	for _, candidate := range s.rollouts[rolloutName(file.Path)] {
-		if samePath(candidate, file.Path) {
+		if fspath.Same(candidate, file.Path) {
 			continue
 		}
 		info, err := statRollout(candidate)

@@ -30,8 +30,8 @@ type DatedOverride struct {
 
 var dottedClaude = regexp.MustCompile(`^(claude-(?:opus|sonnet)-)(\d)\.(\d)$`)
 
-// canonicalModel matches the shared dashboard canonicalization, so the same
-// Claude model reported by Claude Code and by Antigravity merges into one key.
+// canonicalModel is the model name both ledgers show, so the same Claude
+// model reported by Claude Code and by Antigravity merges into one key.
 func canonicalModel(name string) string {
 	return dottedClaude.ReplaceAllString(strings.ToLower(name), "$1$2-$3")
 }
@@ -81,38 +81,31 @@ const (
 	mapNone     = "none"     // nothing prices it
 )
 
-// modelRules is how one ledger names its built-in models: canonical turns a
-// reported name into a rate-card key, and builtIn reports keys with rates.
+// modelRules is how one ledger names and prices its built-in models:
+// canonical turns a reported name into a rate-card key, and rates holds its
+// built-in rows.
 type modelRules struct {
 	canonical func(string) string
-	builtIn   func(string) bool
+	rates     []rateRow
+	models    map[string]bool
 }
 
-var claudeCardModels = func() map[string]bool {
-	out := map[string]bool{}
-	for _, card := range claudeRateCards {
-		out[card.Model] = true
+func newModelRules(canonical func(string) string, rates []rateRow) modelRules {
+	models := map[string]bool{}
+	for _, row := range rates {
+		models[row.Model] = true
 	}
-	return out
-}()
+	return modelRules{canonical: canonical, rates: rates, models: models}
+}
+
+// builtIn reports a key with built-in rates.
+func (m modelRules) builtIn(key string) bool { return m.models[key] }
 
 var (
-	claudeRules = modelRules{
-		canonical: func(name string) string { return claudeCanonical(strings.ToLower(strings.TrimSpace(name))) },
-		builtIn:   func(key string) bool { return claudeCardModels[key] },
-	}
-	antigravityRules = modelRules{
-		canonical: func(name string) string { return canonicalModel(strings.TrimSpace(name)) },
-		builtIn:   func(key string) bool { _, ok := agRateCards[key]; return ok },
-	}
+	claudeRules      = newModelRules(claudeCanonical, fromSource(anthropicPricingSource, claudeRateCards))
+	antigravityRules = newModelRules(agCanonical, append(fromSource(geminiPricingSource, geminiRateCards),
+		fromSource(anthropicPricingSource, claudeRows(agClaudeModels))...))
 )
-
-func (p *Provider) rules() modelRules {
-	if p.Name == ProviderAntigravity {
-		return antigravityRules
-	}
-	return claudeRules
-}
 
 // auto returns the built-in model an unknown name maps to automatically.
 func (m modelRules) auto(name string) (string, bool) {

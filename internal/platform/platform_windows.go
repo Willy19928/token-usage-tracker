@@ -45,12 +45,11 @@ func InstallService(executable, stateDir string) (ServiceResult, error) {
 	if err != nil {
 		return ServiceResult{}, fmt.Errorf("註冊目前使用者登入啟動項目: %w: %s", err, strings.TrimSpace(string(output)))
 	}
-	result := ServiceResult{Installed: true, Detail: "HKCU 目前使用者登入啟動項目"}
+	result := ServiceResult{Detail: "HKCU 目前使用者登入啟動項目"}
 	if err := StartDetached(executable, "daemon"); err != nil {
 		result.Warning = "啟動項目已安裝，但本次背景服務啟動失敗: " + err.Error()
 		return result, nil
 	}
-	result.Started = true
 	return result, nil
 }
 

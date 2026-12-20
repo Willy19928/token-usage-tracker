@@ -3,6 +3,7 @@ package limits
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -143,7 +144,7 @@ func (c *CodexCollector) collectFile(ctx context.Context, home, path string, tra
 		}
 		minutes = append(minutes, minute)
 	}
-	if err := c.Store.recordUsageAccounts(ctx, home, fillUsageAccounts(minutes)); err != nil {
+	if err := c.Store.putUsageAccounts(ctx, home, fillUsageAccounts(minutes), false); err != nil {
 		return err
 	}
 	return c.Store.putCursor(ctx, path, committed, info.Size())
@@ -239,7 +240,7 @@ func (c *CodexCollector) backfillCountingMinutes(ctx context.Context, homes []st
 					minutes[snapshot.at.Unix()/60*60] = account
 				}
 			}
-			if err := c.Store.addUsageAccounts(ctx, home, minutes); err != nil {
+			if err := c.Store.putUsageAccounts(ctx, home, minutes, true); err != nil {
 				return err
 			}
 		}
@@ -315,7 +316,7 @@ func parseCodexSnapshot(line []byte) (codexSnapshot, bool) {
 	if anchor == nil {
 		return codexSnapshot{}, false
 	}
-	limitID := firstNonEmpty(limits.LimitID, "codex")
+	limitID := cmp.Or(limits.LimitID, "codex")
 	return codexSnapshot{
 		at: at, plan: limits.PlanType, limitID: limitID,
 		anchorKey: limitID + ":" + strconv.Itoa(anchor.WindowMinutes), anchorReset: time.Unix(anchor.ResetsAt, 0), anchorUsed: anchor.UsedPercent, anchorMinutes: anchor.WindowMinutes,
@@ -586,7 +587,7 @@ func codexIdentity(path string) (Account, bool) {
 	if json.Unmarshal(payload, &claims) != nil {
 		return Account{}, false
 	}
-	accountID := firstNonEmpty(claims.Auth.AccountID, auth.Tokens.AccountID)
+	accountID := cmp.Or(claims.Auth.AccountID, auth.Tokens.AccountID)
 	id := accountID
 	if claims.Auth.UserID != "" {
 		// Members of one team workspace share its account id.
@@ -596,13 +597,4 @@ func codexIdentity(path string) (Account, bool) {
 		id = claims.Email
 	}
 	return Account{ID: id, Email: claims.Email, Plan: claims.Auth.PlanType}, id != ""
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if value != "" {
-			return value
-		}
-	}
-	return ""
 }

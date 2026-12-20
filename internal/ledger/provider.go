@@ -2,7 +2,6 @@ package ledger
 
 import (
 	"context"
-	"encoding/json"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -50,6 +49,11 @@ type Provider struct {
 	ledger *ledgerDB
 	scan   func(ctx context.Context) error
 	load   func(ctx context.Context) ([]Entry, error)
+	// rules names and prices the built-in models, notes are the pricing
+	// dialog's notes, and separate1h prices one-hour cache writes apart.
+	rules      modelRules
+	notes      []string
+	separate1h bool
 
 	scanMu   sync.Mutex
 	mu       sync.RWMutex
@@ -126,14 +130,3 @@ func usdNano(tokens int64, perMillion float64) int64 {
 }
 
 func unpriced(kind, reason string) Price { return Price{ReasonKind: kind, Reason: reason} }
-
-func jsonNumber(value any) (float64, bool) {
-	switch v := value.(type) {
-	case float64:
-		return v, true
-	case json.Number:
-		f, err := v.Float64()
-		return f, err == nil
-	}
-	return 0, false
-}

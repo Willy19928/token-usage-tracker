@@ -62,13 +62,6 @@ type ClaudeRecord struct {
 	Excluded           string       `json:"excluded,omitempty"`
 }
 
-type claudeRate struct {
-	Model                                         string
-	ValidFrom                                     time.Time
-	MinPromptTokens                               int64
-	Input, Output, CacheRead, CacheWrite, Write1h float64
-}
-
 func mustDate(value string) time.Time {
 	parsed, err := time.Parse(time.RFC3339, value)
 	if err != nil {
@@ -82,7 +75,7 @@ func mustDate(value string) time.Time {
 // Sonnet cache pricing; it is not back-applied. Models whose rate has never
 // changed since release start at claudeLaunchRate, since no usage can predate
 // the release itself.
-var claudeRateCards = []claudeRate{
+var claudeRateCards = []rateRow{
 	{Model: "claude-fable-5-2", ValidFrom: claudeLaunchRate, Input: 8, Output: 40, CacheRead: .2, CacheWrite: 10, Write1h: 16},
 	{Model: "claude-mythos-5-2", ValidFrom: claudeLaunchRate, Input: 8, Output: 40, CacheRead: .2, CacheWrite: 10, Write1h: 16},
 	{Model: "claude-mythos-5-1", ValidFrom: claudeLaunchRate, Input: 10, Output: 50, CacheRead: .25, CacheWrite: 12.5, Write1h: 20},
@@ -118,8 +111,12 @@ var (
 	claudeMessageID   = regexp.MustCompile(`^(msg_|resp_)`)
 )
 
+// claudeCanonical is the Claude model key: saved, priced and matched to
+// custom rates. It extends the shown name to every family's dotted version
+// and drops a date suffix.
 func claudeCanonical(name string) string {
-	return claudeDateSuffix.ReplaceAllString(claudeVersionDots.ReplaceAllString(name, "claude-$1-$2-$3"), "")
+	name = claudeVersionDots.ReplaceAllString(canonicalModel(strings.TrimSpace(name)), "claude-$1-$2-$3")
+	return claudeDateSuffix.ReplaceAllString(name, "")
 }
 
 func claudeRoots() []string {
@@ -147,7 +144,10 @@ func OpenClaude(directory string, roots []string) (*Provider, error) {
 	if roots == nil {
 		roots = claudeRoots()
 	}
-	p := &Provider{Name: ProviderClaude, Label: "Claude Code", ledger: db}
+	p := &Provider{
+		Name: ProviderClaude, Label: "Claude Code", ledger: db, rules: claudeRules, separate1h: true,
+		notes: []string{"fast", "us_region", "haiku_long_context"},
+	}
 	p.scan = func(ctx context.Context) error { _, err := scanClaude(ctx, db, roots); return err }
 	p.load = func(ctx context.Context) ([]Entry, error) { return loadClaude(ctx, db) }
 	return p, nil
@@ -172,7 +172,7 @@ func claudeMessageUsage(u jsValue) jsValue {
 		return u
 	}
 	sums := map[string]float64{}
-	found := false
+	found, hasSplit := false, false
 	for _, item := range iterations.items {
 		if kind, _ := item.str("type"); kind != "message" {
 			continue
@@ -184,6 +184,7 @@ func claudeMessageUsage(u jsValue) jsValue {
 			}
 		}
 		if split, ok := item.get("cache_creation"); ok && split.kind == 'o' {
+			hasSplit = true
 			for _, key := range []string{"ephemeral_1h_input_tokens", "ephemeral_5m_input_tokens"} {
 				if v, ok := split.get(key); ok && v.kind == 'f' {
 					sums[key] += v.f
@@ -203,10 +204,17 @@ func claudeMessageUsage(u jsValue) jsValue {
 		out.values[key] = &v
 	}
 	for _, key := range u.keys {
-		set(key, *u.values[key])
+		// The top-level split describes the zero counters being replaced.
+		if key != "cache_creation" {
+			set(key, *u.values[key])
+		}
 	}
 	for _, key := range claudeUsageCounts {
 		set(key, jsValue{kind: 'f', f: sums[key]})
+	}
+	// Without a split in any iteration the cache duration stays unknown.
+	if !hasSplit {
+		return out
 	}
 	split := jsValue{kind: 'o', values: map[string]*jsValue{}}
 	for _, key := range []string{"ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"} {
@@ -666,16 +674,7 @@ func priceClaude(r ClaudeRecord, overrides []DatedOverride) Price {
 		return unpriced("manual_unpriced", "已手動設為未定價")
 	}
 	manual := pickOverride(overrides, r.Model, taipeiDay(at), prompt, claudeCanonical)
-	var card *claudeRate
-	for index := range claudeRateCards {
-		c := &claudeRateCards[index]
-		if c.Model != canonical || c.ValidFrom.After(at) || prompt < c.MinPromptTokens {
-			continue
-		}
-		if card == nil || c.ValidFrom.After(card.ValidFrom) || (c.ValidFrom.Equal(card.ValidFrom) && c.MinPromptTokens > card.MinPromptTokens) {
-			card = c
-		}
-	}
+	card := claudeRules.rate(canonical, at, prompt)
 	if manual == nil && card == nil {
 		return unpriced("unverified_rate", "模型或使用日期尚無已核實費率")
 	}
@@ -740,6 +739,8 @@ func loadClaude(ctx context.Context, db *ledgerDB) ([]Entry, error) {
 		}
 		t := r.Totals
 		out = append(out, Entry{
+			// The shown name, not the rate key: rows saved before names were
+			// lowercased keep the name they have always shown.
 			ID: "claude:" + r.ID, Session: r.Session, Timestamp: at, Model: canonicalModel(r.Model), Mode: mode,
 			Precision: r.Precision, TokenSource: r.TokenSource,
 			Usage: model.TokenUsage{

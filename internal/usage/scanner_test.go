@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"tokenusage/internal/fspath"
 	"tokenusage/internal/model"
 	"tokenusage/internal/store"
 )
@@ -519,6 +520,80 @@ func TestForkReplayPrefixIsSkippedAndFileOwnerNeverChanges(t *testing.T) {
 	}
 }
 
+// A fork can be scanned before its first line, the owner's session_meta, is
+// complete. Whether it is a fork is unknown then, so nothing may be committed
+// as a non-fork; a cursor an older version saved at that point is read again.
+func TestForkSeenBeforeItsMetadataIsCompleteSkipsReplay(t *testing.T) {
+	childMeta := `{"timestamp":"2026-07-30T02:00:00Z","type":"session_meta","payload":{"id":"child","forked_from_id":"parent","cwd":"/child"}}`
+	content := strings.Join([]string{
+		childMeta,
+		`{"type":"turn_context","payload":{"turn_id":"parent-turn","model":"gpt-5.4"}}`,
+		tokenLine("2026-07-30T01:00:02Z", usage(120, 20, 0, 30, 3, 150), usage(120, 20, 0, 30, 3, 150)),
+		`{"timestamp":"2026-07-30T01:00:00Z","type":"session_meta","payload":{"id":"parent","cwd":"/parent"}}`,
+		`{"timestamp":"2026-07-30T02:00:01Z","type":"turn_context","payload":{"turn_id":"child-turn","cwd":"/child","model":"gpt-5.4"}}`,
+		tokenLine("2026-07-30T02:00:02Z", usage(150, 25, 0, 30, 3, 180), usage(30, 5, 0, 0, 0, 30)),
+	}, "\n") + "\n"
+	for _, test := range []struct {
+		name        string
+		early       string
+		olderCursor bool
+	}{
+		{"empty", "", false},
+		{"partial metadata", childMeta[:40], false},
+		{"cursor from an older version", childMeta[:40], true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			root := t.TempDir()
+			home := filepath.Join(root, ".codex")
+			dir := filepath.Join(home, "sessions")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			parent := `{"timestamp":"2026-07-30T01:00:00Z","type":"session_meta","payload":{"id":"parent","cwd":"/parent"}}` + "\n" +
+				tokenLine("2026-07-30T01:00:02Z", usage(120, 20, 0, 30, 3, 150), usage(120, 20, 0, 30, 3, 150)) + "\n"
+			if err := os.WriteFile(filepath.Join(dir, "z-parent.jsonl"), []byte(parent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "a-fork.jsonl")
+			if err := os.WriteFile(path, []byte(test.early), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			st, err := store.Open(filepath.Join(root, "usage.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			if test.olderCursor {
+				// What an older version saved: a non-fork cursor that read nothing.
+				info, _ := os.Stat(path)
+				prefix, _ := hashFilePrefix(path, info.Size())
+				if err := st.PutCursor(ctx, store.FileCursor{Path: path, CodexHome: home, Size: info.Size(),
+					ModifiedNanos: info.ModTime().UnixNano(), PrefixHash: prefix}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			scanner := &Scanner{Store: st}
+			if _, err := scanner.Scan(ctx, []string{home}, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := scanner.Scan(ctx, []string{home}, false); err != nil {
+				t.Fatal(err)
+			}
+			summary, err := st.Summary(ctx, model.Filter{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if summary.GrandTotal != 180 {
+				t.Fatalf("copied parent history counted as child usage: total=%d want 180", summary.GrandTotal)
+			}
+		})
+	}
+}
+
 func TestModernForkReplayBeforeChildTaskIsSkipped(t *testing.T) {
 	root := t.TempDir()
 	home := filepath.Join(root, ".codex")
@@ -901,6 +976,52 @@ func TestSameTotalClassificationCorrectionCanReachEarlierEvents(t *testing.T) {
 	}
 }
 
+// A file that takes over the session's counter from another file also takes
+// over its segment; a later same-total correction must apply there and not to
+// the file's own last event, which lies in the earlier segment.
+func TestCorrectionAfterInheritingAnotherFilesSegment(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	home := filepath.Join(root, ".codex")
+	dir := filepath.Join(home, "sessions")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	meta := `{"timestamp":"2026-07-30T01:00:00Z","type":"session_meta","payload":{"id":"shared","cwd":"/p","originator":"codex_cli_rs"}}` + "\n"
+	first := filepath.Join(dir, "a-first.jsonl")
+	if err := os.WriteFile(first, []byte(meta+
+		tokenLine("2026-07-30T01:00:01Z", usage(800, 0, 0, 200, 0, 1000), usage(800, 0, 0, 200, 0, 1000))+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The counter falls back, opening a new segment, and goes on from there.
+	if err := os.WriteFile(filepath.Join(dir, "b-second.jsonl"), []byte(meta+
+		tokenLine("2026-07-30T02:00:01Z", usage(720, 0, 0, 180, 0, 900), usage(80, 0, 0, 20, 0, 100))+"\n"+
+		tokenLine("2026-07-30T02:00:02Z", usage(960, 0, 0, 240, 0, 1200), usage(240, 0, 0, 60, 0, 300))+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(root, "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	scanner := &Scanner{Store: st}
+	if _, err := scanner.Scan(ctx, []string{home}, false); err != nil {
+		t.Fatal(err)
+	}
+	appendAccounting(t, first, tokenLine("2026-07-30T03:00:01Z", usage(960, 100, 0, 240, 0, 1200), usage(0, 0, 0, 0, 0, 0))+"\n")
+	result, err := scanner.Scan(ctx, []string{home}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary, err := st.Summary(ctx, model.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Corrections != 1 || summary.Usage.CachedInput != 100 || summary.GrandTotal != 1400 {
+		t.Fatalf("correction in the inherited segment was lost: summary=%+v scan=%+v", summary, result)
+	}
+}
+
 func TestRewriteAndTruncationWaitForApprovalBeforeReplacingHistory(t *testing.T) {
 	root := t.TempDir()
 	home := filepath.Join(root, ".codex")
@@ -1008,11 +1129,107 @@ func TestTimestampOnlyChangeKeepsScanning(t *testing.T) {
 	}
 }
 
+// A token_count whose total is all zeros is skipped when scanning, so it is not
+// the file's last counter either.
+func TestTimestampOnlyChangeAfterZeroSnapshotKeepsScanning(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, ".codex")
+	dir := filepath.Join(home, "sessions")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	touched := filepath.Join(dir, "a-touched.jsonl")
+	content := `{"timestamp":"2026-07-30T01:00:00Z","type":"session_meta","payload":{"id":"touched","cwd":"/p","originator":"codex_cli_rs"}}` + "\n" +
+		tokenLine("2026-07-30T01:00:01Z", usage(700, 0, 0, 200, 0, 900), usage(700, 0, 0, 200, 0, 900)) + "\n" +
+		tokenLine("2026-07-30T01:00:02Z", usage(0, 0, 0, 0, 0, 0), usage(0, 0, 0, 0, 0, 0)) + "\n"
+	if err := os.WriteFile(touched, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := store.Open(filepath.Join(root, "usage.sqlite"))
+	defer st.Close()
+	scanner := &Scanner{Store: st}
+	if _, err := scanner.Scan(context.Background(), []string{home}, false); err != nil {
+		t.Fatal(err)
+	}
+	info, _ := os.Stat(touched)
+	changed := info.ModTime().Add(10 * time.Millisecond)
+	if err := os.Chtimes(touched, changed, changed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scanner.Scan(context.Background(), []string{home}, false); err != nil {
+		t.Fatalf("timestamp-only change requested a rebuild: %v", err)
+	}
+	if summary, _ := st.Summary(context.Background(), model.Filter{}); summary.GrandTotal != 900 {
+		t.Fatalf("usage after a timestamp-only change = %d, want 900", summary.GrandTotal)
+	}
+}
+
+// A file that goes on with a session can hold no counter of its own, or one
+// below what the session already reached; its cursor then carries the
+// session's counter as an inherited baseline. A new time alone on it must not
+// stop scanning either.
+func TestTimestampOnlyChangeOnInheritedBaselineKeepsScanning(t *testing.T) {
+	meta := `{"timestamp":"2026-07-30T01:00:00Z","type":"session_meta","payload":{"id":"continued","cwd":"/p","originator":"codex_cli_rs"}}` + "\n"
+	for _, test := range []struct{ name, body string }{
+		{"no counter", ""},
+		{"replayed counter", tokenLine("2026-07-30T02:00:01Z", usage(80, 0, 0, 20, 0, 100), usage(0, 0, 0, 0, 0, 0)) + "\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			root := t.TempDir()
+			home := filepath.Join(root, ".codex")
+			dir := filepath.Join(home, "sessions")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			first := meta +
+				tokenLine("2026-07-30T01:00:01Z", usage(80, 0, 0, 20, 0, 100), usage(80, 0, 0, 20, 0, 100)) + "\n" +
+				tokenLine("2026-07-30T01:00:02Z", usage(200, 0, 0, 50, 0, 250), usage(120, 0, 0, 30, 0, 150)) + "\n"
+			if err := os.WriteFile(filepath.Join(dir, "a-first.jsonl"), []byte(first), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			touched := filepath.Join(dir, "b-continued.jsonl")
+			if err := os.WriteFile(touched, []byte(meta+test.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			st, _ := store.Open(filepath.Join(root, "usage.sqlite"))
+			defer st.Close()
+			scanner := &Scanner{Store: st}
+			if _, err := scanner.Scan(ctx, []string{home}, false); err != nil {
+				t.Fatal(err)
+			}
+			if cursor, _, _ := st.GetCursor(ctx, touched); !cursor.InheritedBaseline {
+				t.Fatalf("expected an inherited baseline: %+v", cursor)
+			}
+			info, _ := os.Stat(touched)
+			changed := info.ModTime().Add(10 * time.Millisecond)
+			if err := os.Chtimes(touched, changed, changed); err != nil {
+				t.Fatal(err)
+			}
+			later := filepath.Join(dir, "c-later.jsonl")
+			if err := os.WriteFile(later, []byte(`{"timestamp":"2026-07-30T03:00:00Z","type":"session_meta","payload":{"id":"later","cwd":"/p","originator":"codex_cli_rs"}}`+"\n"+
+				tokenLine("2026-07-30T03:00:01Z", usage(40, 0, 0, 10, 0, 50), usage(40, 0, 0, 10, 0, 50))+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := scanner.Scan(ctx, []string{home}, false); err != nil {
+				t.Fatalf("timestamp-only change requested a rebuild: %v", err)
+			}
+			summary, _ := st.Summary(ctx, model.Filter{})
+			if summary.GrandTotal != 300 {
+				t.Fatalf("usage after a timestamp-only change = %d, want 300", summary.GrandTotal)
+			}
+			if cursor, _, _ := st.GetCursor(ctx, touched); cursor.ModifiedNanos != changed.UnixNano() {
+				t.Fatal("cursor did not adopt the new timestamp")
+			}
+		})
+	}
+}
+
 func TestExtendedWindowsPathPrefixNormalizesToOrdinaryPath(t *testing.T) {
 	ordinary := `C:\Users\demo\.codex\sessions\one.jsonl`
 	extended := `\\?\C:\Users\demo\.codex\sessions\one.jsonl`
-	if pathKey(ordinary) != pathKey(extended) {
-		t.Fatalf("extended path was not normalized: %q != %q", pathKey(ordinary), pathKey(extended))
+	if fspath.Key(ordinary) != fspath.Key(extended) {
+		t.Fatalf("extended path was not normalized: %q != %q", fspath.Key(ordinary), fspath.Key(extended))
 	}
 }
 
@@ -1209,5 +1426,43 @@ func TestPendingForkTimestampTouchIsNotRewrite(t *testing.T) {
 	cursor, _, err = st.GetCursor(context.Background(), path)
 	if err != nil || cursor.ModifiedNanos != touched.UnixNano() {
 		t.Fatalf("cursor did not take the new time: %+v err=%v", cursor, err)
+	}
+}
+
+// A correction the recorded events cannot take is a warning on that record:
+// the scan goes on and later records are counted.
+func TestCorrectionConflictIsARecordWarning(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, ".codex")
+	dir := filepath.Join(home, "sessions")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	content := `{"timestamp":"2026-07-30T01:00:00Z","type":"session_meta","payload":{"id":"conflict","cwd":"/p","originator":"codex_cli_rs"}}` + "\n" +
+		tokenLine("2026-07-30T01:00:01Z", usage(1000, 0, 0, 0, 0, 1000), usage(1000, 0, 0, 0, 0, 1000)) + "\n" +
+		tokenLine("2026-07-30T01:00:02Z", usage(900, 0, 0, 0, 0, 900), usage(100, 0, 0, 0, 0, 100)) + "\n" +
+		tokenLine("2026-07-30T01:00:03Z", usage(900, 500, 0, 0, 0, 900), usage(0, 0, 0, 0, 0, 0)) + "\n" +
+		tokenLine("2026-07-30T01:00:04Z", usage(950, 500, 0, 0, 0, 950), usage(50, 0, 0, 0, 0, 50)) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "a.jsonl"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := store.Open(filepath.Join(root, "usage.sqlite"))
+	defer st.Close()
+	if _, err := (&Scanner{Store: st}).Scan(context.Background(), []string{home}, false); err != nil {
+		t.Fatalf("a correction conflict stopped the scan: %v", err)
+	}
+	if summary, _ := st.Summary(context.Background(), model.Filter{}); summary.GrandTotal != 1150 {
+		t.Fatalf("usage = %d, want 1150", summary.GrandTotal)
+	}
+	warnings, err := st.Warnings(context.Background(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, w := range warnings {
+		found = found || w.Kind == "jsonl_record"
+	}
+	if !found {
+		t.Fatalf("no record warning: %+v", warnings)
 	}
 }

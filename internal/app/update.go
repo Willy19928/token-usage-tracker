@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"tokenusage/internal/config"
+	"tokenusage/internal/fspath"
 	"tokenusage/internal/platform"
 	"tokenusage/internal/updater"
 )
@@ -75,56 +78,116 @@ func (c CLI) applyUpdate(args []string) error {
 	if err != nil {
 		return err
 	}
+	helper, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	return applyJob(paths, path, helper)
+}
+
+// applyJob runs the job at path with helper as the running program.
+func applyJob(paths config.Paths, path, helper string) error {
+	job, err := readUpdateJob(paths, path, helper)
+	if err != nil {
+		return err
+	}
+	// The server shows "installing" until a result replaces it, so every
+	// outcome from here on is recorded, a rejected job included.
+	phase, err := installUpdate(paths, path, helper, job)
+	result := updater.Result{Phase: phase, Target: job.Version}
+	if err != nil {
+		result.Error = err.Error()
+	}
+	if writeErr := updater.WriteResult(paths.StateDir, result); err == nil {
+		err = writeErr
+	}
+	return err
+}
+
+// readUpdateJob accepts only the job the server staged beside this helper.
+func readUpdateJob(paths config.Paths, path, helper string) (updateJob, error) {
 	dir := filepath.Dir(path)
 	root := filepath.Join(paths.StateDir, ".token-usage-updates")
-	helper, _ := os.Executable()
-	if filepath.Base(path) != "job.json" || filepath.Dir(dir) != root || !strings.HasPrefix(filepath.Base(dir), "run-") || filepath.Dir(helper) != dir {
-		return fmt.Errorf("更新工作檔的位置無效")
+	// The helper's own path has symlinks resolved, the job's may not (a
+	// symlinked state folder), so the folders are compared as files.
+	if filepath.Base(path) != "job.json" || filepath.Dir(dir) != root || !strings.HasPrefix(filepath.Base(dir), "run-") || !sameFile(filepath.Dir(helper), dir) {
+		return updateJob{}, fmt.Errorf("更新工作檔的位置無效")
 	}
 	// Reject symlinked directories before touching the installed binary or data.
 	for _, p := range []string{root, dir, path} {
 		info, e := os.Lstat(p)
 		if e != nil {
-			return e
+			return updateJob{}, e
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("更新工作檔不能是符號連結")
+			return updateJob{}, fmt.Errorf("更新工作檔不能是符號連結")
 		}
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return updateJob{}, err
 	}
 	var job updateJob
-	if err = json.Unmarshal(data, &job); err != nil {
-		return err
-	}
+	err = json.Unmarshal(data, &job)
+	return job, err
+}
+
+// installUpdate checks the job's target and runs the transaction, returning
+// the phase to record.
+func installUpdate(paths config.Paths, path, helper string, job updateJob) (string, error) {
 	if !updater.Newer(job.Version, Version) {
-		return fmt.Errorf("只能更新到較新的穩定版")
+		return "failed", fmt.Errorf("只能更新到較新的穩定版")
 	}
 	if job.Executable != "" {
-		if !filepath.IsAbs(job.Executable) || filepath.Base(job.Executable) != filepath.Base(paths.InstalledEXE) {
-			return fmt.Errorf("更新目標不是本程式")
+		// The server offers an update only when it runs as the install target
+		// (newUpdater), and copied itself here as the helper; so the target
+		// holds this helper's bytes, whatever a portable copy is named.
+		if !filepath.IsAbs(job.Executable) {
+			return "failed", fmt.Errorf("更新目標不是本程式")
 		}
-		if _, err := os.Stat(job.Executable); err != nil {
-			return err
+		same, err := sameContent(job.Executable, helper)
+		if err != nil {
+			return "failed", err
+		}
+		if !same {
+			return "failed", fmt.Errorf("更新目標不是本程式")
 		}
 		paths.InstalledEXE = filepath.Clean(job.Executable)
 		paths.InstallDir = filepath.Dir(paths.InstalledEXE)
 	}
 	defer func() { _ = os.Remove(path) }() // A completed job cannot be replayed.
-	if err = updater.WriteResult(paths.StateDir, updater.Result{Phase: "installing", Target: job.Version}); err != nil {
-		return err
+	// Recorded under this helper's PID, so the server notices if it dies.
+	if err := updater.WriteResult(paths.StateDir, updater.Result{Phase: "installing", Target: job.Version}); err != nil {
+		return "failed", err
 	}
-	phase, runErr := runUpdate(paths, dir, job)
-	result := updater.Result{Phase: phase, Target: job.Version}
-	if runErr != nil {
-		result.Error = runErr.Error()
+	return runUpdate(paths, filepath.Dir(path), job)
+}
+
+func sameFile(a, b string) bool {
+	x, err1 := os.Stat(a)
+	y, err2 := os.Stat(b)
+	return err1 == nil && err2 == nil && os.SameFile(x, y)
+}
+
+func sameContent(a, b string) (bool, error) {
+	digest := func(path string) ([sha256.Size]byte, error) {
+		f, err := os.Open(path)
+		if err != nil {
+			return [sha256.Size]byte{}, err
+		}
+		defer f.Close()
+		h := sha256.New()
+		if _, err = io.Copy(h, f); err != nil {
+			return [sha256.Size]byte{}, err
+		}
+		return [sha256.Size]byte(h.Sum(nil)), nil
 	}
-	if err = updater.WriteResult(paths.StateDir, result); err != nil {
-		return err
+	x, err := digest(a)
+	if err != nil {
+		return false, err
 	}
-	return runErr
+	y, err := digest(b)
+	return err == nil && x == y, err
 }
 
 // updatePaths points the update at the program that actually runs. A portable
@@ -132,7 +195,7 @@ func (c CLI) applyUpdate(args []string) error {
 // otherwise resolve to a bin folder inside it; the program itself is the
 // installation there. Other installs may record their location at install time.
 func updatePaths(paths config.Paths) config.Paths {
-	if data, ok := config.PortableDataDir(); ok && samePath(data, paths.StateDir) {
+	if data, ok := config.PortableDataDir(); ok && fspath.Same(data, paths.StateDir) {
 		if executable, err := os.Executable(); err == nil {
 			if resolved, err := filepath.EvalSymlinks(executable); err == nil {
 				executable = resolved
@@ -179,14 +242,6 @@ func installRecordPath(stateDir string) string {
 // started with TOKEN_USAGE_HOME can still update it in place.
 func writeInstallRecord(stateDir, executable string) error {
 	return updater.WriteJSON(installRecordPath(stateDir), map[string]string{"executable": executable})
-}
-
-func samePath(a, b string) bool {
-	a, b = filepath.Clean(a), filepath.Clean(b)
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(a, b)
-	}
-	return a == b
 }
 
 // updateDataFiles lists every database the new version may migrate, so a

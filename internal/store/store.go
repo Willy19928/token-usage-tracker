@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -19,6 +18,7 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+	"tokenusage/internal/fspath"
 	"tokenusage/internal/model"
 )
 
@@ -109,18 +109,7 @@ type Status struct {
 	WarningCount          int64                `json:"warning_count"`
 	AccountingTimezone    string               `json:"accounting_timezone"`
 	AccountingUpgradeNote string               `json:"accounting_upgrade_note,omitempty"`
-	DataRevision          uint64               `json:"data_revision"`
-	CoverageGaps          []CoverageGap        `json:"coverage_gaps,omitempty"`
 	CodexHomes            []HomeStatus         `json:"codex_homes"`
-}
-
-// CoverageGap is retained only so the /api/v1/status response remains source
-// compatible with pre-1.0 clients. JSONL-only accounting never creates gaps.
-type CoverageGap struct {
-	Start   time.Time `json:"start"`
-	End     time.Time `json:"end,omitempty"`
-	Seconds int64     `json:"seconds"`
-	Open    bool      `json:"open"`
 }
 
 type HomeStatus struct {
@@ -156,7 +145,7 @@ func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", sqliteURI(path, "_txlock=immediate"))
+	db, err := sql.Open("sqlite", fspath.SQLiteURI(path, "_txlock=immediate"))
 	if err != nil {
 		return nil, err
 	}
@@ -188,7 +177,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	readDB, err := sql.Open("sqlite", sqliteURI(path,
+	readDB, err := sql.Open("sqlite", fspath.SQLiteURI(path,
 		"mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(1)"))
 	if err != nil {
 		db.Close()
@@ -357,24 +346,25 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 	}
+	// AddWarning upserts on (kind,path); later migration steps call it.
+	if _, err := tx.ExecContext(ctx,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_warnings_kind_path ON warnings(kind,path)`); err != nil {
+		return err
+	}
 	if databaseVersion < 3 {
-		for _, stmt := range []string{
+		if err := execMigration(ctx, tx,
 			`ALTER TABLE usage_events ADD COLUMN local_date TEXT NOT NULL DEFAULT ''`,
 			`ALTER TABLE usage_events ADD COLUMN local_hour TEXT NOT NULL DEFAULT ''`,
 			`ALTER TABLE file_cursors ADD COLUMN prefix_hash TEXT NOT NULL DEFAULT ''`,
 			`ALTER TABLE file_cursors ADD COLUMN last_event_id TEXT NOT NULL DEFAULT ''`,
 			`ALTER TABLE file_cursors ADD COLUMN forked_from_id TEXT NOT NULL DEFAULT ''`,
 			`ALTER TABLE file_cursors ADD COLUMN replay_offset INTEGER NOT NULL DEFAULT 0`,
-		} {
-			if _, err := tx.ExecContext(ctx, stmt); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
-				return err
-			}
+		); err != nil {
+			return err
 		}
 	}
 	if databaseVersion < 4 {
-		if _, err := tx.ExecContext(ctx,
-			`ALTER TABLE usage_events ADD COLUMN segment INTEGER NOT NULL DEFAULT 0`); err != nil &&
-			!strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+		if err := execMigration(ctx, tx, `ALTER TABLE usage_events ADD COLUMN segment INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return err
 		}
 	}
@@ -409,10 +399,6 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx,
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_warnings_kind_path ON warnings(kind,path)`); err != nil {
-		return err
-	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('schema_version',?)
 		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, strconv.Itoa(schemaVersion)); err != nil {
 		return err
@@ -422,6 +408,17 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// execMigration runs schema steps; a column an earlier run already added is
+// not an error.
+func execMigration(ctx context.Context, tx *sql.Tx, stmts ...string) error {
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			return err
+		}
+	}
+	return nil
 }
 
 func migrateWarningsV2(ctx context.Context, tx *sql.Tx) error {
@@ -645,6 +642,10 @@ type classificationCorrectionRow struct {
 	after  model.TokenUsage
 }
 
+// ErrCorrectionConflict marks a classification correction the recorded events
+// cannot take; it is a fact of the data, not a storage failure.
+var ErrCorrectionConflict = errors.New("classification correction conflict")
+
 // CorrectEventUsage applies a later same-total classification snapshot across
 // the preceding events in the same cumulative segment. Corrections are spread
 // newest-first while every stored row remains internally consistent, so a
@@ -660,7 +661,7 @@ func (s *Store) CorrectEventUsage(
 		return false, nil
 	}
 	if difference.Total != 0 || difference.Input+difference.Output != 0 {
-		return false, fmt.Errorf("classification correction changed additive totals: %s", difference)
+		return false, fmt.Errorf("%w: changed additive totals: %s", ErrCorrectionConflict, difference)
 	}
 	tx, commit, rollback, err := s.beginWrite(ctx)
 	if err != nil {
@@ -686,7 +687,7 @@ func (s *Store) CorrectEventUsage(
 			sessionID = anchorSession
 		}
 		if sessionID != anchorSession || (turnID == "" && segment != anchorSegment) || (turnID != "" && turnID != anchorTurn) {
-			return false, fmt.Errorf("classification correction anchor does not match session segment")
+			return false, fmt.Errorf("%w: anchor does not match session segment", ErrCorrectionConflict)
 		}
 	}
 	if sessionID == "" {
@@ -738,16 +739,19 @@ func (s *Store) CorrectEventUsage(
 		remaining = applySubsetCorrection(rows, category, remaining, true)
 	}
 	if !remaining.IsZero() {
-		return false, fmt.Errorf("classification correction exceeds preceding session capacity: remaining=(%s)", remaining)
+		return false, fmt.Errorf("%w: exceeds preceding session capacity: remaining=(%s)", ErrCorrectionConflict, remaining)
+	}
+	// Check every row before the first write, so a conflict changes nothing.
+	for _, row := range rows {
+		if !validEventUsage(row.after) {
+			return false, fmt.Errorf("%w: would make event %s inconsistent: %s", ErrCorrectionConflict, row.id, row.after)
+		}
 	}
 
 	changed := false
 	for _, row := range rows {
 		if row.after.Equal(row.before) {
 			continue
-		}
-		if !validEventUsage(row.after) {
-			return false, fmt.Errorf("classification correction would make event %s inconsistent: %s", row.id, row.after)
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE usage_events SET input_tokens=?,cached_input_tokens=?,
 			cache_write_input_tokens=?,output_tokens=?,reasoning_output_tokens=? WHERE id=?`,
@@ -1135,10 +1139,7 @@ func (s *Store) UpdateScanState(ctx context.Context, home, stateDB string, files
 }
 
 func (s *Store) Summary(ctx context.Context, filter model.Filter) (model.Summary, error) {
-	where, args := canonicalWhere(filter, "e")
-	if requiresAttribution(filter) {
-		where, args = attributionWhere(filter, "e", false)
-	}
+	where, args := canonicalWhere(filter)
 	query := `SELECT COALESCE(SUM(e.input_tokens),0),COALESCE(SUM(e.cached_input_tokens),0),
 		COALESCE(SUM(e.cache_write_input_tokens),0),COALESCE(SUM(e.output_tokens),0),
 		COALESCE(SUM(e.reasoning_output_tokens),0),COALESCE(SUM(e.total_tokens),0),
@@ -1164,10 +1165,7 @@ func (s *Store) Summary(ctx context.Context, filter model.Filter) (model.Summary
 }
 
 func (s *Store) Timeseries(ctx context.Context, filter model.Filter, bucket string) ([]model.Point, error) {
-	where, args := canonicalWhere(filter, "e")
-	if requiresAttribution(filter) {
-		where, args = attributionWhere(filter, "e", false)
-	}
+	where, args := canonicalWhere(filter)
 	bucketColumn := "e.local_date"
 	if bucket == "hour" {
 		bucketColumn = "e.hour_start"
@@ -1228,10 +1226,7 @@ func (s *Store) Breakdown(ctx context.Context, filter model.Filter, dimension st
 	if limit <= 0 || limit > 500 {
 		limit = 25
 	}
-	where, args := canonicalWithFallbackWhere(filter, "e")
-	if requiresAttribution(filter) || dimension == "project" || dimension == "thread" {
-		where, args = attributionWhere(filter, "e", true)
-	}
+	where, args := canonicalWhere(filter)
 	args = append(args, limit)
 	query := fmt.Sprintf(`SELECT COALESCE(NULLIF(%s,''),'未知') AS item,
 		COALESCE(SUM(e.input_tokens),0),COALESCE(SUM(e.cached_input_tokens),0),
@@ -1308,7 +1303,7 @@ func (s *Store) Sessions(ctx context.Context, filter model.Filter, limit, offset
 	if offset < 0 {
 		offset = 0
 	}
-	where, args := attributionWhere(filter, "e", true)
+	where, args := canonicalWhere(filter)
 	query := sessionRowsSQL(where)
 	baseArgs := append([]any{}, args...)
 	args = append(args, limit, offset)
@@ -1351,7 +1346,7 @@ func (s *Store) WalkSessionPricingAggregates(ctx context.Context, filter model.F
 	if len(sessionIDs) > 500 {
 		return fmt.Errorf("Session 費用估算最多支援 500 項")
 	}
-	where, args := attributionWhere(filter, "e", true)
+	where, args := canonicalWhere(filter)
 	sessionExpr := "COALESCE(NULLIF(e.session_id,''),'jsonl-unknown')"
 	placeholders := make([]string, 0, len(sessionIDs))
 	for _, sessionID := range sessionIDs {
@@ -1420,15 +1415,11 @@ func (s *Store) WalkSessionPricingAggregates(ctx context.Context, filter model.F
 	return invalidRows.Err()
 }
 
-func (s *Store) Events(ctx context.Context, query EventQuery) ([]model.UsageEvent, error) {
-	return s.queryEvents(ctx, query, false)
-}
-
 // WalkEvents traverses the canonical export view in one stable SQLite read
 // snapshot. A total ordering avoids duplicate or skipped rows when timestamps
 // are equal, while avoiding the repeated work of OFFSET pagination.
 func (s *Store) WalkEvents(ctx context.Context, filter model.Filter, fn func(model.UsageEvent) error) error {
-	where, args := canonicalWithFallbackWhere(filter, "e")
+	where, args := canonicalWhere(filter)
 	rows, err := s.reader().QueryContext(ctx, `SELECT id,usage_at,local_date,local_hour,observed_at,machine_id,
 		session_id,turn_id,model,source,agent_type,project_path,thread_title,
 		input_tokens,cached_input_tokens,cache_write_input_tokens,output_tokens,
@@ -1450,20 +1441,11 @@ func (s *Store) WalkEvents(ctx context.Context, filter model.Filter, fn func(mod
 	return rows.Err()
 }
 
-// PricingEvents applies the same canonical source and attribution rules as the
-// aggregate APIs, while still exposing normalized events to the estimator.
-func (s *Store) PricingEvents(ctx context.Context, query EventQuery) ([]model.UsageEvent, error) {
-	return s.queryEvents(ctx, query, true)
-}
-
 // WalkPricingEvents streams the canonical pricing view through one SQL query.
 // Cost estimation does not require event ordering, so this avoids repeatedly
 // sorting and rescanning the same canonical view for OFFSET pages.
 func (s *Store) WalkPricingEvents(ctx context.Context, filter model.Filter, fn func(model.UsageEvent) error) error {
-	where, args := canonicalWithFallbackWhere(filter, "e")
-	if requiresAttribution(filter) {
-		where, args = attributionWhere(filter, "e", true)
-	}
+	where, args := canonicalWhere(filter)
 	rows, err := s.reader().QueryContext(ctx, `SELECT id,usage_at,local_date,local_hour,observed_at,machine_id,
 		session_id,turn_id,model,source,agent_type,project_path,thread_title,
 		input_tokens,cached_input_tokens,cache_write_input_tokens,output_tokens,
@@ -1490,10 +1472,7 @@ func (s *Store) WalkPricingEvents(ctx context.Context, filter model.Filter, fn f
 // Rows that are unsafe to aggregate remain individual so pricing diagnostics
 // are byte-for-byte equivalent to evaluating raw events.
 func (s *Store) WalkPricingAggregates(ctx context.Context, filter model.Filter, fn func(model.UsageEvent) error) error {
-	where, args := canonicalWithFallbackWhere(filter, "e")
-	if requiresAttribution(filter) {
-		where, args = attributionWhere(filter, "e", true)
-	}
+	where, args := canonicalWhere(filter)
 	rows, err := s.reader().QueryContext(ctx, `SELECT e.local_date,e.model,e.service_mode,
 		COALESCE(MIN(NULLIF(e.usage_at,0)),0),
 		COALESCE(SUM(e.input_tokens),0),COALESCE(SUM(e.cached_input_tokens),0),
@@ -1552,17 +1531,15 @@ func (s *Store) WalkPricingAggregates(ctx context.Context, filter model.Filter, 
 	return invalidRows.Err()
 }
 
-func (s *Store) queryEvents(ctx context.Context, query EventQuery, pricingView bool) ([]model.UsageEvent, error) {
+// Events returns one page of the canonical event view, newest first.
+func (s *Store) Events(ctx context.Context, query EventQuery) ([]model.UsageEvent, error) {
 	if query.Limit <= 0 || query.Limit > 10000 {
 		query.Limit = 1000
 	}
 	if query.Offset < 0 {
 		query.Offset = 0
 	}
-	where, args := canonicalWithFallbackWhere(query.Filter, "e")
-	if pricingView && requiresAttribution(query.Filter) {
-		where, args = attributionWhere(query.Filter, "e", true)
-	}
+	where, args := canonicalWhere(query.Filter)
 	args = append(args, query.Limit, query.Offset)
 	rows, err := s.reader().QueryContext(ctx, `SELECT id,usage_at,local_date,local_hour,observed_at,machine_id,
 		session_id,turn_id,model,source,agent_type,project_path,thread_title,
@@ -1606,11 +1583,7 @@ func scanUsageEvent(scanner usageEventScanner) (model.UsageEvent, error) {
 }
 
 func (s *Store) Status(ctx context.Context) (Status, error) {
-	revision, err := s.DataRevision(ctx)
-	if err != nil {
-		return Status{}, err
-	}
-	out := Status{Machine: s.machine, DatabasePath: s.path, AccountingMode: "jsonl_only", DataRevision: revision, AccountingTimezone: s.Location().String()}
+	out := Status{Machine: s.machine, DatabasePath: s.path, AccountingMode: "jsonl_only", AccountingTimezone: s.Location().String()}
 	out.ModeBackfill, _ = s.DiagnosticProgress(ctx)
 	reader := s.reader()
 	_ = reader.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='accounting_upgrade_note'`).Scan(&out.AccountingUpgradeNote)
@@ -1650,15 +1623,9 @@ func (s *Store) Status(ctx context.Context) (Status, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) Vacuum(ctx context.Context) error {
-	_, err := s.writer().ExecContext(ctx, `PRAGMA optimize`)
-	return err
-}
-
-func canonicalWhere(filter model.Filter, alias string) (string, []any) {
-	if alias == "" {
-		alias = "e"
-	}
+// canonicalWhere filters usage_events aliased as e.
+func canonicalWhere(filter model.Filter) (string, []any) {
+	const alias = "e"
 	parts := []string{alias + ".provenance='session_jsonl'"}
 	var args []any
 	if !filter.Since.IsZero() || !filter.Until.IsZero() {
@@ -1710,22 +1677,10 @@ func canonicalWhere(filter model.Filter, alias string) (string, []any) {
 	return strings.Join(parts, " AND "), args
 }
 
-func canonicalWithFallbackWhere(filter model.Filter, alias string) (string, []any) {
-	return canonicalWhere(filter, alias)
-}
-
-func requiresAttribution(filter model.Filter) bool {
-	return filter.Project != "" || filter.SessionID != ""
-}
-
-func attributionWhere(filter model.Filter, alias string, includeFallback bool) (string, []any) {
-	return canonicalWhere(filter, alias)
-}
-
 // ReadStateThreads reads only metadata from a Codex state database. It probes
 // columns first, so older/newer internal schemas fall back without a crash.
 func ReadStateThreads(ctx context.Context, path, codexHome string) ([]model.SessionInfo, error) {
-	dsn := sqliteURI(path, "mode=ro")
+	dsn := fspath.SQLiteURI(path, "mode=ro")
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -1835,27 +1790,6 @@ func unixOrZero(t time.Time) int64 {
 	return t.Unix()
 }
 
-func sqliteURI(path, rawQuery string) string {
-	absolute, err := filepath.Abs(path)
-	if err == nil {
-		path = absolute
-	}
-	normalized := filepath.ToSlash(path)
-	if runtime.GOOS == "windows" && strings.HasPrefix(normalized, "//") {
-		parts := strings.SplitN(strings.TrimPrefix(normalized, "//"), "/", 2)
-		value := &url.URL{Scheme: "file", Host: parts[0], RawQuery: rawQuery}
-		if len(parts) == 2 {
-			value.Path = "/" + parts[1]
-		}
-		return value.String()
-	}
-	if runtime.GOOS == "windows" && len(normalized) >= 2 && normalized[1] == ':' {
-		normalized = "/" + normalized
-	}
-	value := &url.URL{Scheme: "file", Path: normalized, RawQuery: rawQuery}
-	return value.String()
-}
-
 func timeFromUnix(value int64) time.Time {
 	if value <= 0 {
 		return time.Time{}
@@ -1909,13 +1843,6 @@ func compactStateSource(value string) string {
 	default:
 		return "structured"
 	}
-}
-
-func sameDatabasePath(a, b string) bool {
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
-	}
-	return filepath.Clean(a) == filepath.Clean(b)
 }
 
 func newUUID() string {

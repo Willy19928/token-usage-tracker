@@ -276,6 +276,8 @@ func TestModelNormalization(t *testing.T) {
 		"Gemini 4 Carbon (High)":    "gemini-4-carbon",
 		"gemini-4-argon-s":          "gemini-4-argon",
 		"gemini-4-argon-trial":      "gemini-4-argon",
+		"Gemini Helium (XHigh)":     "gemini-helium",
+		"gemini-4-helium-s":         "gemini-4-helium",
 		"gemini-pro-default":        "gemini-pro-default",
 		"Mystery":                   "antigravity-mystery",
 	} {
@@ -290,15 +292,23 @@ func TestModelNormalization(t *testing.T) {
 		{"gemini-4-carbon", "2026-11-10T08:00:00Z", 2, 10},
 		{"gemini-4-carbon", "2026-12-01T00:00:00Z", 4, 20},
 		{"gemini-4-hydrogen", "2026-11-12T08:00:00Z", 1.5, 7.5},
+		{"gemini-helium", "2026-12-18T08:00:00Z", 1.5, 7.5},
 	} {
 		at, _ := time.Parse(time.RFC3339, check.at)
-		rate := agHistoricalRate(check.model, at)
+		rate := antigravityRules.rate(check.model, at, 0)
 		if rate == nil || rate.Input != check.input || rate.Output != check.output {
-			t.Errorf("agHistoricalRate(%s, %s) = %+v", check.model, check.at, rate)
+			t.Errorf("rate(%s, %s) = %+v", check.model, check.at, rate)
 		}
 	}
-	if rate := agHistoricalRate("gemini-4-hydrogen", time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)); rate != nil {
+	if rate := antigravityRules.rate("gemini-4-hydrogen", time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC), 0); rate != nil {
 		t.Errorf("gemini-4-hydrogen priced before release: %+v", rate)
+	}
+	if rate := antigravityRules.rate("gemini-helium", time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC), 0); rate != nil {
+		t.Errorf("gemini-helium priced before release: %+v", rate)
+	}
+	// The served ID resolves to the picker's name when a saved step is read.
+	if got := agCanonical("gemini-4-helium"); got != "gemini-helium" {
+		t.Errorf("agCanonical = %q", got)
 	}
 	if got := canonicalModel("claude-opus-5.5"); got != "claude-opus-5-5" {
 		t.Errorf("canonicalModel = %q", got)
@@ -435,5 +445,95 @@ func TestClaudeZeroTopLevelUsesMessageIterations(t *testing.T) {
 	want := model.TokenUsage{Input: 1110, CachedInput: 1000, CacheWriteInput: 100, Output: 50, ReasoningOutput: 20, Total: 1160}
 	if entries[0].Usage != want || !entries[0].Price.Priced {
 		t.Fatalf("entry = %+v, want usage %+v", entries[0], want)
+	}
+}
+
+func TestGemini4CacheWritesPricedFromTheirStartDate(t *testing.T) {
+	record := func(name string) AntigravityRecord {
+		return AntigravityRecord{Model: name, Totals: agTotals{Input: 1000, CacheCreation: 1000000, Output: 100, Total: 1001100}}
+	}
+	before := time.Date(2027, 1, 11, 12, 0, 0, 0, time.UTC)
+	after := time.Date(2027, 1, 12, 0, 0, 0, 0, time.UTC)
+	for name, write := range map[string]float64{"gemini-4-argon": 5, "gemini-4-carbon": 5, "gemini-4-neon": 3.75, "gemini-4-hydrogen": 1.875} {
+		if p := priceAntigravity(record(name), before, nil); p.Priced || p.ReasonKind != "cache_write_rate_missing" {
+			t.Errorf("%s cache writes before 2027-01-12 = %+v", name, p)
+		}
+		p := priceAntigravity(record(name), after, nil)
+		if !p.Priced || p.CacheWriteNano != usdNano(1000000, write) {
+			t.Errorf("%s cache writes from 2027-01-12 = %+v, want %v per 1M", name, p, write)
+		}
+	}
+	if p := priceAntigravity(record("gemini-helium"), after, nil); p.Priced {
+		t.Errorf("gemini-helium cache writes have no published rate: %+v", p)
+	}
+}
+
+// A step that names no choice reports only the served model ID. Rows saved
+// with that ID are never parsed again, so they resolve when loaded.
+func TestAntigravitySavedServedIDLoadsAsItsModel(t *testing.T) {
+	ctx := context.Background()
+	p := openAntigravityHome(t, t.TempDir())
+	record := AntigravityRecord{Line: 1, Timestamp: "2026-12-19T00:00:00Z", Model: "gemini-4-helium", Precision: "recorded",
+		TokenSource: "steps-metadata", Session: "s1", AccountingRevision: 3, Totals: agTotals{Input: 1000, Output: 100, Total: 1100}}
+	payload, err := marshalJS(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.ledger.db.ExecContext(ctx, `INSERT INTO records(id,payload) VALUES(?,?)`, record.key(), payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e := p.Entries()[0]
+	if e.Model != "gemini-helium" || !e.Price.Priced || e.Price.RegularNano != usdNano(1000, 1.5) || e.Price.OutputNano != usdNano(100, 7.5) {
+		t.Fatalf("entry = %+v", e)
+	}
+	// A custom rate saved for the model's name prices the row too.
+	if err := p.SetOverrides(ctx, []DatedOverride{{Model: "gemini-helium", ValidFrom: "2026-12-01", Input: 2, Output: 8}}); err != nil {
+		t.Fatal(err)
+	}
+	if e := p.Entries()[0]; !e.Price.Priced || e.Price.RegularNano != usdNano(1000, 2) || e.Price.OutputNano != usdNano(100, 8) {
+		t.Fatalf("entry with custom rate = %+v", e)
+	}
+}
+
+// A custom rate entered for the name the dashboard shows (lowercase) applies
+// to a model reported with capital letters.
+func TestClaudeCustomRateMatchesCapitalizedModel(t *testing.T) {
+	ctx := context.Background()
+	line := strings.Replace(claudeLine("a", "req_a", "2026-10-01T00:00:00Z", ""), "claude-opus-5-5", "GLM-4.6", 1)
+	p := openClaudeFixture(t, line)
+	write1h := 8.0
+	if err := p.SetOverrides(ctx, []DatedOverride{{Model: "glm-4.6", ValidFrom: "2026-09-01",
+		Input: 4, Output: 20, CacheRead: .2, CacheWrite: 5, CacheWrite1h: &write1h}}); err != nil {
+		t.Fatal(err)
+	}
+	e := p.Entries()[0]
+	// 10×4 + 1000×0.2 + 50×20 + 100×8 USD per million = $0.00204.
+	if cost := e.Price.RegularNano + e.Price.CachedNano + e.Price.CacheWriteNano + e.Price.OutputNano; e.Model != "glm-4.6" || !e.Price.Priced || cost != 2_040_000 {
+		t.Fatalf("entry = %+v", e)
+	}
+}
+
+// Usage rebuilt from iterations that carry no 5m/1h split is kept, with the
+// cache duration unknown, as top-level usage without a split is.
+func TestClaudeIterationsWithoutCacheSplitKeepRequest(t *testing.T) {
+	line := func(id, topSplit string) string {
+		return `{"type":"assistant","sessionId":"s1","uuid":"u-` + id + `","requestId":"req_` + id + `","timestamp":"2026-10-01T00:00:00Z",` +
+			`"message":{"id":"msg_` + id + `","model":"claude-opus-5-5","usage":{"input_tokens":0,"cache_read_input_tokens":0,` +
+			`"cache_creation_input_tokens":0,` + topSplit + `"output_tokens":0,` +
+			`"iterations":[{"type":"message","input_tokens":10,"output_tokens":50,"cache_read_input_tokens":1000,"cache_creation_input_tokens":100}]}}}`
+	}
+	p := openClaudeFixture(t, line("a", ""), line("b", `"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},`))
+	entries := p.Entries()
+	if len(entries) != 2 {
+		t.Fatalf("entries = %d, want 2", len(entries))
+	}
+	want := model.TokenUsage{Input: 1110, CachedInput: 1000, CacheWriteInput: 100, Output: 50, Total: 1160}
+	for _, e := range entries {
+		if e.Usage != want || e.Price.ReasonKind != "cache_duration_unknown" {
+			t.Errorf("entry = %+v, want usage %+v", e, want)
+		}
 	}
 }

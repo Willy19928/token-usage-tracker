@@ -10,11 +10,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"tokenusage/internal/fspath"
 	"tokenusage/internal/model"
 )
 
@@ -99,7 +101,10 @@ func OpenAntigravity(directory, geminiHome string) (*Provider, error) {
 		}
 		geminiHome = filepath.Join(home, ".gemini")
 	}
-	p := &Provider{Name: ProviderAntigravity, Label: "Antigravity", ledger: db}
+	p := &Provider{
+		Name: ProviderAntigravity, Label: "Antigravity", ledger: db, rules: antigravityRules,
+		notes: []string{"gemini_long_context", "routing_model"},
+	}
 	p.scan = func(ctx context.Context) error { _, err := scanAntigravity(ctx, db, geminiHome); return err }
 	p.load = func(ctx context.Context) ([]Entry, error) { return loadAntigravity(ctx, db) }
 	return p, nil
@@ -361,7 +366,6 @@ type agUsage struct {
 	Uncached      int64
 	Cached        int64
 	CacheCreation int64
-	OutputTotal   int64
 	TextOutput    int64
 	Reasoning     int64
 	OutputSplit   string
@@ -401,7 +405,7 @@ func agUsageStats(buf []byte) (*agUsage, error) {
 	if !hasReasoning || !hasText || reasoning+text != total {
 		reasoning, text, split = 0, total, "combined"
 	}
-	out := &agUsage{OutputTotal: total, TextOutput: text, Reasoning: reasoning, OutputSplit: split}
+	out := &agUsage{TextOutput: text, Reasoning: reasoning, OutputSplit: split}
 	if code, ok := countField(fields, 1); ok {
 		out.ModelCode = &code
 	}
@@ -417,7 +421,6 @@ func agUsageStats(buf []byte) (*agUsage, error) {
 
 type agTurn struct {
 	Model         string
-	HasModel      bool
 	SelectedLabel string
 	ContextTokens int64
 	Usage         *agUsage
@@ -440,7 +443,7 @@ func agGenInfo(buf []byte) (turn agTurn, lastStep int64, hasStep bool, ok bool) 
 	if value, present, err := messageField(inner, 19); err != nil {
 		return
 	} else if present {
-		turn.Model, turn.HasModel = jsTrim(string(value)), true
+		turn.Model = jsTrim(string(value))
 	}
 	if value, present, err := messageField(inner, 21); err != nil {
 		return
@@ -549,7 +552,7 @@ func readConversationDB(ctx context.Context, path string) (conv agConversation, 
 	if st, err := os.Stat(path); err != nil || !st.Mode().IsRegular() {
 		return conv, errors.Is(err, fs.ErrNotExist)
 	}
-	db, err := sql.Open("sqlite", sqliteURI(path, "mode=ro&_pragma=busy_timeout(15000)&_pragma=query_only(1)"))
+	db, err := sql.Open("sqlite", fspath.SQLiteURI(path, "mode=ro&_pragma=busy_timeout(15000)&_pragma=query_only(1)"))
 	if err != nil {
 		return conv, false
 	}
@@ -633,10 +636,10 @@ var (
 	agNonSlug         = regexp.MustCompile(`[^a-z0-9.]+`)
 	agEdgeDashes      = regexp.MustCompile(`^-+|-+$`)
 	agDashRuns        = regexp.MustCompile(`-{2,}`)
-	agFlashTier       = regexp.MustCompile(`^gemini-3\.8-flash-(?:tiered|n)$`)
 	// A step that names no choice reports the model ID it was served by, which
 	// may carry a serving variant of the chosen model ("gemini-4-argon-s").
-	agServingVariant = regexp.MustCompile(`^(gemini-\d+(?:\.\d+)?-[a-z]+)-(?:s|trial)$`)
+	// Gemini 3.8 Flash names its tier the same way, in its label and its ID.
+	agServingVariant = regexp.MustCompile(`^(gemini-\d+(?:\.\d+)?-[a-z]+)-(?:s|trial)$|^(gemini-3\.8-flash)-(?:tiered|n)$`)
 	agKnownPrefix    = regexp.MustCompile(`^(gemini|claude|gpt)-`)
 	agProRouteLabel  = regexp.MustCompile(`(?i)^Gemini 3\.1 Pro(?: \((?:High|Medium|Low)\))?$`)
 )
@@ -654,11 +657,8 @@ func normalizeAGModel(name string) string {
 	if slug == "" {
 		return ""
 	}
-	if agFlashTier.MatchString(slug) {
-		return "gemini-3.8-flash"
-	}
 	if m := agServingVariant.FindStringSubmatch(slug); m != nil {
-		return m[1]
+		slug = m[1] + m[2]
 	}
 	for _, marker := range []string{"gemini", "claude", "gpt"} {
 		if index := strings.Index(slug, marker); index >= 0 {
@@ -1108,7 +1108,7 @@ func transcriptUsage(event jsValue) *agUsage {
 		}
 		write = n
 	}
-	return &agUsage{Uncached: input, Cached: cached, CacheCreation: write, OutputTotal: output, TextOutput: output, OutputSplit: "combined"}
+	return &agUsage{Uncached: input, Cached: cached, CacheCreation: write, TextOutput: output, OutputSplit: "combined"}
 }
 
 func (v jsValue) safeIntSelf() (int64, bool) {
@@ -1275,36 +1275,55 @@ func scanAntigravity(ctx context.Context, db *ledgerDB, geminiHome string) (agSc
 
 // ---- pricing ----
 
-type agRate struct {
-	From                                 time.Time
-	Input, Output, CacheRead, CacheWrite float64
-}
-
 // Public Standard API equivalent, never subscription charges.
-// Verified 2026-11-19: https://aistudio.google.com/docs/pricing
-var agRateCards = map[string][]agRate{
-	"gemini-4-carbon":   {{mustDate("2026-11-10T00:00:00Z"), 2, 10, .1, 0}, {mustDate("2026-12-01T00:00:00Z"), 4, 20, .2, 0}},
-	"gemini-4-hydrogen": {{mustDate("2026-11-12T00:00:00Z"), 1.5, 7.5, .075, 0}},
-	"gemini-4-neon":     {{mustDate("2026-11-18T00:00:00Z"), 3, 15, .15, 0}},
-	"claude-opus-4-6":   {{mustDate("2026-02-05T00:00:00Z"), 5, 25, .5, 6.25}},
-	"claude-opus-5-5":   {{mustDate("2026-09-22T00:00:00Z"), 4, 20, .2, 5}},
-	"claude-sonnet-5-5": {{mustDate("2026-09-28T00:00:00Z"), 2, 10, .1, 2.5}},
-	"claude-sonnet-4-6": {{claudeLaunchRate, 3, 15, .3, 3.75}},
-	"gemini-3.1-pro":    {{mustDate("2026-02-19T00:00:00Z"), 2, 12, .2, 0}},
-	"gemini-4-argon":    {{mustDate("2026-10-13T00:00:00Z"), 2, 10, .1, 0}, {mustDate("2026-12-01T00:00:00Z"), 4, 20, .2, 0}},
-	"gemini-3.8-flash":  {{mustDate("2026-09-02T00:00:00Z"), .75, 3.75, .075, 0}, {mustDate("2027-01-01T00:00:00Z"), 1.5, 7.5, .15, 0}},
+// Verified 2026-12-20: https://aistudio.google.com/docs/pricing
+// From 2027-01-12 cache writes on all Gemini 4 models cost 1.25x base input.
+var geminiRateCards = []rateRow{
+	{Model: "gemini-4-carbon", ValidFrom: mustDate("2026-11-10T00:00:00Z"), Input: 2, Output: 10, CacheRead: .1},
+	{Model: "gemini-4-carbon", ValidFrom: mustDate("2026-12-01T00:00:00Z"), Input: 4, Output: 20, CacheRead: .2},
+	{Model: "gemini-4-carbon", ValidFrom: gemini4CacheWrites, Input: 4, Output: 20, CacheRead: .2, CacheWrite: 5},
+	{Model: "gemini-4-hydrogen", ValidFrom: mustDate("2026-11-12T00:00:00Z"), Input: 1.5, Output: 7.5, CacheRead: .075},
+	{Model: "gemini-4-hydrogen", ValidFrom: gemini4CacheWrites, Input: 1.5, Output: 7.5, CacheRead: .075, CacheWrite: 1.875},
+	{Model: "gemini-4-neon", ValidFrom: mustDate("2026-11-18T00:00:00Z"), Input: 3, Output: 15, CacheRead: .15},
+	{Model: "gemini-4-neon", ValidFrom: gemini4CacheWrites, Input: 3, Output: 15, CacheRead: .15, CacheWrite: 3.75},
+	{Model: "gemini-helium", ValidFrom: mustDate("2026-12-18T00:00:00Z"), Input: 1.5, Output: 7.5, CacheRead: .075},
+	{Model: "gemini-3.1-pro", ValidFrom: mustDate("2026-02-19T00:00:00Z"), Input: 2, Output: 12, CacheRead: .2},
+	{Model: "gemini-3.1-pro", ValidFrom: mustDate("2026-02-19T00:00:00Z"), MinPromptTokens: 200001, Input: 4, Output: 18, CacheRead: .4},
+	{Model: "gemini-4-argon", ValidFrom: mustDate("2026-10-13T00:00:00Z"), Input: 2, Output: 10, CacheRead: .1},
+	{Model: "gemini-4-argon", ValidFrom: mustDate("2026-12-01T00:00:00Z"), Input: 4, Output: 20, CacheRead: .2},
+	{Model: "gemini-4-argon", ValidFrom: gemini4CacheWrites, Input: 4, Output: 20, CacheRead: .2, CacheWrite: 5},
+	{Model: "gemini-3.8-flash", ValidFrom: mustDate("2026-09-02T00:00:00Z"), Input: .75, Output: 3.75, CacheRead: .075},
+	{Model: "gemini-3.8-flash", ValidFrom: mustDate("2027-01-01T00:00:00Z"), Input: 1.5, Output: 7.5, CacheRead: .15},
 }
 
-func agHistoricalRate(modelName string, at time.Time) *agRate {
-	cards := agRateCards[canonicalModel(modelName)]
-	var result *agRate
-	for index := range cards {
-		if !at.Before(cards[index].From) {
-			card := cards[index]
-			result = &card
+var gemini4CacheWrites = mustDate("2027-01-12T00:00:00Z")
+
+// Claude models Antigravity serves, at Anthropic's own rates. Antigravity
+// reports no cache duration, so cache writes take the five-minute rate.
+var agClaudeModels = []string{"claude-opus-4-6", "claude-opus-5-5", "claude-sonnet-5-5", "claude-sonnet-4-6"}
+
+func claudeRows(models []string) []rateRow {
+	var out []rateRow
+	for _, row := range claudeRateCards {
+		if slices.Contains(models, row.Model) {
+			out = append(out, row)
 		}
 	}
-	return result
+	return out
+}
+
+// Model IDs a step reports that differ from the name its picker shows.
+var agServedAliases = map[string]string{"gemini-4-helium": "gemini-helium"}
+
+// agCanonical is the model key of a saved Antigravity step, for display,
+// rates and custom rates alike. Served IDs resolve here, not when parsing,
+// so rows saved with one resolve without being parsed again.
+func agCanonical(name string) string {
+	key := canonicalModel(strings.TrimSpace(name))
+	if alias, ok := agServedAliases[key]; ok {
+		return alias
+	}
+	return key
 }
 
 func priceAntigravity(r AntigravityRecord, at time.Time, overrides []DatedOverride) Price {
@@ -1319,18 +1338,17 @@ func priceAntigravity(r AntigravityRecord, at time.Time, overrides []DatedOverri
 	if how == mapUnpriced {
 		return unpriced("manual_unpriced", "已手動設為未定價")
 	}
-	var rate *agRate
-	manual := pickOverride(overrides, r.Model, taipeiDay(at), t.Input+t.Cached, canonicalModel)
+	// Unlike Claude's, this prompt size leaves out cache writes.
+	prompt := t.Input + t.Cached
+	var rate *rateRow
+	manual := pickOverride(overrides, r.Model, taipeiDay(at), prompt, agCanonical)
 	if manual != nil {
-		rate = &agRate{Input: manual.Input, Output: manual.Output, CacheRead: manual.CacheRead, CacheWrite: manual.CacheWrite}
+		rate = &rateRow{Input: manual.Input, Output: manual.Output, CacheRead: manual.CacheRead, CacheWrite: manual.CacheWrite}
 	} else {
-		rate = agHistoricalRate(canonical, at)
+		rate = antigravityRules.rate(canonical, at, prompt)
 	}
 	if rate == nil {
 		return unpriced("unverified_rate", "模型或使用日期尚無已核實費率")
-	}
-	if manual == nil && canonical == "gemini-3.1-pro" && t.Input+t.Cached > 200000 {
-		rate = &agRate{Input: 4, Output: 18, CacheRead: .4}
 	}
 	if manual == nil && t.CacheCreation > 0 && rate.CacheWrite == 0 {
 		return unpriced("cache_write_rate_missing", "快取寫入費率未確認")
@@ -1397,7 +1415,7 @@ func loadAntigravity(ctx context.Context, db *ledgerDB) ([]Entry, error) {
 		}
 		t := r.Totals
 		out = append(out, Entry{
-			ID: "antigravity:" + l.id, Session: r.Session, Timestamp: at, Model: canonicalModel(r.Model), Mode: model.ModeStandard,
+			ID: "antigravity:" + l.id, Session: r.Session, Timestamp: at, Model: agCanonical(r.Model), Mode: model.ModeStandard,
 			Precision: r.Precision, TokenSource: r.TokenSource,
 			Usage: model.TokenUsage{
 				Input: t.Input + t.Cached + t.CacheCreation, CachedInput: t.Cached, CacheWriteInput: t.CacheCreation,

@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"tokenusage/internal/fspath"
 	"tokenusage/internal/model"
 	"tokenusage/internal/store"
 )
@@ -62,7 +63,6 @@ type ScanResult struct {
 }
 
 type HomeDiscovery struct {
-	Home        string
 	StateDB     string
 	Sessions    []model.SessionInfo
 	Paths       []string
@@ -116,6 +116,7 @@ func (s *Scanner) Scan(ctx context.Context, homes []string, rebuild bool) (ScanR
 
 func (s *Scanner) scanPass(ctx context.Context, homes []string) (ScanResult, error) {
 	result := ScanResult{Homes: len(homes)}
+	var fileErr error
 	seenSessionHome := map[string]string{}
 	for _, rawHome := range homes {
 		if err := ctx.Err(); err != nil {
@@ -142,7 +143,7 @@ func (s *Scanner) scanPass(ctx context.Context, homes []string) (ScanResult, err
 
 		metadata := make(map[string]model.SessionInfo, len(discovery.Sessions))
 		for _, session := range discovery.Sessions {
-			if previous, ok := seenSessionHome[session.SessionID]; ok && !samePath(previous, home) {
+			if previous, ok := seenSessionHome[session.SessionID]; ok && !fspath.Same(previous, home) {
 				result.Warnings++
 				_ = s.Store.AddWarning(ctx, "shared_codex_home_history", session.SessionID,
 					fmt.Sprintf("同一 session 同時出現在 %s 和 %s；安裝前歷史無法可靠按電腦拆分，已按 session 去重", previous, home))
@@ -153,7 +154,7 @@ func (s *Scanner) scanPass(ctx context.Context, homes []string) (ScanResult, err
 				abs, pathErr := canonicalPath(session.RolloutPath)
 				if pathErr == nil {
 					session.RolloutPath = abs
-					metadata[pathKey(abs)] = session
+					metadata[fspath.Key(abs)] = session
 				}
 			}
 			if err := s.Store.UpsertSession(ctx, session); err != nil {
@@ -176,7 +177,7 @@ func (s *Scanner) scanPass(ctx context.Context, homes []string) (ScanResult, err
 			}
 			files++
 			result.Files++
-			fileResult, err := s.scanFile(ctx, home, path, metadata[pathKey(path)], info)
+			fileResult, err := s.scanFile(ctx, home, path, metadata[fspath.Key(path)], info)
 			result.Records += fileResult.Records
 			result.EventsInserted += fileResult.EventsInserted
 			result.Corrections += fileResult.Corrections
@@ -184,12 +185,16 @@ func (s *Scanner) scanPass(ctx context.Context, homes []string) (ScanResult, err
 			result.Warnings += fileResult.Warnings
 			if err != nil {
 				var changed *RebuildRequiredError
-				if errors.As(err, &changed) {
+				if errors.As(err, &changed) || ctx.Err() != nil {
 					return result, err
 				}
+				// The file rolled back alone; the files after it are still
+				// counted and the failure is reported once the pass ends.
 				result.Warnings++
 				_ = s.Store.AddWarning(ctx, "rollout_scan", path, err.Error())
-				return result, err
+				if fileErr == nil {
+					fileErr = err
+				}
 			}
 		}
 
@@ -197,7 +202,7 @@ func (s *Scanner) scanPass(ctx context.Context, homes []string) (ScanResult, err
 			return result, err
 		}
 	}
-	return result, nil
+	return result, fileErr
 }
 
 func (s *Scanner) Busy() bool { return s.busy.Load() }
@@ -233,6 +238,10 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 			return result, err
 		}
 	}
+	// A cursor that has read nothing has not yet settled whether its file is a
+	// fork. Older versions saved such cursors as non-forks before the owner's
+	// session_meta was complete, so it is inspected again like a new file.
+	unread := exists && cursor.Offset == 0 && cursor.ReplayOffset == 0
 	if exists {
 		if err := s.backfillRelationship(ctx, path, cursor); err != nil {
 			return result, err
@@ -243,12 +252,10 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 		if err := s.backfillPlans(ctx, path, cursor); err != nil {
 			return result, err
 		}
-		pendingForkReplay := cursor.ForkedFromID != "" && cursor.ReplayOffset == 0 && cursor.Offset == 0
 		// A compressed copy carries its own modification time but the same
 		// content, so only size and the prefix hash identify it.
 		sameTime := isCompressedRollout(info) || cursor.ModifiedNanos == info.ModTime().UnixNano()
-		if cursor.Offset >= info.Size() && cursor.Size == info.Size() &&
-			!pendingForkReplay && sameTime {
+		if cursor.Offset >= info.Size() && cursor.Size == info.Size() && sameTime {
 			found, err := s.backfillJSONLModes(ctx, home, path, &cursor)
 			if err != nil {
 				return result, err
@@ -281,11 +288,11 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 		case cursor.Offset > info.Size() || cursor.Size > info.Size():
 			return result, &RebuildRequiredError{Kind: "rollout_truncated", Path: path,
 				Detail: fmt.Sprintf("檔案從 %d 縮短到 %d", cursor.Size, info.Size())}
-		case cursor.Size == info.Size() && cursor.ModifiedNanos != 0 && !sameTime && !pendingForkReplay:
+		case cursor.Size == info.Size() && cursor.ModifiedNanos != 0 && !sameTime && !unread:
 			// Backup, sync and security tools sometimes rewrite only the
 			// timestamp. Accept that when the content still yields the exact
 			// counters already recorded; anything else stays a rebuild decision.
-			// A pending fork has counted nothing yet and is inspected again
+			// An unread file has counted nothing yet and is inspected again
 			// from the start below, so a new time alone needs no decision.
 			touched, verifyErr := metadataOnlyTouch(path, cursor)
 			if verifyErr != nil {
@@ -335,7 +342,7 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 		}
 		// A file cut short and then written past its old size passes the size
 		// and prefix checks, yet its old offset can fall inside a new line.
-		if !pendingForkReplay && cursor.Offset > 0 {
+		if cursor.Offset > 0 {
 			intact, checkErr := boundaryIntact(path, cursor)
 			if checkErr != nil {
 				return result, checkErr
@@ -345,47 +352,30 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 					Detail: fmt.Sprintf("已掃描位置 %d 之前的內容已變更（可能是檔案截斷後又寫入）", cursor.Offset)}
 			}
 		}
-		if pendingForkReplay {
-			inspection, inspectErr := s.inspectRollout(ctx, path)
-			if inspectErr != nil {
-				return result, inspectErr
-			}
-			if inspection.ReplayOffset > 0 {
-				cursor.Offset = inspection.ReplayOffset
-				cursor.ReplayOffset = inspection.persistedReplayOffset()
-				cursor.Cumulative = inspection.Baseline
-				cursor.ServiceTier, cursor.SettingsModel = inspection.settingsBefore(inspection.ReplayOffset)
-			} else {
-				cursor.Size = info.Size()
-				cursor.ModifiedNanos = info.ModTime().UnixNano()
-				cursor.PrefixHash, err = hashFilePrefix(path, minInt64(info.Size(), 4096))
-				if err != nil {
-					return result, err
-				}
-				if err := s.Store.PutCursor(ctx, cursor); err != nil {
-					return result, err
-				}
-				return result, s.Store.ClearResolvedFileWarnings(ctx, path)
-			}
-		}
 	}
-	if !exists {
-		cursor = store.FileCursor{
-			Path:        path,
-			CodexHome:   home,
-			SessionID:   meta.SessionID,
-			Model:       meta.Model,
-			ProjectPath: meta.ProjectPath,
-			Source:      firstNonEmpty(meta.Source, meta.ThreadSource),
-			AgentType:   meta.AgentType,
-		}
-		// A file read from the start records its turn plans as it goes.
-		if err := s.Store.MarkPlanFileChecked(ctx, path); err != nil {
-			return result, err
-		}
+	if !exists || unread {
 		inspection, inspectErr := s.inspectRollout(ctx, path)
 		if inspectErr != nil {
 			return result, inspectErr
+		}
+		if !exists {
+			if inspection.HeaderPending {
+				// Save nothing: the file is new again on the next scan.
+				return result, nil
+			}
+			cursor = store.FileCursor{
+				Path:        path,
+				CodexHome:   home,
+				SessionID:   meta.SessionID,
+				Model:       meta.Model,
+				ProjectPath: meta.ProjectPath,
+				Source:      firstNonEmpty(meta.Source, meta.ThreadSource),
+				AgentType:   meta.AgentType,
+			}
+			// A file read from the start records its turn plans as it goes.
+			if err := s.Store.MarkPlanFileChecked(ctx, path); err != nil {
+				return result, err
+			}
 		}
 		if inspection.OwnerID != "" {
 			cursor.SessionID = inspection.OwnerID
@@ -401,9 +391,10 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 			cursor.ReplayOffset = inspection.persistedReplayOffset()
 			cursor.Cumulative = inspection.Baseline
 			cursor.ServiceTier, cursor.SettingsModel = inspection.settingsBefore(inspection.ReplayOffset)
-		} else if inspection.ForkedFromID != "" {
+		} else if inspection.ForkedFromID != "" || inspection.HeaderPending {
 			// A fork is written in stages. Do not expose its copied parent
-			// prefix as child usage while the parent boundary is incomplete.
+			// prefix as child usage while the parent boundary, or the first
+			// line that says whether it is a fork, is incomplete.
 			cursor.Size = info.Size()
 			cursor.ModifiedNanos = info.ModTime().UnixNano()
 			cursor.PrefixHash, err = hashFilePrefix(path, minInt64(info.Size(), 4096))
@@ -413,7 +404,7 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 			if err := s.Store.PutCursor(ctx, cursor); err != nil {
 				return result, err
 			}
-			return result, nil
+			return result, s.Store.ClearResolvedFileWarnings(ctx, path)
 		}
 	}
 	if exists {
@@ -676,7 +667,7 @@ func (s *Scanner) processRecord(
 		cursor.AgentType = model.ClassifyAgent(cursor.Source, rawText(payload.Source),
 			payload.ThreadSource, meta.ThreadSource)
 		if existing, err := s.Store.Session(ctx, cursor.SessionID); err == nil &&
-			existing.CodexHome != "" && !samePath(existing.CodexHome, home) {
+			existing.CodexHome != "" && !fspath.Same(existing.CodexHome, home) {
 			if err := s.Store.AddWarning(ctx, "shared_codex_home_history", cursor.SessionID,
 				fmt.Sprintf("同一 session 同時出現在 %s 和 %s；安裝前歷史無法可靠按電腦拆分，已按 session 去重", existing.CodexHome, home)); err != nil {
 				return err
@@ -843,6 +834,9 @@ func (s *Scanner) processRecord(
 			corrected, err := s.Store.CorrectEventUsage(
 				ctx, cursor.LastEventID, cursor.SessionID, cursor.Segment, difference, scopeTurn,
 			)
+			if errors.Is(err, store.ErrCorrectionConflict) {
+				return &recordError{err}
+			}
 			if err != nil {
 				return err
 			}
@@ -1017,15 +1011,19 @@ func (s *Scanner) inheritSessionProgress(ctx context.Context, cursor *store.File
 		}
 		return nil
 	}
+	// The file's last event stays in the segment it was counted in; a later
+	// correction anchors there only while the cursor does too.
 	if usage.Equal(cursor.Cumulative) {
 		if segment > cursor.Segment {
 			cursor.Segment = segment
+			cursor.LastEventID = ""
 		}
 		return nil
 	}
 	if usage.Total >= cursor.Cumulative.Total {
 		cursor.Cumulative = usage
 		cursor.Segment = segment
+		cursor.LastEventID = ""
 		cursor.InheritedBaseline = true
 	}
 	return nil
@@ -1038,6 +1036,9 @@ type rolloutInspection struct {
 	ReplayOffset int64
 	Baseline     model.TokenUsage
 	Implicit     bool
+	// HeaderPending means not even the first line, the owner's session_meta,
+	// is complete yet, so whether the file is a fork is still unknown.
+	HeaderPending bool
 
 	implicitCandidate bool
 	implicitOffset    int64
@@ -1092,9 +1093,11 @@ func (s *Scanner) inspectRollout(ctx context.Context, path string) (rolloutInspe
 			return out, readErr
 		}
 		if consumed == 0 && errors.Is(readErr, io.EOF) {
+			out.HeaderPending = offset == 0
 			return out.finalize(), nil
 		}
 		if !complete {
+			out.HeaderPending = offset == 0
 			return out, nil
 		}
 		recordStart := offset
@@ -1303,7 +1306,7 @@ func countersUnchanged(path string, cursor store.FileCursor) (bool, error) {
 			if json.Unmarshal(line, &env) == nil && env.Type == "event_msg" &&
 				json.Unmarshal(env.Payload, &event) == nil && event.Type == "token_count" &&
 				len(event.Info) > 0 && string(event.Info) != "null" && json.Unmarshal(event.Info, &info) == nil &&
-				info.Total.Total != nil {
+				info.Total.Total != nil && !info.Total.usage().IsZero() {
 				last = info.Total.withMissingSubsets(last)
 			}
 		}
@@ -1317,6 +1320,11 @@ func countersUnchanged(path string, cursor store.FileCursor) (bool, error) {
 	// The recorded offset must still end a line of the rewritten file.
 	if read != cursor.Offset || (read > 0 && !endsLine(path, read)) {
 		return false, nil
+	}
+	if cursor.InheritedBaseline {
+		// The counter came from the session's other files. This file's own
+		// counters, if any, were read as replays at or below it.
+		return last.Total <= cursor.Cumulative.Total, nil
 	}
 	return last.Equal(cursor.Cumulative), nil
 }
@@ -1418,10 +1426,9 @@ func minInt64(left, right int64) int64 {
 }
 
 func DiscoverHome(ctx context.Context, home string) HomeDiscovery {
-	out := HomeDiscovery{Home: home}
+	var out HomeDiscovery
 	if canonical, err := canonicalPath(home); err == nil {
 		home = canonical
-		out.Home = canonical
 	}
 	directoryPaths := walkRollouts(home)
 	out.StateDB = store.FindLatestStateDB(home)
@@ -1445,7 +1452,7 @@ func DiscoverHome(ctx context.Context, home string) HomeDiscovery {
 					continue
 				}
 				sessions[index].RolloutPath = resolved
-				key := pathKey(resolved)
+				key := fspath.Key(resolved)
 				if !seen[key] {
 					seen[key] = true
 					out.Paths = append(out.Paths, resolved)
@@ -1453,7 +1460,7 @@ func DiscoverHome(ctx context.Context, home string) HomeDiscovery {
 			}
 			out.Sessions = sessions
 			for _, candidate := range directoryPaths {
-				key := pathKey(candidate)
+				key := fspath.Key(candidate)
 				if !seen[key] {
 					seen[key] = true
 					out.Paths = append(out.Paths, candidate)
@@ -1485,7 +1492,7 @@ func rolloutName(path string) string {
 }
 
 func resolveStateRollout(ctx context.Context, home string, session model.SessionInfo, byName map[string][]string) string {
-	path := stripExtendedPath(session.RolloutPath)
+	path := fspath.StripExtended(session.RolloutPath)
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(home, path)
 	}
@@ -1504,7 +1511,7 @@ func resolveStateRollout(ctx context.Context, home string, session model.Session
 		if rolloutOwner(ctx, candidate) != session.SessionID {
 			continue
 		}
-		if matched != "" && !samePath(matched, candidate) {
+		if matched != "" && !fspath.Same(matched, candidate) {
 			return ""
 		}
 		matched = candidate
@@ -1764,16 +1771,8 @@ func shortHash(value string) string {
 	return hex.EncodeToString(sum[:6])
 }
 
-func pathKey(path string) string {
-	clean := filepath.Clean(stripExtendedPath(path))
-	if os.PathSeparator == '\\' {
-		return strings.ToLower(clean)
-	}
-	return clean
-}
-
 func canonicalPath(path string) (string, error) {
-	clean := filepath.Clean(stripExtendedPath(strings.TrimSpace(path)))
+	clean := filepath.Clean(fspath.StripExtended(strings.TrimSpace(path)))
 	if clean == "." && strings.TrimSpace(path) == "" {
 		return "", errors.New("empty path")
 	}
@@ -1783,19 +1782,6 @@ func canonicalPath(path string) (string, error) {
 	}
 	return filepath.Clean(abs), nil
 }
-
-func stripExtendedPath(path string) string {
-	lower := strings.ToLower(path)
-	if strings.HasPrefix(lower, `\\?\unc\`) {
-		return `\\` + path[len(`\\?\UNC\`):]
-	}
-	if strings.HasPrefix(lower, `\\?\`) {
-		return path[len(`\\?\`):]
-	}
-	return path
-}
-
-func samePath(a, b string) bool { return pathKey(a) == pathKey(b) }
 
 func firstNonEmpty(values ...string) string {
 	for _, value := range values {

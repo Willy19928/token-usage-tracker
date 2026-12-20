@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"tokenusage/internal/model"
 	"tokenusage/internal/pricing"
@@ -107,7 +108,7 @@ func TestThreadSettingsServiceTierSetsTurnMode(t *testing.T) {
 					t.Fatalf("turn %s mode=%+v want %s", turn, got, mode)
 				}
 			}
-			builder, err := pricing.NewBuilderForBasis(nil, pricing.FastWeightedBasis)
+			builder, err := pricing.NewBuilderForBasis(nil, pricing.FastWeightedBasis, time.Local)
 			if err != nil {
 				t.Fatal(err)
 			}

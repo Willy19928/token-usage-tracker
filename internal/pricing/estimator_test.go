@@ -65,7 +65,7 @@ func TestGPT6SolAndLunaCategoryEstimates(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			for _, basis := range []string{Basis, FastWeightedBasis} {
-				b, err := NewBuilderForBasis(nil, basis)
+				b, err := NewBuilderForBasis(nil, basis, time.Local)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -235,6 +235,7 @@ func TestFillDailyIncludesZeroDaysAndHonorsExclusiveUntil(t *testing.T) {
 		time.Date(2026, 7, 29, 16, 0, 0, 0, time.UTC),
 		time.Date(2026, 8, 1, 16, 0, 0, 0, time.UTC),
 		time.Time{},
+		time.Local,
 	)
 	if err != nil {
 		t.Fatal(err)

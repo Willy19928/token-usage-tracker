@@ -9,6 +9,8 @@ import (
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
+
+	"tokenusage/internal/fspath"
 )
 
 // Codex later replaces old rollouts with a zstd-compressed copy named
@@ -124,7 +126,7 @@ var compressedSizes sync.Map
 // compressedContentSize returns the decompressed size of a zstd file. Compressed
 // rollouts never change, so the result is cached per file version.
 func compressedContentSize(path string, info os.FileInfo) (int64, error) {
-	key := compressedSizeKey{pathKey(path), info.Size(), info.ModTime().UnixNano()}
+	key := compressedSizeKey{fspath.Key(path), info.Size(), info.ModTime().UnixNano()}
 	if cached, ok := compressedSizes.Load(key); ok {
 		return cached.(int64), nil
 	}

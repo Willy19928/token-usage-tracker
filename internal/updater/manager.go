@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"tokenusage/internal/fspath"
 )
 
 type Status struct {
@@ -128,25 +130,55 @@ func (m *Manager) Status() Status {
 	defer m.mu.Unlock()
 	s := m.status
 	var result Result
-	if data, err := os.ReadFile(ResultPath(m.stateDir)); err == nil && json.Unmarshal(data, &result) == nil {
-		if result.Target != "" {
+	if data, err := os.ReadFile(ResultPath(m.stateDir)); err == nil && json.Unmarshal(data, &result) == nil && result.Target != "" {
+		if m.current(result) {
 			s.Phase, s.Target = result.Phase, result.Target
 			if result.Error != "" {
 				s.Error = result.Error
 			}
-			if busy(s.Phase) && !processAlive(result.PID) {
+			if busy(s.Phase) && (!processAlive(result.PID) || abandoned(result)) {
 				s.Phase = "failed"
 				s.Error = "更新中斷；請先確認目前執行的版本再重試。"
 			}
+		} else {
+			// This process may have shown that result before it went stale.
+			s.Phase = "idle"
 		}
 	}
 	m.status.Phase = s.Phase
 	return s
 }
 func busy(phase string) bool { return phase == "downloading" || phase == "installing" }
-func (m *Manager) SetAutoCheck(enabled bool) error {
-	return m.SetPreferences(&enabled, nil)
+
+// current reports whether a saved result still describes this program. The
+// file outlives the attempt that wrote it, so once a manual install or a
+// newer release has moved past its target it would otherwise keep showing
+// an old failure, or an old "updated", in place of what is available now.
+func (m *Manager) current(r Result) bool {
+	switch {
+	case Newer(m.version, r.Target):
+		return false
+	case busy(r.Phase):
+		// The restarted new version runs while its helper still checks it.
+		return true
+	case r.Phase == "updated":
+		return !Newer(r.Target, m.version)
+	default:
+		// A failure matters while its target is still the release to install.
+		return Newer(r.Target, m.version) && !Newer(m.status.Latest, r.Target)
+	}
 }
+
+// helperStartTimeout bounds the hand-off from this server to the update
+// helper, which records "installing" under its own PID as soon as it starts.
+const helperStartTimeout = 2 * time.Minute
+
+// abandoned reports a hand-off the helper never took over: the result still
+// carries this server's PID long after it started the helper.
+func abandoned(r Result) bool {
+	return r.Phase == "installing" && r.PID == os.Getpid() && time.Since(r.Updated) > helperStartTimeout
+}
+
 func (m *Manager) Check(ctx context.Context) error {
 	m.Status()
 	m.mu.Lock()
@@ -234,7 +266,7 @@ func (m *Manager) Install(version string) error {
 func (m *Manager) prepare(ctx context.Context, r Release) error {
 	m.mu.Lock()
 	downloadDir := m.status.DownloadDir
-	temporary := samePath(downloadDir, m.status.DefaultDownloadDir)
+	temporary := downloadDir != "" && fspath.Same(downloadDir, m.status.DefaultDownloadDir)
 	m.mu.Unlock()
 	if err := ensureDownloadDirectory(downloadDir); err != nil {
 		return err

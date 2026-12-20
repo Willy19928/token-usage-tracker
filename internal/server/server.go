@@ -101,6 +101,12 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 		w.Header().Set("Content-Security-Policy",
 			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+		// Checked before routing so no page, API or health response is readable
+		// through a DNS-rebound name.
+		if !loopbackHost(r.Host) {
+			http.Error(w, "只接受 127.0.0.1 或 localhost 位址 / Only 127.0.0.1 or localhost is accepted", http.StatusMisdirectedRequest)
+			return
+		}
 		isLocalMutation := strings.HasPrefix(r.URL.Path, "/api/") && r.Method != http.MethodGet
 		if isLocalMutation && !safeOrigin(r) {
 			http.Error(w, "拒絕非本機來源", http.StatusForbidden)
@@ -166,8 +172,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	encoded, _ := json.Marshal(overrides)
 	homes, _ := s.Homes()
 	// Clients refresh on any revision change, including ledger imports.
-	if combined, err := s.combinedRevision(r.Context(), selection{codex: true, ledgers: s.Ledgers}); err == nil {
-		status.DataRevision = combined
+	combined, err := s.combinedRevision(r.Context(), selection{codex: true, ledgers: s.Ledgers})
+	if err != nil {
+		writeError(w, err)
+		return
 	}
 	scanning := s.scanning.Load() || s.Scanner.Busy()
 	for _, p := range s.Ledgers {
@@ -178,7 +186,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"pricing_revision": fmt.Sprintf("%x", sha256.Sum256(encoded)),
 		"url":              s.URL(),
 		"scanning":         scanning,
-		"status":           status,
+		"status": struct {
+			store.Status
+			DataRevision string `json:"data_revision"`
+		}{status, combined},
 		"configured_homes": homes,
 		"ledgers":          s.ledgerStatuses(r.Context()),
 		"privacy": map[string]any{
@@ -405,7 +416,7 @@ func (s *Server) handleCostEstimate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if sel.codex {
-		if err := s.forEachPricingEvent(r.Context(), filter, builder.Add); err != nil {
+		if err := s.Store.WalkPricingAggregates(r.Context(), filter, builder.Add); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -689,7 +700,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	}
 	forEach := func(fn func(model.UsageEvent) error) error {
 		if sel.codex {
-			if err := s.forEachEvent(r.Context(), filter, fn); err != nil {
+			if err := s.Store.WalkEvents(r.Context(), filter, fn); err != nil {
 				return err
 			}
 		}
@@ -722,17 +733,17 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		})
 		err = forEach(func(event model.UsageEvent) error {
 			return writer.Write([]string{
-				formatTime(event.Timestamp), csvText(event.MachineID), csvText(event.SessionID),
-				csvText(event.TurnID), csvText(event.Model),
-				csvText(event.Source), csvText(event.AgentType), csvText(event.ProjectPath), csvText(event.ThreadTitle),
+				formatTime(event.Timestamp), CSVText(event.MachineID), CSVText(event.SessionID),
+				CSVText(event.TurnID), CSVText(event.Model),
+				CSVText(event.Source), CSVText(event.AgentType), CSVText(event.ProjectPath), CSVText(event.ThreadTitle),
 				strconv.FormatInt(event.Usage.Input, 10),
 				strconv.FormatInt(event.Usage.CachedInput, 10),
 				strconv.FormatInt(event.Usage.CacheWriteInput, 10),
 				strconv.FormatInt(event.Usage.Output, 10),
 				strconv.FormatInt(event.Usage.ReasoningOutput, 10),
 				strconv.FormatInt(event.Usage.Total, 10),
-				csvText(event.Provenance), csvText(event.Confidence), csvText(event.CodexHome),
-				csvText(event.ServiceMode.ServiceMode), csvText(event.ServiceTier), csvText(event.ModeSource), strconv.FormatBool(event.ModeAssumed),
+				CSVText(event.Provenance), CSVText(event.Confidence), CSVText(event.CodexHome),
+				CSVText(event.ServiceMode.ServiceMode), CSVText(event.ServiceTier), CSVText(event.ModeSource), strconv.FormatBool(event.ModeAssumed),
 			})
 		})
 		writer.Flush()
@@ -766,14 +777,6 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) forEachEvent(ctx context.Context, filter model.Filter, fn func(model.UsageEvent) error) error {
-	return s.Store.WalkEvents(ctx, filter, fn)
-}
-
-func (s *Server) forEachPricingEvent(ctx context.Context, filter model.Filter, fn func(model.UsageEvent) error) error {
-	return s.Store.WalkPricingAggregates(ctx, filter, fn)
-}
-
 func compactText(value string, limit int) string {
 	if limit <= 0 {
 		return ""
@@ -796,7 +799,6 @@ func ensureJSONEOF(decoder *json.Decoder) error {
 	return nil
 }
 
-func parseFilter(query url.Values) (model.Filter, error) { return parseFilterIn(query, time.Local) }
 func parseFilterIn(query url.Values, loc *time.Location) (model.Filter, error) {
 	var filter model.Filter
 	var err error
@@ -885,12 +887,10 @@ func isDateOnly(value string) bool {
 	return err == nil
 }
 
-func ParseSince(value string) (time.Time, error) { return parseSince(value) }
 func ParseSinceInLocation(value string, loc *time.Location) (time.Time, error) {
 	return parseSinceIn(value, loc)
 }
 
-func parseSince(value string) (time.Time, error) { return parseSinceIn(value, time.Local) }
 func parseSinceIn(value string, loc *time.Location) (time.Time, error) {
 	now := time.Now().In(loc)
 	switch strings.ToLower(value) {
@@ -920,9 +920,6 @@ func parseSinceIn(value string, loc *time.Location) (time.Time, error) {
 	return parseAbsoluteTimeIn(value, loc)
 }
 
-func parseAbsoluteTime(value string) (time.Time, error) {
-	return parseAbsoluteTimeIn(value, time.Local)
-}
 func parseAbsoluteTimeIn(value string, loc *time.Location) (time.Time, error) {
 	// datetime-local values have no offset: interpret them in the ledger's
 	// accounting timezone, never in the remote browser's timezone.
@@ -966,11 +963,25 @@ func safeOrigin(r *http.Request) bool {
 		(parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return false
 	}
-	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
-	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+	if !loopbackHost(parsed.Host) {
 		return false
 	}
 	return strings.EqualFold(parsed.Host, r.Host)
+}
+
+// loopbackHost reports whether a Host header or origin host names this
+// machine's loopback interface by literal address or localhost, with or
+// without a port. Any other name may have been rebound to 127.0.0.1 by a
+// page on that site, which then counts as same-origin in the browser.
+func loopbackHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	} else {
+		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
 func methodNotAllowed(w http.ResponseWriter, methods ...string) {
@@ -1009,7 +1020,8 @@ func formatTime(value time.Time) string {
 	return value.Format(time.RFC3339Nano)
 }
 
-func csvText(value string) string {
+// CSVText keeps a spreadsheet from reading a text cell as a formula.
+func CSVText(value string) string {
 	if value == "" {
 		return ""
 	}

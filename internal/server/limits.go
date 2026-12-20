@@ -563,7 +563,7 @@ func (s *Server) limitUsageRevision(ctx context.Context, provider string, overri
 			accounts = s.Limits.Store.AccountLogRevision()
 		}
 	}
-	return fmt.Sprintf("%s:%d:%d:%x", provider, revision, accounts, sha256.Sum256(prices)), true
+	return fmt.Sprintf("%s:%s:%d:%x", provider, revision, accounts, sha256.Sum256(prices)), true
 }
 
 // limitUsage totals the provider's usage within a window, for Codex and
@@ -595,7 +595,7 @@ func (s *Server) limitUsage(ctx context.Context, provider, account string, since
 		for _, span := range ranges {
 			filter := model.Filter{Since: span.Since, Until: span.Until, Billing: "subscription"}
 			summary, err := s.Store.Summary(ctx, filter)
-			if err != nil || s.forEachPricingEvent(ctx, filter, builder.Add) != nil {
+			if err != nil || s.Store.WalkPricingAggregates(ctx, filter, builder.Add) != nil {
 				return 0, pricing.Estimate{}, false
 			}
 			total += summary.GrandTotal

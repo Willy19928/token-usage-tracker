@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/url"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"tokenusage/internal/ledger"
@@ -59,20 +61,31 @@ func (s *Server) ledgerPrice(builder *pricing.Builder, p *ledger.Provider, entri
 	return nil
 }
 
-// combinedRevision changes whenever any selected source changes.
-func (s *Server) combinedRevision(ctx context.Context, sel selection) (uint64, error) {
-	var revision uint64
+// combinedRevision changes whenever any selected source changes. It lists each
+// source's own revision instead of packing them into one number: the browser
+// compares it as a string, and a packed number would pass 2^53, where
+// JavaScript can no longer tell a single new import apart.
+func (s *Server) combinedRevision(ctx context.Context, sel selection) (string, error) {
+	var revisions []uint64
 	if sel.codex {
 		value, err := s.Store.DataRevision(ctx)
 		if err != nil {
-			return 0, err
+			return "", err
 		}
-		revision = value
+		revisions = append(revisions, value)
 	}
 	for _, p := range sel.ledgers {
-		revision = revision*1_000_003 + p.Revision()
+		revisions = append(revisions, p.Revision())
 	}
-	return revision, nil
+	return formatRevision(revisions...), nil
+}
+
+func formatRevision(revisions ...uint64) string {
+	parts := make([]string, len(revisions))
+	for i, value := range revisions {
+		parts[i] = strconv.FormatUint(value, 10)
+	}
+	return strings.Join(parts, ".")
 }
 
 func mergeSummary(a, b model.Summary) model.Summary {
