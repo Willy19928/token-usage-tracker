@@ -3,6 +3,7 @@ package usage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -197,6 +198,67 @@ func TestResponseCompactionBeforeTurnContextIsMatched(t *testing.T) {
 			if err != nil || u.Total != 40 {
 				t.Fatalf("%+v %v", u, err)
 			}
+		})
+	}
+}
+
+// A file whose bytes changed within the part already read is accepted only
+// while it still yields what the ledger counted from it: its counters and its
+// request records. A rewritten request record needs a rebuild decision.
+func TestRewrittenRequestRecordNeedsRebuild(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		provider, request bool
+		grow              bool
+	}{
+		{"provider rewritten", true, false, true},
+		{"request rewritten and grown", true, true, true},
+		{"request rewritten in place", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st, home, path := accountingFixture(t)
+			meta := `{"type":"session_meta","payload":{"id":"scope-test","model_provider":"openai"}}` + "\n"
+			first := responseN("scope-test", "one", "first", 10, 10)
+			appendAccounting(t, path, meta+accountingTurn("one")+first+
+				`{"type":"response_item","payload":{"type":"message","text":"`+strings.Repeat("x", 8192)+`"}}`+"\n")
+			scanResponses(t, st, home)
+			accountingTotal(t, st, 10)
+			content, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := string(content)
+			if tc.provider {
+				text = strings.Replace(text, `"openai"`, `"relay1"`, 1)
+			}
+			if tc.request {
+				text = strings.Replace(text, first, responseN("scope-test", "one", "first", 11, 11), 1)
+			}
+			if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.grow {
+				appendAccounting(t, path, responseN("scope-test", "one", "second", 5, 15))
+			} else {
+				later := time.Now().Add(time.Hour)
+				if err := os.Chtimes(path, later, later); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err = (&Scanner{Store: st}).Scan(ctx, []string{home}, false)
+			var rebuild *RebuildRequiredError
+			if !tc.request {
+				if err != nil {
+					t.Fatal(err)
+				}
+				accountingTotal(t, st, 15)
+				return
+			}
+			if !errors.As(err, &rebuild) || rebuild.Kind != "rollout_rewritten" {
+				t.Fatalf("rewritten request accepted: %v", err)
+			}
+			accountingTotal(t, st, 10)
 		})
 	}
 }

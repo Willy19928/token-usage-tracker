@@ -2,6 +2,11 @@ package ledger
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/binary"
+	"errors"
+	"hash"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -44,18 +49,26 @@ type Entry struct {
 type ScanInfo map[string]any
 
 type Provider struct {
-	Name   string
-	Label  string
-	ledger *ledgerDB
-	scan   func(ctx context.Context) error
-	load   func(ctx context.Context) ([]Entry, error)
+	Name  string
+	Label string
+	// ScanInterval is the time between background scans, from which a scan
+	// reports when the next one runs. Set it before the first scan.
+	ScanInterval time.Duration
+	ledger       *ledgerDB
+	scan         func(ctx context.Context) error
+	load         func(ctx context.Context) ([]Entry, error)
 	// rules names and prices the built-in models, notes are the pricing
 	// dialog's notes, and separate1h prices one-hour cache writes apart.
 	rules      modelRules
 	notes      []string
 	separate1h bool
 
-	scanMu   sync.Mutex
+	scanMu sync.Mutex
+	// loadMu orders reloads, so an older view never replaces a newer one;
+	// digest is what the current view was loaded from.
+	loadMu   sync.Mutex
+	digest   [sha256.Size]byte
+	loaded   bool
 	mu       sync.RWMutex
 	entries  []Entry
 	revision atomic.Uint64
@@ -84,7 +97,23 @@ func (p *Provider) Entries() []Entry {
 }
 
 // Reload rebuilds the in-memory view (including prices) from the ledger.
-func (p *Provider) Reload(ctx context.Context) error {
+func (p *Provider) Reload(ctx context.Context) error { return p.reload(ctx, true) }
+
+// reload rebuilds the view when the ledger differs from what it was loaded
+// from, or always when forced. Only a rebuilt view changes the revision, so
+// clients keep their caches across scans that import nothing.
+func (p *Provider) reload(ctx context.Context, force bool) error {
+	p.loadMu.Lock()
+	defer p.loadMu.Unlock()
+	// The digest is taken first: a write landing during the load is seen as
+	// a change by the next scan.
+	digest, err := p.ledger.contentDigest(ctx)
+	if err != nil {
+		return err
+	}
+	if !force && p.loaded && digest == p.digest {
+		return nil
+	}
 	entries, err := p.load(ctx)
 	if err != nil {
 		return err
@@ -92,11 +121,13 @@ func (p *Provider) Reload(ctx context.Context) error {
 	p.mu.Lock()
 	p.entries = entries
 	p.mu.Unlock()
+	p.digest, p.loaded = digest, true
 	p.revision.Add(1)
 	return nil
 }
 
-// Scan imports new local usage, then reloads. Concurrent calls collapse.
+// Scan imports new local usage, then reloads if the ledger changed.
+// Concurrent calls collapse.
 func (p *Provider) Scan(ctx context.Context) error {
 	if !p.scanMu.TryLock() {
 		return nil
@@ -110,10 +141,53 @@ func (p *Provider) Scan(ctx context.Context) error {
 	} else {
 		p.lastErr.Store("")
 	}
-	if reloadErr := p.Reload(ctx); err == nil {
+	if reloadErr := p.reload(ctx, false); err == nil {
 		err = reloadErr
 	}
 	return err
+}
+
+// contentDigest fingerprints everything a load reads: the saved records in
+// the order they were recorded, and the custom rates.
+func (l *ledgerDB) contentDigest(ctx context.Context) ([sha256.Size]byte, error) {
+	var sum [sha256.Size]byte
+	h := sha256.New()
+	rows, err := l.db.QueryContext(ctx, `SELECT id,payload FROM records ORDER BY rowid`)
+	if err != nil {
+		return sum, err
+	}
+	for rows.Next() {
+		var id, payload []byte
+		if err := rows.Scan(&id, &payload); err != nil {
+			rows.Close()
+			return sum, err
+		}
+		writeField(h, id)
+		writeField(h, payload)
+	}
+	if err := rows.Close(); err != nil {
+		return sum, err
+	}
+	if err := rows.Err(); err != nil {
+		return sum, err
+	}
+	var overrides []byte
+	err = l.db.QueryRowContext(ctx, `SELECT payload FROM state WHERE id='pricing-overrides'`).Scan(&overrides)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return sum, err
+	}
+	writeField(h, overrides)
+	h.Sum(sum[:0])
+	return sum, nil
+}
+
+// writeField adds a length-prefixed value, so adjacent values cannot run
+// together.
+func writeField(h hash.Hash, value []byte) {
+	var size [8]byte
+	binary.LittleEndian.PutUint64(size[:], uint64(len(value)))
+	h.Write(size[:])
+	h.Write(value)
 }
 
 func (p *Provider) ScanInfo(ctx context.Context) ScanInfo {

@@ -1,6 +1,7 @@
 package limits
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -180,7 +181,7 @@ func TestCodexCollectorAttributesAccountsFromTrackingStart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		usage[account] = ranges
+		usage[account] = timeRanges(ranges)
 	}
 	minute := func(offset time.Duration) TimeRange {
 		return TimeRange{Since: start.Add(offset), Until: start.Add(offset + time.Minute)}
@@ -880,7 +881,8 @@ func TestAntigravityCollectorRetiresRegroupedBuckets(t *testing.T) {
 
 // Each language server keeps its own copy of the summary: the freshest
 // reading of each bucket wins, servers signed in elsewhere are left out, and a
-// bucket that does not apply for now is not read as used up.
+// bucket that does not apply for now is not read as used up, nor does it hide
+// another server's reading of the bucket.
 func TestAntigravityCollectorTakesFreshestServer(t *testing.T) {
 	st := openTestStore(t)
 	gemini := t.TempDir()
@@ -936,9 +938,10 @@ func TestAntigravityCollectorTakesFreshestServer(t *testing.T) {
 	for _, w := range latest {
 		got[w.Key] = w
 	}
-	// The disabled 5-hour bucket keeps that reading rather than reading full.
+	// The disabled copy of the 5-hour bucket reads nothing: the other server's
+	// reading of it wins rather than the bucket reading full.
 	if len(latest) != 2 || got["3p-weekly"].LastPercent != 100 || !got["3p-weekly"].ResetsAt.Equal(time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)) ||
-		got["3p-5h"].LastPercent != 60 {
+		got["3p-5h"].LastPercent != 70 {
 		t.Fatalf("latest = %+v", latest)
 	}
 }
@@ -1015,4 +1018,166 @@ func TestRetiredLimitPastItsResetEndsOnItsOwn(t *testing.T) {
 	if err != nil || len(latest) != 0 {
 		t.Fatalf("latest = %+v, %v; want the limit retired", latest, err)
 	}
+}
+
+// A disabled bucket reads nothing: whichever server's copy comes first, a
+// server that still reads the bucket wins over it.
+func TestAntigravityDisabledBucketDoesNotHideAReading(t *testing.T) {
+	used := 0.6
+	reading := antigravityBucket{BucketID: "3p-5h", Window: "5h", RemainingFraction: &used, ResetTime: "2026-11-08T14:00:00Z"}
+	for _, disabled := range []antigravityBucket{
+		{BucketID: "3p-5h", Window: "5h", Disabled: true},
+		{BucketID: "3p-5h", Window: "5h", Disabled: true, ResetTime: "2026-11-08T14:00:00Z"},
+		{BucketID: "3p-5h", Window: "5h", Disabled: true, ResetTime: "2026-11-15T00:00:00Z"},
+	} {
+		if !reading.fresher(disabled) || disabled.fresher(reading) {
+			t.Errorf("disabled %+v won over a reading", disabled)
+		}
+	}
+}
+
+// A 401 that a refresh cannot cure ends the pass: the usage endpoint is not
+// asked without a login.
+func TestClaudeCollectorStopsWhenTheRefreshFails(t *testing.T) {
+	st := openTestStore(t)
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 8, 6, 0, 0, 0, time.UTC)
+	data, _ := json.Marshal(map[string]any{"claudeAiOauth": map[string]any{
+		"accessToken": "revoked", "refreshToken": "r1", "expiresAt": now.Add(6 * time.Hour).UnixMilli(),
+	}})
+	if err := os.WriteFile(filepath.Join(dir, ".credentials.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The state file names the account, so only the login is missing.
+	state := `{"oauthAccount":{"accountUuid":"u1","organizationUuid":"o1","organizationType":"claude_pro"}}`
+	if err := os.WriteFile(filepath.Join(dir, ".claude.json"), []byte(state), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	usageCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+		case "/usage":
+			usageCalls++
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		case "/profile":
+			http.Error(w, "revoked", http.StatusUnauthorized)
+		}
+	}))
+	defer server.Close()
+	collector := &ClaudeCollector{Store: st, ConfigDir: dir, Now: func() time.Time { return now },
+		UsageURL: server.URL + "/usage", TokenURL: server.URL + "/token", Profile: server.URL + "/profile"}
+	err := collector.Collect(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "invalid_grant") || usageCalls != 0 {
+		t.Fatalf("err = %v, usage calls = %d; want the refresh error before any usage request", err, usageCalls)
+	}
+}
+
+// Before 1.1.20 an Antigravity window ended at its last reading whenever its
+// bucket was missing from one summary. Opening the store once reopens such a
+// window when the bucket was read again after that end; a bucket never read
+// again is gone and keeps its end, as do Claude's early resets.
+func TestOpenReopensWindowsOfBucketsStillReported(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ctx := context.Background()
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	week := start.Add(7 * 24 * time.Hour)
+	observe := func(provider, key string, minutes int, percent float64, resets, at time.Time) {
+		t.Helper()
+		if err := st.Observe(ctx, Observation{Provider: provider, Account: "a", Key: key, WindowMinutes: minutes,
+			UsedPercent: percent, ResetsAt: resets, ObservedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Both buckets go missing an hour in, while their windows still run.
+	observe(Antigravity, "3p-weekly", 10080, 100, week, start.Add(time.Hour))
+	observe(Antigravity, "old-weekly", 10080, 30, week, start.Add(time.Hour))
+	if err := st.retireLimits(ctx, Antigravity, "a", map[string]bool{}, start.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	// Only one is read again, in its next window.
+	observe(Antigravity, "3p-weekly", 10080, 5, week.Add(7*24*time.Hour), week.Add(time.Hour))
+	// A Claude window that reset early, then read again.
+	observe(Claude, "seven_day", 10080, 50, week, start.Add(time.Hour))
+	observe(Claude, "seven_day", 10080, 0, week, start.Add(2*time.Hour))
+	observe(Claude, "seven_day", 10080, 3, week, start.Add(3*time.Hour))
+	ended := func() map[string]int64 {
+		t.Helper()
+		rows, err := st.db.QueryContext(ctx, `SELECT provider,limit_key,ended_at FROM windows WHERE resets_at=?`, week.Unix())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		out := map[string]int64{}
+		for rows.Next() {
+			var provider, key string
+			var at int64
+			if err := rows.Scan(&provider, &key, &at); err != nil {
+				t.Fatal(err)
+			}
+			out[provider+"|"+key] = max(out[provider+"|"+key], at)
+		}
+		return out
+	}
+	if got := ended(); got[Antigravity+"|3p-weekly"] == 0 || got[Antigravity+"|old-weekly"] == 0 || got[Claude+"|seven_day"] == 0 {
+		t.Fatalf("ended before upgrade = %v", got)
+	}
+	// The store above was opened after the repair; make it one from before.
+	if _, err := st.db.ExecContext(ctx, `DELETE FROM meta WHERE key=?`, reportedWindowsReopened); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if st, err = Open(dir); err != nil {
+		t.Fatal(err)
+	}
+	got := ended()
+	if got[Antigravity+"|3p-weekly"] != 0 || got[Antigravity+"|old-weekly"] != start.Add(time.Hour).Unix() ||
+		got[Claude+"|seven_day"] != start.Add(2*time.Hour).Unix() {
+		t.Fatalf("ended after upgrade = %v; want only the bucket read again reopened", got)
+	}
+	// The repair runs once: a window ended from here on keeps its end.
+	if _, err := st.db.ExecContext(ctx, `UPDATE windows SET ended_at=last_seen WHERE provider=? AND limit_key=? AND resets_at=?`,
+		Antigravity, "3p-weekly", week.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if st, err = Open(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got := ended(); got[Antigravity+"|3p-weekly"] == 0 {
+		t.Fatalf("ended after reopening = %v; want the repair to run once", got)
+	}
+}
+
+// A turn record longer than the read buffer, such as a turn_context carrying
+// long instructions, still marks its turn: its later fragments do not undo
+// what its start said.
+func TestReadRecordKeepsLongTurnLines(t *testing.T) {
+	turn := `{"timestamp":"2026-11-08T06:00:00Z","type":"turn_context","payload":{"turn_id":"t1","instructions":"` +
+		strings.Repeat("x", 600<<10) + `"}}` + "\n"
+	other := `{"timestamp":"2026-11-08T06:00:01Z","type":"response_item","payload":{}}` + "\n"
+	reader := bufio.NewReaderSize(strings.NewReader(turn+other), 256<<10)
+	line, consumed, complete, err := readRecord(reader)
+	if err != nil || !complete || string(line) != turn || consumed != int64(len(turn)) {
+		t.Fatalf("turn line: %d bytes kept, consumed %d, complete %v, %v", len(line), consumed, complete, err)
+	}
+	line, consumed, complete, err = readRecord(reader)
+	if err != nil || !complete || line != nil || consumed != int64(len(other)) {
+		t.Fatalf("other line: %q, consumed %d, complete %v, %v", line, consumed, complete, err)
+	}
+}
+
+// timeRanges drops the homes of ranges.
+func timeRanges(ranges []HomeRange) []TimeRange {
+	out := make([]TimeRange, len(ranges))
+	for i, r := range ranges {
+		out[i] = r.TimeRange
+	}
+	return out
 }

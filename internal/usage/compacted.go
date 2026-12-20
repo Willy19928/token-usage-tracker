@@ -365,6 +365,8 @@ func (s *Scanner) recordTime(cursor *store.FileCursor, turnID string, at time.Ti
 // record takes its turn's start time when that is known, and every event of
 // the turn moves to its completion time once task_complete is read. A turn cut
 // by the rewrite has no task_started, so only the second step applies to it.
+// A task_complete that leaves out its start has it from the turn's
+// task_started, read earlier in the file.
 func (s *Scanner) observeTurnTime(ctx context.Context, payload eventPayload, cursor *store.FileCursor, result *fileScanResult) error {
 	turn := payload.TurnID
 	if !cursor.Rewrite.Rewritten || turn == "" || strings.HasPrefix(turn, "rollout-") {
@@ -385,14 +387,18 @@ func (s *Scanner) observeTurnTime(ctx context.Context, payload eventPayload, cur
 	case "task_complete":
 		// The turn's events end at its completion, whether they were read
 		// before its start was known (flattened) or after (at its start).
+		started := payload.StartedAt
+		if known, ok := s.turnStarts[turn]; ok && started <= 0 {
+			started = known.Unix()
+		}
 		at := payload.CompletedAt
 		if at <= 0 {
-			at = payload.StartedAt
+			at = started
 		}
 		if when := time.Unix(at, 0).UTC(); at > 0 && when.After(flat) {
 			from := []time.Time{flat}
-			if payload.StartedAt > 0 {
-				from = append(from, time.Unix(payload.StartedAt, 0).UTC())
+			if started > 0 {
+				from = append(from, time.Unix(started, 0).UTC())
 			}
 			moved, err := s.Store.RetimeTurnEvents(ctx, cursor.SessionID, turn, when, from...)
 			if err != nil {

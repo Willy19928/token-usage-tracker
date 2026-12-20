@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -231,5 +232,75 @@ func TestCompactedReaderKeepsOnlyTrailingFields(t *testing.T) {
 	record, _, complete, _, err := readSelectiveRecord(bufio.NewReaderSize(strings.NewReader(other), 16), 1024)
 	if err != nil || !complete || string(record) != strings.TrimSuffix(other, "\n") {
 		t.Fatalf("%q %v %v", record, complete, err)
+	}
+}
+
+// A task_complete can leave out when its turn started. The turn's events,
+// moved to that start when read, still end at the turn's completion.
+func TestRewrittenTurnCompletedWithoutStartMovesToCompletion(t *testing.T) {
+	st, home, path := accountingFixture(t)
+	lines := rewriteLines(t)
+	last := lines[len(lines)-1]
+	lines[len(lines)-1] = strings.Replace(last, fmt.Sprintf(`"started_at":%d,`, mustUnix(t, rewriteFlat)+7260), "", 1)
+	if lines[len(lines)-1] == last {
+		t.Fatal("fixture still names the start")
+	}
+	appendAccounting(t, path, strings.Join(lines, "\n")+"\n")
+	scanResponses(t, st, home)
+	flat, _ := time.Parse(time.RFC3339, rewriteFlat)
+	for _, event := range allEvents(t, st) {
+		if event.TurnID == rewriteTurn2 && !event.Timestamp.Equal(flat.Add(7263*time.Second)) {
+			t.Fatalf("turn 2 event at %v", event.Timestamp)
+		}
+	}
+}
+
+func mustUnix(t *testing.T, value string) int64 {
+	t.Helper()
+	at, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return at.Unix()
+}
+
+// A rewritten rollout that branches from a state another file counted books
+// the new request at its turn's start, as it books every other request of a
+// started turn, not at the repeated metadata time.
+func TestRewrittenBranchRequestTakesTurnStart(t *testing.T) {
+	st, home, _ := accountingFixture(t)
+	const session = "01900000-0000-7000-8000-0000000000b0"
+	dir := filepath.Join(home, "sessions")
+	meta := func(at string) string {
+		return fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{"id":%q}}`, at, session) + "\n"
+	}
+	appendAccounting(t, filepath.Join(dir, "rollout-2026-09-10T07-00-00-"+session+".jsonl"), meta("2026-09-10T07:00:00Z")+
+		accountingTurn("earlier-turn")+
+		tokenLine("2026-09-10T07:01:00Z", usage(100, 0, 0, 0, 0, 100), usage(100, 0, 0, 0, 0, 100))+"\n"+
+		tokenLine("2026-09-10T07:02:00Z", usage(200, 0, 0, 0, 0, 200), usage(100, 0, 0, 0, 0, 100))+"\n")
+	flat := mustUnix(t, rewriteFlat)
+	outer := func(kind, payload string) string {
+		return fmt.Sprintf(`{"timestamp":%q,"type":%q,"payload":%s}`, rewriteFlat, kind, payload) + "\n"
+	}
+	appendAccounting(t, filepath.Join(dir, "rollout-2026-09-10T08-00-00-"+session+".jsonl"), meta(rewriteFlat)+
+		outer("compacted", `{"message":"","window_number":2,"replacement_history":[]}`)+
+		outer("event_msg", fmt.Sprintf(`{"type":"task_started","turn_id":"branch-turn","started_at":%d}`, flat+100))+
+		outer("turn_context", `{"turn_id":"branch-turn","model":"gpt-5.4"}`)+
+		outer("event_msg", fmt.Sprintf(`{"type":"token_count","info":{"total_token_usage":%s,"last_token_usage":%s}}`,
+			usage(150, 0, 0, 0, 0, 150), usage(50, 0, 0, 0, 0, 50))))
+	scanResponses(t, st, home)
+	accountingTotal(t, st, 250)
+	found := false
+	for _, event := range allEvents(t, st) {
+		if event.TurnID != "branch-turn" {
+			continue
+		}
+		found = true
+		if event.Usage.Total != 50 || event.Timestamp.Unix() != flat+100 {
+			t.Fatalf("branch request %+v", event)
+		}
+	}
+	if !found {
+		t.Fatal("branch request not counted")
 	}
 }

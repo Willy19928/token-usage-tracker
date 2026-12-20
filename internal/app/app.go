@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -35,7 +36,7 @@ import (
 )
 
 var (
-	Version   = "1.1.21"
+	Version   = "1.1.22"
 	Commit    = "dev"
 	BuildDate = "unknown"
 )
@@ -205,6 +206,7 @@ func openState() (*runtimeState, error) {
 		return nil, fmt.Errorf("限縮服務資料夾權限: %w", err)
 	}
 	scanner := &usage.Scanner{Store: st}
+	settings := &configWriter{paths: paths}
 	srv := &usageServer.Server{
 		Store: st, Scanner: scanner,
 		Homes: func() ([]string, error) {
@@ -222,22 +224,17 @@ func openState() (*runtimeState, error) {
 			return current.PricingOverrides, nil
 		},
 		SavePricingOverrides: func(overrides map[string]pricing.Override) error {
-			current, loadErr := config.Load(paths)
-			if loadErr != nil {
-				return loadErr
-			}
-			current.PricingOverrides = overrides
-			return config.Save(paths, current)
+			return settings.update(func(current *config.Config) { current.PricingOverrides = overrides })
 		},
 		Address: cfg.ListenAddress, Port: cfg.Port, Version: Version,
 	}
-	ledgers, err := openLedgers(paths)
+	ledgers, err := openLedgers(paths, scanInterval(cfg))
 	if err != nil {
 		st.Close()
 		return nil, err
 	}
 	srv.Ledgers = ledgers
-	manager, err := openLimits(paths, srv)
+	manager, err := openLimits(paths, srv, settings)
 	if err != nil {
 		st.Close()
 		for _, p := range ledgers {
@@ -251,9 +248,33 @@ func openState() (*runtimeState, error) {
 	}, nil
 }
 
+// configWriter serializes the service's read-modify-write updates of the
+// config file, so two settings saved at once never drop each other's change.
+type configWriter struct {
+	paths config.Paths
+	mu    sync.Mutex
+}
+
+func (w *configWriter) update(change func(*config.Config)) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	current, err := config.Load(w.paths)
+	if err != nil {
+		return err
+	}
+	change(&current)
+	return config.Save(w.paths, current)
+}
+
+// scanInterval is the time between background scans of the Codex fallback
+// and the ledgers.
+func scanInterval(cfg config.Config) time.Duration {
+	return max(time.Duration(cfg.ScanIntervalSeconds)*time.Second, 10*time.Minute)
+}
+
 // openLedgers opens the Claude Code and Antigravity ledgers in their
 // subfolders of the service folder.
-func openLedgers(paths config.Paths) ([]*ledger.Provider, error) {
+func openLedgers(paths config.Paths, interval time.Duration) ([]*ledger.Provider, error) {
 	claudeDir, agDir := ledgerDirs(paths)
 	claude, err := ledger.OpenClaude(claudeDir, nil)
 	if err != nil {
@@ -266,6 +287,7 @@ func openLedgers(paths config.Paths) ([]*ledger.Provider, error) {
 	}
 	providers := []*ledger.Provider{claude, ag}
 	for _, p := range providers {
+		p.ScanInterval = interval
 		if err := p.Reload(context.Background()); err != nil {
 			log.Printf("%s ledger load: %v", p.Label, err)
 		}
@@ -274,7 +296,7 @@ func openLedgers(paths config.Paths) ([]*ledger.Provider, error) {
 }
 
 // openLimits opens the 5-hour and weekly window records and their collectors.
-func openLimits(paths config.Paths, srv *usageServer.Server) (*limits.Manager, error) {
+func openLimits(paths config.Paths, srv *usageServer.Server, settings *configWriter) (*limits.Manager, error) {
 	st, err := limits.Open(limitsDir(paths))
 	if err != nil {
 		return nil, fmt.Errorf("open limits: %w", err)
@@ -293,12 +315,7 @@ func openLimits(paths config.Paths, srv *usageServer.Server) (*limits.Manager, e
 	srv.Limits = manager
 	srv.ClaudeUsageAPI = claudeEnabled
 	srv.SetClaudeUsageAPI = func(enabled bool) error {
-		current, loadErr := config.Load(paths)
-		if loadErr != nil {
-			return loadErr
-		}
-		current.ClaudeUsageAPI = enabled
-		return config.Save(paths, current)
+		return settings.update(func(current *config.Config) { current.ClaudeUsageAPI = enabled })
 	}
 	return manager, nil
 }
@@ -323,19 +340,19 @@ func ledgerDirs(paths config.Paths) (claudeDir, agDir string) {
 	return claudeDir, agDir
 }
 
-func (s *runtimeState) closeLedgers() {
+// Close closes the usage store, the ledgers and the window records.
+func (s *runtimeState) Close() {
+	_ = s.store.Close()
 	for _, p := range s.server.Ledgers {
 		_ = p.Close()
 	}
-	if s.limits != nil {
-		_ = s.limits.Store.Close()
-	}
+	_ = s.limits.Store.Close()
 }
 
 // backgroundLedgerScan imports Claude Code and Antigravity usage at start and
-// then every ten minutes.
-func backgroundLedgerScan(ctx context.Context, srv *usageServer.Server) {
-	ticker := time.NewTicker(10 * time.Minute)
+// then every scan interval.
+func backgroundLedgerScan(ctx context.Context, srv *usageServer.Server, interval time.Duration) {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		if err := srv.ScanLedgers(ctx); err != nil && !errors.Is(err, context.Canceled) {
@@ -376,7 +393,7 @@ func (c CLI) serve(args []string, daemon bool) (err error) {
 	if err != nil {
 		return err
 	}
-	defer state.store.Close()
+	defer state.Close()
 	if daemon && healthOK(state.server.URL()) {
 		return nil
 	}
@@ -395,8 +412,7 @@ func (c CLI) serve(args []string, daemon bool) (err error) {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.Signal(15))
 	defer cancel()
-	defer state.closeLedgers()
-	go backgroundLedgerScan(ctx, state.server)
+	go backgroundLedgerScan(ctx, state.server, scanInterval(state.cfg))
 	go state.limits.Run(ctx)
 	updates := newUpdater(state.paths)
 	state.server.Updates = updates
@@ -413,7 +429,7 @@ func (c CLI) serve(args []string, daemon bool) (err error) {
 			log.Printf("initial scan: files=%d inserted=%d warnings=%d", result.Files, result.EventsInserted, result.Warnings)
 		}
 	}()
-	go backgroundScan(ctx, state, time.Duration(state.cfg.ScanIntervalSeconds)*time.Second)
+	go backgroundScan(ctx, state, scanInterval(state.cfg))
 	if !daemon {
 		fmt.Fprintf(c.Stdout, c.tr("serve.running"), state.server.URL())
 	}
@@ -421,9 +437,6 @@ func (c CLI) serve(args []string, daemon bool) (err error) {
 }
 
 func backgroundScan(ctx context.Context, state *runtimeState, fallbackInterval time.Duration) {
-	if fallbackInterval < 10*time.Minute {
-		fallbackInterval = 10 * time.Minute
-	}
 	probe := &usage.ActivityProbe{}
 	_, _ = probe.Changed(ctx, state.homes)
 	activityTicker := time.NewTicker(activityProbeInterval)
@@ -671,8 +684,7 @@ func (c CLI) scan(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer state.store.Close()
-	defer state.closeLedgers()
+	defer state.Close()
 	result, err := state.scanner.Scan(context.Background(), state.homes, *rebuild)
 	if err != nil {
 		return err
@@ -708,7 +720,7 @@ func (c CLI) summary(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer state.store.Close()
+	defer state.Close()
 	filter := model.Filter{}
 	if *since != "all" {
 		filter.Since, err = usageServer.ParseSinceInLocation(*since, state.store.Location())
@@ -843,7 +855,8 @@ func (c CLI) install(args []string) error {
 				result.Files, result.EventsInserted, result.Warnings)
 		}
 	}
-	state.store.Close()
+	// The service opens the same files once it starts.
+	state.Close()
 
 	if err := c.ensurePort(paths, &cfg); err != nil {
 		return err

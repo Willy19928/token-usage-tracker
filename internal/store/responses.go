@@ -36,6 +36,22 @@ func (s *Store) ResponseRecorded(ctx context.Context, session, response string) 
 	return found, err
 }
 
+// ResponseMatches reports whether a response identity is recorded, and
+// whether with exactly this turn, usage and turn total.
+func (s *Store) ResponseMatches(ctx context.Context, session, turn, response string, usage, cumulative model.TokenUsage) (recorded, same bool, err error) {
+	u, _ := json.Marshal(usage)
+	c, _ := json.Marshal(cumulative)
+	var oldTurn, oldUsage, oldCumulative string
+	err = s.reader().QueryRowContext(ctx, `SELECT turn_id,usage_json,cumulative_json FROM response_records WHERE session_id=? AND response_id=?`, session, response).Scan(&oldTurn, &oldUsage, &oldCumulative)
+	if err == sql.ErrNoRows {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	return true, oldTurn == turn && oldUsage == string(u) && oldCumulative == string(c), nil
+}
+
 func (s *Store) ResponseTurn(ctx context.Context, session, turn string) (bool, error) {
 	var found bool
 	err := s.reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM response_records WHERE session_id=? AND turn_id=?)`, session, turn).Scan(&found)

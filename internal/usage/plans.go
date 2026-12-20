@@ -48,19 +48,35 @@ func (s *Scanner) recordPlan(ctx context.Context, session, turn string, raw json
 }
 
 // backfillPlans records the turn plans of the part of a file read before
-// plans were kept.
+// plans were kept. A fork's own records start after the parent history it
+// replays, whose plans are the parent's.
 func (s *Scanner) backfillPlans(ctx context.Context, path string, cursor store.FileCursor) error {
 	checked, err := s.Store.PlanFileChecked(ctx, path)
 	if err != nil || checked || cursor.SessionID == "" {
 		return err
 	}
-	if cursor.Offset > 0 {
-		f, err := openRollout(path)
+	start := int64(0)
+	if cursor.ForkedFromID != "" {
+		start = cursor.ReplayOffset
+		if start <= 0 {
+			inspection, err := s.inspectRollout(ctx, path)
+			if err != nil {
+				return err
+			}
+			start = inspection.ReplayOffset
+		}
+		if start <= 0 {
+			// The fork's boundary is not known yet.
+			return nil
+		}
+	}
+	if cursor.Offset > start {
+		f, err := openRolloutAt(path, start)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
-		reader := bufio.NewReaderSize(io.LimitReader(f, cursor.Offset), 64<<10)
+		reader := bufio.NewReaderSize(io.LimitReader(f, cursor.Offset-start), 64<<10)
 		plans := map[string]string{}
 		var order []string
 		turn := ""

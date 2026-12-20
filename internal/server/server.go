@@ -450,6 +450,8 @@ type pricingCatalogResponse struct {
 	Overrides       map[string]pricing.Override `json:"overrides"`
 	UnpricedModels  []model.BreakdownItem       `json:"unpriced_models"`
 	AutoMapped      []pricing.AutoMapping       `json:"auto_mapped"`
+	// Ledgers is each ledger's own pricing, for provider=all.
+	Ledgers []ledger.PricingInfo `json:"ledgers,omitempty"`
 }
 
 func (s *Server) handlePricing(w http.ResponseWriter, r *http.Request) {
@@ -457,11 +459,13 @@ func (s *Server) handlePricing(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, http.MethodGet)
 		return
 	}
-	if p, ok, err := s.pricingLedger(r); err != nil {
+	sel, err := s.pricingSelection(r)
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
-	} else if ok {
-		writeJSON(w, http.StatusOK, p.Pricing(r.Context()))
+	}
+	if !sel.codex {
+		writeJSON(w, http.StatusOK, sel.ledgers[0].Pricing(r.Context()))
 		return
 	}
 	overrides, err := s.pricingOverrides()
@@ -474,15 +478,34 @@ func (s *Server) handlePricing(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	for _, p := range sel.ledgers {
+		response.Ledgers = append(response.Ledgers, p.Pricing(r.Context()))
+	}
 	writeJSON(w, http.StatusOK, response)
 }
 
-// pricingLedger returns the ledger a pricing request targets; ok is false for
-// Codex, whose rates live in the main store.
+// pricingSelection is the source a pricing request targets. Without a
+// provider it is Codex alone, whose rates live in the main store; the pricing
+// dialog asks for one source at a time.
+func (s *Server) pricingSelection(r *http.Request) (selection, error) {
+	query := r.URL.Query()
+	if query.Get("provider") == "" {
+		return selection{codex: true}, nil
+	}
+	return s.selection(query)
+}
+
+// pricingLedger returns the ledger a pricing change targets; ok is false for
+// Codex. Rates are saved for one source at a time.
 func (s *Server) pricingLedger(r *http.Request) (*ledger.Provider, bool, error) {
-	sel, err := s.selection(r.URL.Query())
-	if err != nil || sel.codex {
+	sel, err := s.pricingSelection(r)
+	switch {
+	case err != nil:
 		return nil, false, err
+	case sel.codex && len(sel.ledgers) > 0:
+		return nil, false, errors.New("provider: 定價覆寫須指定單一來源")
+	case sel.codex:
+		return nil, false, nil
 	}
 	return sel.ledgers[0], true, nil
 }

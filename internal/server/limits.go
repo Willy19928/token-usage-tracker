@@ -533,8 +533,8 @@ type limitUsageTotal struct {
 }
 
 // limitUsageRevision names the state of a provider's usage data, of the price
-// overrides and of which account used it when (Codex and Antigravity); a cached
-// window total is valid only for the same one. Window bounds are part of each
+// overrides and of which account used it when; a cached window total is valid
+// only for the same one. Window bounds are part of each
 // cached total's key.
 func (s *Server) limitUsageRevision(ctx context.Context, provider string, overrides map[string]pricing.Override) (string, bool) {
 	if s.Store == nil {
@@ -559,15 +559,15 @@ func (s *Server) limitUsageRevision(ctx context.Context, provider string, overri
 		switch provider {
 		case limits.Codex:
 			accounts = s.Limits.Store.UsageAccountsRevision()
-		case limits.Antigravity:
+		case limits.Claude, limits.Antigravity:
 			accounts = s.Limits.Store.AccountLogRevision()
 		}
 	}
 	return fmt.Sprintf("%s:%s:%d:%x", provider, revision, accounts, sha256.Sum256(prices)), true
 }
 
-// limitUsage totals the provider's usage within a window, for Codex and
-// Antigravity only while the window's own account was the one in use,
+// limitUsage totals the provider's usage within a window, only while the
+// window's own account was the one in use,
 // counting only the models match accepts when it is set, and prices it the
 // way the dashboard's cost views do. Only subscription requests count:
 // requests billed through an API never use a subscription's limits.
@@ -593,7 +593,7 @@ func (s *Server) limitUsage(ctx context.Context, provider, account string, since
 		}
 		var total int64
 		for _, span := range ranges {
-			filter := model.Filter{Since: span.Since, Until: span.Until, Billing: "subscription"}
+			filter := model.Filter{Since: span.Since, Until: span.Until, Billing: "subscription", CodexHome: span.Home}
 			summary, err := s.Store.Summary(ctx, filter)
 			if err != nil || s.Store.WalkPricingAggregates(ctx, filter, builder.Add) != nil {
 				return 0, pricing.Estimate{}, false
@@ -603,9 +603,9 @@ func (s *Server) limitUsage(ctx context.Context, provider, account string, since
 		return total, builder.Report().Summary, true
 	}
 	ranges := []limits.TimeRange{{Since: since, Until: until}}
-	if provider == limits.Antigravity && s.Limits != nil && s.Limits.Store != nil {
-		// Antigravity is signed in to one account at a time, so a window
-		// counts only the time its own account was signed in.
+	if (provider == limits.Claude || provider == limits.Antigravity) && s.Limits != nil && s.Limits.Store != nil {
+		// Claude Code and Antigravity are signed in to one account at a time,
+		// so a window counts only the time its own account was signed in.
 		spans, ok, err := s.Limits.Store.AccountRanges(ctx, provider, "", account, since, until)
 		if err != nil {
 			return 0, pricing.Estimate{}, false

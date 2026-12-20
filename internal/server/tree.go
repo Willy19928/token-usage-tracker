@@ -137,7 +137,7 @@ func (s *Server) handleSessionTree(w http.ResponseWriter, r *http.Request) {
 	var revision string
 	err = s.Store.ReadSnapshot(r.Context(), func(data *store.Store) error {
 		var err error
-		revision, err = s.combinedRevision(r.Context(), sel)
+		revision, err = s.revisionIn(r.Context(), data, sel)
 		if err != nil {
 			return err
 		}

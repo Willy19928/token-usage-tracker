@@ -61,7 +61,7 @@ func TestCodexZeroPercentOfCountingWindowNamesItsAccount(t *testing.T) {
 	}
 	minute := first.Truncate(time.Minute)
 	want := fmt.Sprint([]TimeRange{{Since: minute, Until: minute.Add(11 * time.Minute)}})
-	if fmt.Sprint(ranges) != want {
+	if fmt.Sprint(timeRanges(ranges)) != want {
 		t.Fatalf("history ranges = %v, want %v", ranges, want)
 	}
 
@@ -80,7 +80,7 @@ func TestCodexZeroPercentOfCountingWindowNamesItsAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fmt.Sprint(ranges) != want {
+	if fmt.Sprint(timeRanges(ranges)) != want {
 		t.Fatalf("adopted ranges = %v, want %v", ranges, want)
 	}
 	var left int
@@ -134,7 +134,7 @@ func TestCodexCountingMinutesAreBackfilledOnce(t *testing.T) {
 	}
 	ranges, err := st.CodexUsageRanges(ctx, "edited", minute.Add(-time.Hour), start)
 	want := fmt.Sprint([]TimeRange{{Since: minute, Until: minute.Add(11 * time.Minute)}})
-	if err != nil || fmt.Sprint(ranges) != want {
+	if err != nil || fmt.Sprint(timeRanges(ranges)) != want {
 		t.Fatalf("ranges = %v %v, want %v", ranges, err, want)
 	}
 	windows, err := st.Windows(ctx, Codex, 10)

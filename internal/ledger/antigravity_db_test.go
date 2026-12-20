@@ -49,10 +49,11 @@ type agTestStep struct {
 	genUsage     []byte // usage in the generation metadata
 	stepUsage    []byte // usage in the step's own metadata
 	noGenMeta    bool
+	checkpoint   bool // a checkpoint step instead of a planner response
 }
 
 // writeAntigravityDB writes a conversation database with one planner
-// response per step.
+// response or checkpoint per step.
 func writeAntigravityDB(t *testing.T, path string, steps ...agTestStep) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -72,7 +73,11 @@ func writeAntigravityDB(t *testing.T, path string, steps ...agTestStep) {
 		if step.stepUsage != nil {
 			metadata = append(metadata, pbBytes(9, step.stepUsage)...)
 		}
-		if _, err := db.Exec(`INSERT INTO steps VALUES(?,15,?)`, step.idx, metadata); err != nil {
+		stepType := 15
+		if step.checkpoint {
+			stepType = 23
+		}
+		if _, err := db.Exec(`INSERT INTO steps VALUES(?,?,?)`, step.idx, stepType, metadata); err != nil {
 			t.Fatal(err)
 		}
 		if step.noGenMeta {
@@ -188,7 +193,7 @@ func TestAntigravityRescanSkipsUnchangedConversations(t *testing.T) {
 	ctx := context.Background()
 	scan := func() agScan {
 		t.Helper()
-		result, err := scanAntigravity(ctx, p.ledger, home)
+		result, err := scanAntigravity(ctx, p.ledger, home, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -356,9 +361,10 @@ func TestAntigravityCountsACopiedResponseOnce(t *testing.T) {
 	put("c1", "copy", "resp-1", "2026-11-01T10:00:00Z", 100)
 	put("c2", "copy", "resp-2", "2026-11-01T10:05:00Z", 200)
 	put("c3", "copy", "resp-3", "2026-11-01T11:00:00Z", 30)
-	// Steps without a response id are never merged.
+	// A step without a response id is told by its time, model and counts.
 	put("o3", "original", "", "2026-11-01T10:10:00Z", 4)
 	put("c4", "copy", "", "2026-11-01T10:10:00Z", 4)
+	put("c5", "copy", "", "2026-11-01T10:10:01Z", 4)
 	// A later conversation's copy of an earlier one's response counts there.
 	put("e1", "earlier", "resp-4", "2026-10-31T09:00:00Z", 5000)
 	put("l1", "later", "resp-4", "2026-10-31T09:00:00Z", 5000)

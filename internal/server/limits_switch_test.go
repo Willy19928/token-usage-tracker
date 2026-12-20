@@ -52,13 +52,14 @@ func TestEndedCodexWindowTotalsFollowTheAccountMinutes(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	reset := now.Add(-time.Hour)
 	first, second := now.Add(-4*time.Hour), now.Add(-3*time.Hour)
+	home := t.TempDir()
 	for i, event := range []struct {
 		at     time.Time
 		tokens int64
 	}{{first, 1000000}, {second, 500000}} {
 		id := string(rune('a' + i))
 		if _, err := data.InsertEvent(ctx, model.UsageEvent{ID: id, SessionID: "s", TurnID: "t" + id, Timestamp: event.at,
-			Model: "gpt-6-astra", Usage: model.TokenUsage{Input: event.tokens, Total: event.tokens}, Provenance: model.ProvenanceSessionJSONL}, ""); err != nil {
+			Model: "gpt-6-astra", Usage: model.TokenUsage{Input: event.tokens, Total: event.tokens}, Provenance: model.ProvenanceSessionJSONL, CodexHome: home}, ""); err != nil {
 			t.Fatal(err)
 		}
 		if err := data.PutTurnPlans(ctx, []store.TurnPlan{{SessionID: "s", TurnID: "t" + id, Plan: "plus"}}); err != nil {
@@ -71,7 +72,6 @@ func TestEndedCodexWindowTotalsFollowTheAccountMinutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	home := t.TempDir()
 	const account = "acct-a/user-a"
 	writeCodexAuth(t, home, "acct-a", "user-a", "plus")
 	if err := st.RecordAccount(ctx, limits.Codex, home, limits.Account{ID: account, Plan: "plus"}, now.Add(-10*time.Hour)); err != nil {

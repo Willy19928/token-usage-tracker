@@ -1,0 +1,249 @@
+package ledger
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"tokenusage/internal/model"
+)
+
+// claudeUsageLine is one assistant line of a synthetic request with the given
+// usage object.
+func claudeUsageLine(id, timestamp, usage string) string {
+	return `{"type":"assistant","sessionId":"s1","uuid":"u-` + id + `-` + timestamp + `","requestId":"req_` + id + `","timestamp":"` + timestamp + `",` +
+		`"message":{"id":"msg_` + id + `","model":"claude-opus-5-5","usage":` + usage + `}}`
+}
+
+func claudeScanState(t *testing.T, p *Provider) claudeScan {
+	t.Helper()
+	var scan claudeScan
+	if found, err := p.ledger.state(context.Background(), "scan", &scan); err != nil || !found {
+		t.Fatalf("scan state found=%v err=%v", found, err)
+	}
+	return scan
+}
+
+func openClaudeHome(t *testing.T, home string) *Provider {
+	t.Helper()
+	p, err := OpenClaude(t.TempDir(), []string{home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.Close() })
+	return p
+}
+
+func scanOK(t *testing.T, p *Provider) {
+	t.Helper()
+	if err := p.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// thinking_tokens is part of output_tokens. A later copy that first reports
+// the thinking split moves tokens from text to thinking; it still follows the
+// earlier copy and must replace it.
+func TestClaudeThinkingSplitReportedLaterReplacesEarlierCopy(t *testing.T) {
+	early := claudeUsageLine("a", "2026-10-01T00:00:00Z", `{"input_tokens":10,"output_tokens":100}`)
+	final := claudeUsageLine("a", "2026-10-01T00:00:05Z", `{"input_tokens":10,"output_tokens":150,"output_tokens_details":{"thinking_tokens":120}}`)
+	p := openClaudeFixture(t, early, final)
+	entries := p.Entries()
+	want := model.TokenUsage{Input: 10, Output: 150, ReasoningOutput: 120, Total: 160}
+	if len(entries) != 1 || entries[0].Usage != want {
+		t.Fatalf("entries = %+v, want one with usage %+v", entries, want)
+	}
+	if !entries[0].Timestamp.Equal(time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("timestamp = %v, want the first copy's", entries[0].Timestamp)
+	}
+	if scan := claudeScanState(t, p); len(scan.Issues) != 0 {
+		t.Fatalf("issues = %v", scan.Issues)
+	}
+}
+
+// A request rebuilt from iterations where only some carry the 5m/1h split is
+// kept with its cache duration unknown; when the iterations without a split
+// wrote nothing to the cache, the split is complete.
+func TestClaudeIterationsWithPartialCacheSplit(t *testing.T) {
+	usage := func(secondWrites string) string {
+		return `{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0,"iterations":[` +
+			`{"type":"message","input_tokens":10,"output_tokens":50,"cache_read_input_tokens":1000,"cache_creation_input_tokens":100,` +
+			`"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":100}},` +
+			`{"type":"message","input_tokens":5,"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":` + secondWrites + `}]}`
+	}
+	p := openClaudeFixture(t,
+		claudeUsageLine("a", "2026-10-01T00:00:00Z", usage("40")),
+		claudeUsageLine("b", "2026-10-01T00:01:00Z", usage("0")),
+	)
+	entries := p.Entries()
+	if len(entries) != 2 {
+		t.Fatalf("entries = %d, want 2 (scan issues %v)", len(entries), claudeScanState(t, p))
+	}
+	if e := entries[0]; e.Usage.CacheWriteInput != 140 || e.Price.ReasonKind != "cache_duration_unknown" {
+		t.Errorf("partial split entry = %+v", e)
+	}
+	if e := entries[1]; e.Usage.CacheWriteInput != 100 || !e.Price.Priced {
+		t.Errorf("complete split entry = %+v", e)
+	}
+}
+
+// A custom rate saved without a one-hour write rate leaves requests with
+// one-hour writes unpriced instead of costing those writes nothing.
+func TestClaudeCustomRateWithoutOneHourRate(t *testing.T) {
+	ctx := context.Background()
+	fiveMinutes := strings.Replace(claudeLine("b", "req_b", "2026-10-01T00:01:00Z", ""),
+		`"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":100`, `"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":0`, 1)
+	p := openClaudeFixture(t, claudeLine("a", "req_a", "2026-10-01T00:00:00Z", ""), fiveMinutes)
+	if err := p.SetOverrides(ctx, []DatedOverride{{Model: "claude-opus-5-5", ValidFrom: "2026-09-01",
+		Input: 4, Output: 20, CacheRead: .2, CacheWrite: 5}}); err != nil {
+		t.Fatal(err)
+	}
+	entries := p.Entries()
+	if e := entries[0]; e.Price.Priced || e.Price.ReasonKind != "cache_write_rate_missing" {
+		t.Errorf("one-hour writes priced without a rate: %+v", e.Price)
+	}
+	// 10×4 + 1000×0.2 + 50×20 + 100×5 USD per million = $0.00174.
+	e := entries[1]
+	if cost := e.Price.RegularNano + e.Price.CachedNano + e.Price.CacheWriteNano + e.Price.OutputNano; !e.Price.Priced || cost != 1_740_000 {
+		t.Errorf("five-minute writes = %+v (nano %d)", e.Price, cost)
+	}
+}
+
+// A transcript that did not change since it was read is not read again, and
+// a scan that imports nothing keeps the loaded view and its revision.
+func TestClaudeScanSkipsUnchangedTranscripts(t *testing.T) {
+	home := t.TempDir()
+	file := filepath.Join(home, "projects", "demo", "session-a.jsonl")
+	first := claudeLine("a", "req_a", "2026-10-01T00:00:00Z", "")
+	writeLines(t, file, first)
+	p := openClaudeHome(t, home)
+	scanOK(t, p)
+	if scan := claudeScanState(t, p); scan.FilesProcessed != 1 || scan.UnchangedSources != 0 || scan.Inserted != 1 {
+		t.Fatalf("first scan = %+v", scan)
+	}
+	revision := p.Revision()
+	scanOK(t, p)
+	if scan := claudeScanState(t, p); scan.FilesProcessed != 0 || scan.UnchangedSources != 1 || scan.Observations != 0 {
+		t.Fatalf("unchanged scan = %+v", scan)
+	}
+	if p.Revision() != revision || len(p.Entries()) != 1 {
+		t.Fatalf("unchanged scan reloaded: revision %d -> %d, entries %d", revision, p.Revision(), len(p.Entries()))
+	}
+	writeLines(t, file, first, claudeLine("b", "req_b", "2026-10-01T00:01:00Z", ""))
+	scanOK(t, p)
+	if scan := claudeScanState(t, p); scan.FilesProcessed != 1 || scan.Inserted != 1 {
+		t.Fatalf("scan after append = %+v", scan)
+	}
+	if p.Revision() == revision || len(p.Entries()) != 2 {
+		t.Fatalf("append not loaded: revision %d -> %d, entries %d", revision, p.Revision(), len(p.Entries()))
+	}
+}
+
+// A transcript read by an older parser is read again.
+func TestClaudeScanRereadsAfterParserChange(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	writeLines(t, filepath.Join(home, "projects", "demo", "session-a.jsonl"), claudeLine("a", "req_a", "2026-10-01T00:00:00Z", ""))
+	p := openClaudeHome(t, home)
+	scanOK(t, p)
+	var fingerprints map[string]claudeFingerprint
+	if _, err := p.ledger.state(ctx, "source-fingerprints", &fingerprints); err != nil || len(fingerprints) != 1 {
+		t.Fatalf("fingerprints = %v, %v", fingerprints, err)
+	}
+	for key, fp := range fingerprints {
+		fp.Parser--
+		fingerprints[key] = fp
+	}
+	tx, err := p.ledger.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := putState(ctx, tx, "source-fingerprints", fingerprints); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	scanOK(t, p)
+	if scan := claudeScanState(t, p); scan.FilesProcessed != 1 || scan.Inserted != 0 || scan.Updated != 0 {
+		t.Fatalf("scan after parser change = %+v", scan)
+	}
+}
+
+// A request saved from a transcript that is not read again is merged with a
+// copy of it in a changed transcript, as if both had been read: a smaller
+// copy is a duplicate, a larger one replaces the saved row.
+func TestClaudeCopyInChangedTranscriptMergesWithSavedRow(t *testing.T) {
+	home := t.TempDir()
+	full := claudeUsageLine("a", "2026-10-01T00:00:00Z", `{"input_tokens":10,"output_tokens":50}`)
+	writeLines(t, filepath.Join(home, "projects", "demo", "session-a.jsonl"), full)
+	p := openClaudeHome(t, home)
+	scanOK(t, p)
+	resumed := filepath.Join(home, "projects", "demo", "session-b.jsonl")
+	partial := claudeUsageLine("a", "2026-10-01T00:00:01Z", `{"input_tokens":10,"output_tokens":5}`)
+	writeLines(t, resumed, partial)
+	scanOK(t, p)
+	scan := claudeScanState(t, p)
+	if len(scan.Issues) != 0 || scan.Updated != 0 || scan.Inserted != 0 || scan.DuplicateLines != 1 {
+		t.Fatalf("smaller copy scan = %+v", scan)
+	}
+	if e := p.Entries(); len(e) != 1 || e[0].Usage.Output != 50 {
+		t.Fatalf("entries after smaller copy = %+v", e)
+	}
+	larger := claudeUsageLine("a", "2026-10-01T00:00:02Z", `{"input_tokens":10,"output_tokens":80}`)
+	writeLines(t, resumed, partial, larger)
+	scanOK(t, p)
+	if scan := claudeScanState(t, p); len(scan.Issues) != 0 || scan.Updated != 1 {
+		t.Fatalf("larger copy scan = %+v", scan)
+	}
+	e := p.Entries()
+	if len(e) != 1 || e[0].Usage.Output != 80 || !e[0].Timestamp.Equal(time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("entries after larger copy = %+v", e)
+	}
+}
+
+// The scan reports its next run from the provider's scan interval.
+func TestClaudeNextScanUsesScanInterval(t *testing.T) {
+	home := t.TempDir()
+	writeLines(t, filepath.Join(home, "projects", "demo", "session-a.jsonl"), claudeLine("a", "req_a", "2026-10-01T00:00:00Z", ""))
+	p := openClaudeHome(t, home)
+	p.ScanInterval = 25 * time.Minute
+	scanOK(t, p)
+	scan := claudeScanState(t, p)
+	last, ok1 := parseJSTime(scan.LastScan)
+	next, ok2 := parseJSTime(scan.NextScan)
+	if !ok1 || !ok2 || next.Sub(last) != 25*time.Minute {
+		t.Fatalf("lastScan %q nextScan %q", scan.LastScan, scan.NextScan)
+	}
+}
+
+// A transcript removed after it was read is not kept among the fingerprints.
+func TestClaudeFingerprintsFollowLiveTranscripts(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	a := filepath.Join(home, "projects", "demo", "session-a.jsonl")
+	b := filepath.Join(home, "projects", "demo", "session-b.jsonl")
+	writeLines(t, a, claudeLine("a", "req_a", "2026-10-01T00:00:00Z", ""))
+	writeLines(t, b, claudeLine("b", "req_b", "2026-10-01T00:01:00Z", ""))
+	p := openClaudeHome(t, home)
+	scanOK(t, p)
+	if err := os.Remove(b); err != nil {
+		t.Fatal(err)
+	}
+	scanOK(t, p)
+	var fingerprints map[string]claudeFingerprint
+	if _, err := p.ledger.state(ctx, "source-fingerprints", &fingerprints); err != nil {
+		t.Fatal(err)
+	}
+	keys := make([]string, 0, len(fingerprints))
+	for key := range fingerprints {
+		keys = append(keys, key)
+	}
+	if !slices.Equal(keys, []string{hashText(a)}) || len(p.Entries()) != 2 {
+		t.Fatalf("fingerprints = %v, entries = %d", keys, len(p.Entries()))
+	}
+}

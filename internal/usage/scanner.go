@@ -294,7 +294,7 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 			// counters already recorded; anything else stays a rebuild decision.
 			// An unread file has counted nothing yet and is inspected again
 			// from the start below, so a new time alone needs no decision.
-			touched, verifyErr := metadataOnlyTouch(path, cursor)
+			touched, verifyErr := s.metadataOnlyTouch(ctx, path, cursor)
 			if verifyErr != nil {
 				return result, verifyErr
 			}
@@ -326,7 +326,7 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 			return result, hashErr
 		}
 		if cursor.PrefixHash != "" && prefix != cursor.PrefixHash {
-			same, verifyErr := countersUnchanged(path, cursor)
+			same, verifyErr := s.countersUnchanged(ctx, path, cursor)
 			if verifyErr != nil {
 				return result, verifyErr
 			}
@@ -372,8 +372,15 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 				Source:      firstNonEmpty(meta.Source, meta.ThreadSource),
 				AgentType:   meta.AgentType,
 			}
-			// A file read from the start records its turn plans as it goes.
+			// A file read from the start records its turn plans as it goes, and
+			// its owner's metadata, read below for a fork, from its first line.
 			if err := s.Store.MarkPlanFileChecked(ctx, path); err != nil {
+				return result, err
+			}
+			if err := s.Store.MarkRelationshipChecked(ctx, path); err != nil {
+				return result, err
+			}
+			if err := s.Store.MarkProviderChecked(ctx, path); err != nil {
 				return result, err
 			}
 		}
@@ -391,6 +398,11 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 			cursor.ReplayOffset = inspection.persistedReplayOffset()
 			cursor.Cumulative = inspection.Baseline
 			cursor.ServiceTier, cursor.SettingsModel = inspection.settingsBefore(inspection.ReplayOffset)
+			// Reading starts past the fork's own session_meta, which alone
+			// names the session's fork origin and model provider.
+			if err := s.recordOwner(ctx, inspection.Owner, path, home, meta, &cursor, &result); err != nil {
+				return result, err
+			}
 		} else if inspection.ForkedFromID != "" || inspection.HeaderPending {
 			// A fork is written in stages. Do not expose its copied parent
 			// prefix as child usage while the parent boundary, or the first
@@ -666,34 +678,7 @@ func (s *Scanner) processRecord(
 			payload.ThreadSource, cursor.Source, meta.Source)
 		cursor.AgentType = model.ClassifyAgent(cursor.Source, rawText(payload.Source),
 			payload.ThreadSource, meta.ThreadSource)
-		if existing, err := s.Store.Session(ctx, cursor.SessionID); err == nil &&
-			existing.CodexHome != "" && !fspath.Same(existing.CodexHome, home) {
-			if err := s.Store.AddWarning(ctx, "shared_codex_home_history", cursor.SessionID,
-				fmt.Sprintf("同一 session 同時出現在 %s 和 %s；安裝前歷史無法可靠按電腦拆分，已按 session 去重", existing.CodexHome, home)); err != nil {
-				return err
-			}
-			result.Warnings++
-		}
-		if err := s.Store.UpsertSession(ctx, model.SessionInfo{
-			ParentSessionID: model.SpawnParent(payload.Source), ForkedFromID: payload.ForkedFromID,
-			SessionID:    cursor.SessionID,
-			RolloutPath:  path,
-			CodexHome:    home,
-			Title:        meta.Title,
-			ProjectPath:  cursor.ProjectPath,
-			Model:        firstNonEmpty(cursor.Model, meta.Model),
-			Source:       cursor.Source,
-			ThreadSource: firstNonEmpty(payload.ThreadSource, meta.ThreadSource),
-			AgentType:    cursor.AgentType,
-			CLIValue:     firstNonEmpty(payload.CLIValue, meta.CLIValue),
-			TokensUsed:   meta.TokensUsed,
-			CreatedAt:    meta.CreatedAt,
-			UpdatedAt:    meta.UpdatedAt,
-			Archived:     meta.Archived,
-		}); err != nil {
-			return err
-		}
-		return s.Store.PutModelProvider(ctx, cursor.SessionID, payload.ModelProvider)
+		return s.recordOwner(ctx, payload, path, home, meta, cursor, result)
 	case "turn_context":
 		var payload turnContextPayload
 		if err := json.Unmarshal(env.Payload, &payload); err != nil {
@@ -954,6 +939,7 @@ func (s *Scanner) processRecord(
 			Provenance:  model.ProvenanceSessionJSONL,
 			Confidence:  confidence,
 			CodexHome:   home,
+			ServiceMode: recordMode(cursor),
 		}
 		inserted, err := s.Store.InsertEvent(ctx, event, path)
 		if err != nil {
@@ -982,6 +968,40 @@ func (s *Scanner) processRecord(
 	default:
 		return nil
 	}
+}
+
+// recordOwner records the session that owns a file from its session_meta:
+// the session, its spawn parent or fork origin, and its model provider.
+func (s *Scanner) recordOwner(ctx context.Context, payload sessionMetaPayload, path, home string,
+	meta model.SessionInfo, cursor *store.FileCursor, result *fileScanResult) error {
+	if existing, err := s.Store.Session(ctx, cursor.SessionID); err == nil &&
+		existing.CodexHome != "" && !fspath.Same(existing.CodexHome, home) {
+		if err := s.Store.AddWarning(ctx, "shared_codex_home_history", cursor.SessionID,
+			fmt.Sprintf("同一 session 同時出現在 %s 和 %s；安裝前歷史無法可靠按電腦拆分，已按 session 去重", existing.CodexHome, home)); err != nil {
+			return err
+		}
+		result.Warnings++
+	}
+	if err := s.Store.UpsertSession(ctx, model.SessionInfo{
+		ParentSessionID: model.SpawnParent(payload.Source), ForkedFromID: payload.ForkedFromID,
+		SessionID:    cursor.SessionID,
+		RolloutPath:  path,
+		CodexHome:    home,
+		Title:        meta.Title,
+		ProjectPath:  cursor.ProjectPath,
+		Model:        firstNonEmpty(cursor.Model, meta.Model),
+		Source:       cursor.Source,
+		ThreadSource: firstNonEmpty(payload.ThreadSource, meta.ThreadSource),
+		AgentType:    cursor.AgentType,
+		CLIValue:     firstNonEmpty(payload.CLIValue, meta.CLIValue),
+		TokensUsed:   meta.TokensUsed,
+		CreatedAt:    meta.CreatedAt,
+		UpdatedAt:    meta.UpdatedAt,
+		Archived:     meta.Archived,
+	}); err != nil {
+		return err
+	}
+	return s.Store.PutModelProvider(ctx, cursor.SessionID, payload.ModelProvider)
 }
 
 func (s *Scanner) inheritSessionProgress(ctx context.Context, cursor *store.FileCursor) error {
@@ -1261,11 +1281,11 @@ func validTokenUsage(usage model.TokenUsage) bool {
 
 // metadataOnlyTouch reports whether a fully scanned file whose size is
 // unchanged still yields the counters already recorded.
-func metadataOnlyTouch(path string, cursor store.FileCursor) (bool, error) {
+func (s *Scanner) metadataOnlyTouch(ctx context.Context, path string, cursor store.FileCursor) (bool, error) {
 	if cursor.Offset != cursor.Size || cursor.PrefixHash == "" {
 		return false, nil
 	}
-	return countersUnchanged(path, cursor)
+	return s.countersUnchanged(ctx, path, cursor)
 }
 
 // countersUnchanged reports whether the part of a file already scanned still
@@ -1273,9 +1293,10 @@ func metadataOnlyTouch(path string, cursor store.FileCursor) (bool, error) {
 // metadata in place, for example the model provider in every rollout's first
 // line when the provider is switched; such a rewrite keeps the session, keeps
 // the recorded offset on a line boundary and leaves every token_count as it
-// was. Event identities derive from those counters, so a match means the
-// ledger already reflects the file. Anything else stays a rebuild decision.
-func countersUnchanged(path string, cursor store.FileCursor) (bool, error) {
+// was, and every request record as the ledger recorded it. Event identities
+// derive from those counters and records, so a match means the ledger already
+// reflects the file. Anything else stays a rebuild decision.
+func (s *Scanner) countersUnchanged(ctx context.Context, path string, cursor store.FileCursor) (bool, error) {
 	file, err := openRollout(path)
 	if err != nil {
 		return false, err
@@ -1297,6 +1318,12 @@ func countersUnchanged(path string, cursor store.FileCursor) (bool, error) {
 			if json.Unmarshal(line, &env) == nil && env.Type == "session_meta" &&
 				json.Unmarshal(env.Payload, &meta) == nil && cursor.SessionID != "" && meta.ID != cursor.SessionID {
 				return false, nil
+			}
+		}
+		if bytes.Contains(line, []byte(`"token_usage_record"`)) {
+			same, err := s.responseUnchanged(ctx, line, cursor.SessionID)
+			if err != nil || !same {
+				return false, err
 			}
 		}
 		if bytes.Contains(line, []byte(`"token_count"`)) {
@@ -1327,6 +1354,22 @@ func countersUnchanged(path string, cursor store.FileCursor) (bool, error) {
 		return last.Total <= cursor.Cumulative.Total, nil
 	}
 	return last.Equal(cursor.Cumulative), nil
+}
+
+// responseUnchanged reports whether a line holding a request record of the
+// file's owner still names what the ledger recorded for that request. A record
+// the scan refused left nothing recorded to compare.
+func (s *Scanner) responseUnchanged(ctx context.Context, line []byte, sessionID string) (bool, error) {
+	var env envelope
+	var record responseUsageRecord
+	if json.Unmarshal(line, &env) != nil || env.Type != "token_usage_record" ||
+		json.Unmarshal(env.Payload, &record) != nil || record.ThreadID == "" || record.ThreadID != sessionID ||
+		record.ResponseID == "" {
+		return true, nil
+	}
+	recorded, same, err := s.Store.ResponseMatches(ctx, record.ThreadID, record.TurnID, record.ResponseID,
+		record.Usage.usage(), record.TurnUsage.usage())
+	return !recorded || same, err
 }
 
 func endsLine(path string, offset int64) bool {

@@ -588,13 +588,13 @@ func (s *Store) InsertEvent(ctx context.Context, event model.UsageEvent, originP
 	if event.MachineID == "" {
 		event.MachineID = s.machine.ID
 	}
+	// A request keeps the mode found at its own record unless its turn has
+	// stronger evidence.
 	event.ServiceMode = event.ServiceMode.Normalized()
-	if event.ModeSource == "unavailable" {
-		m, err := s.ModeForTurn(ctx, event.CodexHome, event.SessionID, event.TurnID)
-		if err != nil {
-			return false, err
-		}
-		event.ServiceMode = m
+	if turn, err := s.ModeForTurn(ctx, event.CodexHome, event.SessionID, event.TurnID); err != nil {
+		return false, err
+	} else if modeRank(turn.ModeSource) > modeRank(event.ModeSource) {
+		event.ServiceMode = turn
 	}
 	event.Usage = event.Usage.Compatible()
 	if !event.Timestamp.IsZero() {
@@ -993,6 +993,9 @@ func (s *Store) PutSessionProgress(ctx context.Context, sessionID string, segmen
 	return err
 }
 
+// ResetHistorical empties everything derived from rollouts and diagnostic
+// logs, per-file marks included, so a rebuild reads every source afresh. Only
+// meta settings such as the machine and the accounting timezone stay.
 func (s *Store) ResetHistorical(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1012,6 +1015,11 @@ func (s *Store) ResetHistorical(ctx context.Context) error {
 		`DELETE FROM meta WHERE key IN ('historical_rebuild_required','accounting_upgrade_note')`,
 		`DELETE FROM mode_file_backfills`,
 		`DELETE FROM relationship_backfills`,
+		`DELETE FROM provider_backfills`,
+		`DELETE FROM plan_backfills`,
+		`DELETE FROM turn_service_modes`,
+		`DELETE FROM turn_plans`,
+		`DELETE FROM diagnostic_cursors`,
 		`DROP TABLE IF EXISTS otel_series`,
 		`DROP TABLE IF EXISTS otel_coverage`,
 	} {
@@ -1668,6 +1676,10 @@ func canonicalWhere(filter model.Filter) (string, []any) {
 	}
 	if predicate := billingWhere(filter.Billing, alias); predicate != "" {
 		parts = append(parts, predicate)
+	}
+	if filter.CodexHome != "" {
+		parts = append(parts, "tu_home_key("+alias+".codex_home)=?")
+		args = append(args, fspath.Key(filter.CodexHome))
 	}
 	if filter.Search != "" {
 		predicate, values := sessionSearchSQL(alias, filter.Search)

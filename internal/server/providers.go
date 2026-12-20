@@ -66,9 +66,15 @@ func (s *Server) ledgerPrice(builder *pricing.Builder, p *ledger.Provider, entri
 // compares it as a string, and a packed number would pass 2^53, where
 // JavaScript can no longer tell a single new import apart.
 func (s *Server) combinedRevision(ctx context.Context, sel selection) (string, error) {
+	return s.revisionIn(ctx, s.Store, sel)
+}
+
+// revisionIn is combinedRevision with the Codex revision read from data, so a
+// handler reading a snapshot reports the revision of that snapshot.
+func (s *Server) revisionIn(ctx context.Context, data *store.Store, sel selection) (string, error) {
 	var revisions []uint64
 	if sel.codex {
-		value, err := s.Store.DataRevision(ctx)
+		value, err := data.DataRevision(ctx)
 		if err != nil {
 			return "", err
 		}

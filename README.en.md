@@ -99,7 +99,7 @@ token-usage uninstall               Stop the service, remove the login start (an
 token-usage uninstall --purge       Standard mode: also delete the whole service folder (all three ledgers and the limit records)
 ```
 
-The background service scans once at start. After that, Codex files are checked for changes every 30 seconds and scanned only when they change, with a fallback scan every 10 minutes; Claude Code and Antigravity are scanned every 10 minutes. The **Scan** button scans all three immediately.
+The background service scans once at start. After that, Codex files are checked for changes every 30 seconds and scanned only when they change; all three sources are also scanned at the configured scan interval (`scan_interval_seconds`, default and minimum 10 minutes). The **Scan** button scans all three immediately.
 
 ## Uninstall
 

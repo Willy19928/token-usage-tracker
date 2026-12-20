@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"strings"
 
 	"modernc.org/sqlite"
@@ -33,13 +34,35 @@ func init() {
 	})
 }
 
+// Version 2 reads every rollout's metadata once more: a rebuild by earlier
+// versions emptied the sessions but kept the marks of files whose provider
+// was read, and a fork's first read skipped its own metadata, so forks rebuilt
+// then lost their provider for good.
+const providerBackfillVersion = "2"
+
 func migrateProviders(ctx context.Context, tx *sql.Tx) error {
-	return execMigration(ctx, tx,
+	if err := execMigration(ctx, tx,
 		`ALTER TABLE sessions ADD COLUMN model_provider TEXT NOT NULL DEFAULT ''`,
 		`CREATE TABLE IF NOT EXISTS provider_backfills(path TEXT PRIMARY KEY)`,
 		`CREATE TABLE IF NOT EXISTS turn_plans(session_id TEXT NOT NULL, turn_id TEXT NOT NULL, plan TEXT NOT NULL, PRIMARY KEY(session_id,turn_id))`,
 		`CREATE TABLE IF NOT EXISTS plan_backfills(path TEXT PRIMARY KEY)`,
-	)
+	); err != nil {
+		return err
+	}
+	var version string
+	err := tx.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='provider_backfill_version'`).Scan(&version)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if version == providerBackfillVersion {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM provider_backfills`); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('provider_backfill_version',?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, providerBackfillVersion)
+	return err
 }
 
 // billingWhere restricts events to subscription or API requests.

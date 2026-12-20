@@ -81,8 +81,10 @@ func migrateServiceModes(ctx context.Context, tx *sql.Tx) error {
 // Version 4 reads them again to keep the mode of a turn that goes on from the
 // session's earlier file, and to keep the counter a thread opening on another
 // thread's compacted context inherits in place of the rewrite mark versions
-// before 1.1.19 gave it.
-const modeBackfillVersion = "4"
+// before 1.1.19 gave it. Version 5 reads them again to give each request the
+// tier in effect at its own record, where earlier versions left a turn whose
+// tier was switched while it ran unknown.
+const modeBackfillVersion = "5"
 
 // SessionFileBefore returns the turn and the thread's service tier where the
 // session's file read just before path left off: the one whose name sorts
@@ -121,17 +123,29 @@ func (s *Store) MarkModeFileChecked(ctx context.Context, path string) error {
 }
 
 // SQLite's lower() folds only ASCII, so events are matched to a home with the
-// same key the Go side uses.
+// same key the Go side uses. tu_mode_rank lets an update keep the modes that
+// rest on stronger evidence.
 func init() {
 	sqlite.MustRegisterDeterministicScalarFunction("tu_home_key", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
 		home, _ := args[0].(string)
 		return fspath.Key(home), nil
+	})
+	sqlite.MustRegisterDeterministicScalarFunction("tu_mode_rank", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		source, _ := args[0].(string)
+		return int64(modeRank(source)), nil
 	})
 }
 
 type TurnMode struct {
 	Home, SessionID, TurnID string
 	Mode                    model.ServiceMode
+}
+
+// EventMode is the mode the thread settings in effect at one request's record
+// give that request.
+type EventMode struct {
+	ID   string
+	Mode model.ServiceMode
 }
 
 func (s *Store) ModeForTurn(ctx context.Context, home, session, turn string) (model.ServiceMode, error) {
@@ -144,12 +158,21 @@ func (s *Store) ModeForTurn(ctx context.Context, home, session, turn string) (mo
 	return m.Normalized(), err
 }
 
+// Service modes come from three sources. An explicit turn_context tier and a
+// diagnostic TurnInput tier describe a whole turn. Thread settings apply from
+// the record that applies them on, so each request takes the tier in effect at
+// its own record, and a tier switched within a turn splits it. The turn's
+// thread settings row holds the tier applied to it last; it stands in for
+// requests read with no tier in effect, such as the first requests of a file
+// that goes on with a turn of the session's earlier file.
+const rankThreadSettings = 2
+
 func modeRank(source string) int {
 	if strings.HasPrefix(source, "jsonl_turn_context") {
 		return 3
 	}
 	if strings.HasPrefix(source, "jsonl_thread_settings") {
-		return 2
+		return rankThreadSettings
 	}
 	if strings.HasPrefix(source, "diagnostic_turn_input") {
 		return 1
@@ -158,10 +181,12 @@ func modeRank(source string) int {
 }
 
 // ReplaceThreadSettingsModes sets the modes a file's thread settings give its
-// turns afresh, in one transaction: the turns it names lose the modes thread
-// settings gave them before, then take items. Explicit and diagnostic modes
+// turns and requests afresh, in one transaction: the turns it names lose their
+// thread settings rows, and the requests read from path in those turns the
+// modes thread settings gave them. Then the turns take items, and the requests
+// whose records the file holds take events. Explicit and diagnostic modes
 // stay.
-func (s *Store) ReplaceThreadSettingsModes(ctx context.Context, home, session string, turns map[string]bool, items []TurnMode) error {
+func (s *Store) ReplaceThreadSettingsModes(ctx context.Context, home, session, path string, turns map[string]bool, items []TurnMode, events []EventMode) error {
 	tx, commit, rollback, err := s.beginWrite(ctx)
 	if err != nil {
 		return err
@@ -175,13 +200,21 @@ func (s *Store) ReplaceThreadSettingsModes(ctx context.Context, home, session st
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE usage_events SET service_mode='unknown',service_tier='',mode_source='unavailable'
-				WHERE session_id=? AND turn_id=? AND tu_home_key(codex_home)=? AND mode_source LIKE 'jsonl\_thread\_settings%' ESCAPE '\'`, session, turn, key); err != nil {
+				WHERE session_id=? AND turn_id=? AND tu_home_key(codex_home)=? AND origin_path=?
+				AND mode_source LIKE 'jsonl\_thread\_settings%' ESCAPE '\'`, session, turn, key, path); err != nil {
 				return err
 			}
 		}
 	}
 	if err := putTurnModes(ctx, tx, items); err != nil {
 		return err
+	}
+	for _, event := range events {
+		m := event.Mode.Normalized()
+		if _, err := tx.ExecContext(ctx, `UPDATE usage_events SET service_mode=?,service_tier=?,mode_source=?
+			WHERE id=? AND tu_mode_rank(mode_source)<=?`, m.ServiceMode, m.ServiceTier, m.ModeSource, event.ID, modeRank(m.ModeSource)); err != nil {
+			return err
+		}
 	}
 	return commit()
 }
@@ -209,6 +242,7 @@ func putTurnModes(ctx context.Context, tx database, items []TurnMode) error {
 		}
 		key := fspath.Key(item.Home)
 		m := item.Mode.Normalized()
+		rank := modeRank(m.ModeSource)
 		var old model.ServiceMode
 		err := tx.QueryRowContext(ctx, `SELECT service_mode,service_tier,mode_source FROM turn_service_modes
 			WHERE codex_home=? AND session_id=? AND turn_id=?`, key, item.SessionID, item.TurnID).Scan(&old.ServiceMode, &old.ServiceTier, &old.ModeSource)
@@ -216,18 +250,21 @@ func putTurnModes(ctx context.Context, tx database, items []TurnMode) error {
 			return err
 		}
 		if err == nil {
-			if modeRank(old.ModeSource) > modeRank(m.ModeSource) {
+			if modeRank(old.ModeSource) > rank {
 				continue
 			}
-			if modeRank(old.ModeSource) == modeRank(m.ModeSource) {
+			// The thread settings row follows the tier applied last; two
+			// different whole-turn tiers leave the turn unknown.
+			if modeRank(old.ModeSource) == rank && rank != rankThreadSettings {
 				if strings.HasSuffix(old.ModeSource, "_conflict") {
 					continue
 				}
 				if old.ServiceMode != m.ServiceMode {
 					m.ServiceMode, m.ServiceTier, m.ModeSource = model.ModeUnknown, "", m.ModeSource+"_conflict"
-				} else if old.ServiceTier == m.ServiceTier && old.ModeSource == m.ModeSource {
-					continue
 				}
+			}
+			if old.ServiceMode == m.ServiceMode && old.ServiceTier == m.ServiceTier && old.ModeSource == m.ModeSource {
+				continue
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO turn_service_modes VALUES(?,?,?,?,?,?)
@@ -235,8 +272,16 @@ func putTurnModes(ctx context.Context, tx database, items []TurnMode) error {
 			service_tier=excluded.service_tier,mode_source=excluded.mode_source`, key, item.SessionID, item.TurnID, m.ServiceMode, m.ServiceTier, m.ModeSource); err != nil {
 			return err
 		}
+		// A whole-turn mode reaches every request with weaker or equal
+		// evidence. The thread settings row reaches only requests read with no
+		// tier of their own; each of the others keeps the tier at its record.
+		below := rank + 1
+		if rank == rankThreadSettings {
+			below = rank
+		}
 		_, err = tx.ExecContext(ctx, `UPDATE usage_events SET service_mode=?,service_tier=?,mode_source=?
-			WHERE session_id=? AND turn_id=? AND tu_home_key(codex_home)=?`, m.ServiceMode, m.ServiceTier, m.ModeSource, item.SessionID, item.TurnID, key)
+			WHERE session_id=? AND turn_id=? AND tu_home_key(codex_home)=? AND tu_mode_rank(mode_source)<?`,
+			m.ServiceMode, m.ServiceTier, m.ModeSource, item.SessionID, item.TurnID, key, below)
 		if err != nil {
 			return err
 		}

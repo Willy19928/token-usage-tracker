@@ -454,7 +454,7 @@ func TestGemini4CacheWritesPricedFromTheirStartDate(t *testing.T) {
 	}
 	before := time.Date(2027, 1, 11, 12, 0, 0, 0, time.UTC)
 	after := time.Date(2027, 1, 12, 0, 0, 0, 0, time.UTC)
-	for name, write := range map[string]float64{"gemini-4-argon": 5, "gemini-4-carbon": 5, "gemini-4-neon": 3.75, "gemini-4-hydrogen": 1.875} {
+	for name, write := range map[string]float64{"gemini-4-argon": 5, "gemini-4-carbon": 5, "gemini-4-neon": 3.75, "gemini-4-hydrogen": 1.875, "gemini-helium": 1.875} {
 		if p := priceAntigravity(record(name), before, nil); p.Priced || p.ReasonKind != "cache_write_rate_missing" {
 			t.Errorf("%s cache writes before 2027-01-12 = %+v", name, p)
 		}
@@ -462,9 +462,6 @@ func TestGemini4CacheWritesPricedFromTheirStartDate(t *testing.T) {
 		if !p.Priced || p.CacheWriteNano != usdNano(1000000, write) {
 			t.Errorf("%s cache writes from 2027-01-12 = %+v, want %v per 1M", name, p, write)
 		}
-	}
-	if p := priceAntigravity(record("gemini-helium"), after, nil); p.Priced {
-		t.Errorf("gemini-helium cache writes have no published rate: %+v", p)
 	}
 }
 

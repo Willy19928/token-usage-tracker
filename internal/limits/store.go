@@ -194,7 +194,47 @@ func Open(directory string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	s := &Store{db: db}
+	if err := s.reopenReportedWindows(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// reportedWindowsReopened marks that Antigravity windows ended by a bucket
+// that was only missing from some readings have been reopened.
+const reportedWindowsReopened = "antigravity_reported_windows_reopened"
+
+// reopenReportedWindows runs once. Before 1.1.20 an Antigravity window ended
+// at its last reading whenever its bucket was missing from a summary: while a
+// disabled bucket reported no reset, or once the bucket left after its reset.
+// A bucket read again after that end had not gone, so its window runs to its
+// reset; one never read again is a bucket that is gone, and keeps its end.
+func (s *Store) reopenReportedWindows(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var done string
+	switch err := tx.QueryRowContext(ctx, `SELECT value FROM meta WHERE key=?`, reportedWindowsReopened).Scan(&done); {
+	case err == nil:
+		return nil
+	case !errors.Is(err, sql.ErrNoRows):
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE windows SET ended_at=0 WHERE provider=? AND ended_at>0 AND ended_at=last_seen
+		AND (EXISTS (SELECT 1 FROM readings AS r WHERE r.provider=windows.provider AND r.account=windows.account
+			AND r.limit_key=windows.limit_key AND r.observed_at>windows.ended_at)
+		OR EXISTS (SELECT 1 FROM latest AS l WHERE l.provider=windows.provider AND l.account=windows.account
+			AND l.limit_key=windows.limit_key AND l.observed_at>windows.ended_at))`, Antigravity); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES(?,'1')`, reportedWindowsReopened); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -729,22 +769,28 @@ func (s *Store) putUsageAccounts(ctx context.Context, home string, minutes map[i
 // TimeRange is a half-open span of time.
 type TimeRange struct{ Since, Until time.Time }
 
+// HomeRange is a span of time in one Codex home.
+type HomeRange struct {
+	Home string
+	TimeRange
+}
+
 // CodexUsageRanges returns the spans within [since, until) in which account
-// was the one using Codex: runs of its minutes not interrupted by another
-// account's.
-func (s *Store) CodexUsageRanges(ctx context.Context, account string, since, until time.Time) ([]TimeRange, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT minute, account FROM codex_usage_accounts WHERE minute>=? AND minute<?
-		ORDER BY minute`, since.Unix()/60*60, until.Unix())
+// was the one counting Codex usage, each in the home where it did: two homes
+// signed in to different accounts at once count each to its own account.
+func (s *Store) CodexUsageRanges(ctx context.Context, account string, since, until time.Time) ([]HomeRange, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT home, minute, account FROM codex_usage_accounts WHERE minute>=? AND minute<?
+		ORDER BY home, minute`, since.Unix()/60*60, until.Unix())
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []TimeRange
+	var out []HomeRange
 	open := false
 	for rows.Next() {
+		var home, owner string
 		var minute int64
-		var owner string
-		if err := rows.Scan(&minute, &owner); err != nil {
+		if err := rows.Scan(&home, &minute, &owner); err != nil {
 			return nil, err
 		}
 		if owner != account {
@@ -752,10 +798,10 @@ func (s *Store) CodexUsageRanges(ctx context.Context, account string, since, unt
 			continue
 		}
 		start, end := time.Unix(minute, 0).UTC(), time.Unix(minute+60, 0).UTC()
-		if open {
+		if open && out[len(out)-1].Home == home {
 			out[len(out)-1].Until = end
 		} else {
-			out = append(out, TimeRange{Since: start, Until: end})
+			out = append(out, HomeRange{Home: home, TimeRange: TimeRange{Since: start, Until: end}})
 			open = true
 		}
 	}

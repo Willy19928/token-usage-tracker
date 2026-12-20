@@ -63,7 +63,7 @@ func TestCodexRewrittenRolloutReadingsTakeTurnTimes(t *testing.T) {
 	}
 	// One account's minutes are joined; the last ends with turn 2.
 	want := []TimeRange{{Since: flat, Until: flat.Add(2*time.Hour + 2*time.Minute)}}
-	if fmt.Sprint(ranges) != fmt.Sprint(want) {
+	if fmt.Sprint(timeRanges(ranges)) != fmt.Sprint(want) {
 		t.Fatalf("usage ranges = %v, want %v", ranges, want)
 	}
 }

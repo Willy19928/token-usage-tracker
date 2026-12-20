@@ -33,8 +33,24 @@ type claudeTotals struct {
 	Total         int64 `json:"total_tokens"`
 }
 
+// monotonicFrom reports whether t could be a later observation of o. Output
+// is compared as a whole: thinking is part of output_tokens, and a copy that
+// first reports its thinking split moves tokens from text to thinking.
 func (t claudeTotals) monotonicFrom(o claudeTotals) bool {
-	return t.Input >= o.Input && t.Cached >= o.Cached && t.CacheCreation >= o.CacheCreation && t.Output >= o.Output && t.Reasoning >= o.Reasoning
+	return t.Input >= o.Input && t.Cached >= o.Cached && t.CacheCreation >= o.CacheCreation && t.Output+t.Reasoning >= o.Output+o.Reasoning
+}
+
+// mergeClaudeCopies keeps the later of two observations of one request, with
+// the earlier timestamp. ok is false when neither can follow the other; the
+// prior copy is then kept.
+func mergeClaudeCopies(prior, r ClaudeRecord) (kept ClaudeRecord, ok bool) {
+	if r.Totals.monotonicFrom(prior.Totals) {
+		if prior.Timestamp < r.Timestamp {
+			r.Timestamp = prior.Timestamp
+		}
+		return r, true
+	}
+	return prior, prior.Totals.monotonicFrom(r.Totals)
 }
 
 type ClaudeRecord struct {
@@ -148,7 +164,7 @@ func OpenClaude(directory string, roots []string) (*Provider, error) {
 		Name: ProviderClaude, Label: "Claude Code", ledger: db, rules: claudeRules, separate1h: true,
 		notes: []string{"fast", "us_region", "haiku_long_context"},
 	}
-	p.scan = func(ctx context.Context) error { _, err := scanClaude(ctx, db, roots); return err }
+	p.scan = func(ctx context.Context) error { _, err := scanClaude(ctx, db, roots, p.ScanInterval); return err }
 	p.load = func(ctx context.Context) ([]Entry, error) { return loadClaude(ctx, db) }
 	return p, nil
 }
@@ -172,7 +188,7 @@ func claudeMessageUsage(u jsValue) jsValue {
 		return u
 	}
 	sums := map[string]float64{}
-	found, hasSplit := false, false
+	found, hasSplit, splitMissing := false, false, false
 	for _, item := range iterations.items {
 		if kind, _ := item.str("type"); kind != "message" {
 			continue
@@ -190,6 +206,8 @@ func claudeMessageUsage(u jsValue) jsValue {
 					sums[key] += v.f
 				}
 			}
+		} else if v, ok := item.get("cache_creation_input_tokens"); ok && v.kind == 'f' && v.f != 0 {
+			splitMissing = true
 		}
 	}
 	if !found {
@@ -212,8 +230,9 @@ func claudeMessageUsage(u jsValue) jsValue {
 	for _, key := range claudeUsageCounts {
 		set(key, jsValue{kind: 'f', f: sums[key]})
 	}
-	// Without a split in any iteration the cache duration stays unknown.
-	if !hasSplit {
+	// The cache duration stays unknown unless every iteration that wrote
+	// to the cache says for how long.
+	if !hasSplit || splitMissing {
 		return out
 	}
 	split := jsValue{kind: 'o', values: map[string]*jsValue{}}
@@ -433,6 +452,8 @@ func parseClaudeEntry(e jsValue, file string, line int64) ([]ClaudeRecord, error
 
 type claudeScan struct {
 	SourceFiles          int      `json:"sourceFiles"`
+	FilesProcessed       int      `json:"filesProcessed"`
+	UnchangedSources     int      `json:"unchangedSources"`
 	InventoryComplete    bool     `json:"inventoryComplete"`
 	MissingSources       int      `json:"missingSources"`
 	Observations         int      `json:"observations"`
@@ -446,7 +467,67 @@ type claudeScan struct {
 	NextScan             string   `json:"nextScan"`
 }
 
-func scanClaude(ctx context.Context, db *ledgerDB, homes []string) (claudeScan, error) {
+// claudeFingerprint is what a transcript's records were last read from. A
+// transcript that still matches is not read again.
+type claudeFingerprint struct {
+	Parser int      `json:"parser"`
+	File   [2]int64 `json:"file"` // size and modification time
+}
+
+// claudeParserVersion must change whenever the same transcript would give
+// different records, so every transcript is read again once.
+const claudeParserVersion = 1
+
+// claudeFingerprintOf stats a transcript; ok is false when it could not be
+// checked.
+func claudeFingerprintOf(file string) (claudeFingerprint, bool) {
+	st, err := os.Stat(file)
+	if err != nil {
+		return claudeFingerprint{}, false
+	}
+	return claudeFingerprint{Parser: claudeParserVersion, File: [2]int64{st.Size(), st.ModTime().UnixNano()}}, true
+}
+
+// readClaudeTranscript returns the records of a transcript's finished lines
+// and how many usage lines could not be read. ok is false when the file could
+// not be read.
+func readClaudeTranscript(file string) (records []ClaudeRecord, invalid int, ok bool) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, 0, false
+	}
+	if len(data) == 0 {
+		return nil, 0, true
+	}
+	// Freeze each source prefix; an unterminated last line is retried next scan.
+	lines := bytes.Split(data, []byte("\n"))
+	// The final element is either empty (terminated file) or an unfinished line.
+	lines = lines[:len(lines)-1]
+	for index, text := range lines {
+		text = bytes.TrimSuffix(text, []byte("\r"))
+		if !bytes.Contains(text, []byte(`"usage"`)) {
+			continue
+		}
+		value, err := parseJS(text)
+		if err != nil {
+			invalid++
+			continue
+		}
+		parsed, err := parseClaudeEntry(value, file, int64(index+1))
+		if err != nil {
+			invalid++
+			continue
+		}
+		records = append(records, parsed...)
+	}
+	return records, invalid, true
+}
+
+// scanClaude imports the transcripts that changed since they were last read.
+// A request saved from a transcript that was not read again is still backed
+// by that transcript, so a copy of it elsewhere is merged with the saved row
+// as if both had been read. interval is the time to the next scan.
+func scanClaude(ctx context.Context, db *ledgerDB, homes []string, interval time.Duration) (claudeScan, error) {
 	var files []string
 	var issues []string
 	complete := true
@@ -479,34 +560,34 @@ func scanClaude(ctx context.Context, db *ledgerDB, homes []string) (claudeScan, 
 		}
 	}
 	files = uniqueStrings(files)
+	var fingerprints map[string]claudeFingerprint
+	if _, err := db.state(ctx, "source-fingerprints", &fingerprints); err != nil {
+		return claudeScan{}, err
+	}
+	nextFingerprints := map[string]claudeFingerprint{}
+	unchanged := map[string]bool{}
 	var raw []ClaudeRecord
-	invalidLines, duplicateLines := 0, 0
+	invalidLines, duplicateLines, processed := 0, 0, 0
 	for _, file := range files {
-		data, err := os.ReadFile(file)
-		if err != nil || len(data) == 0 {
+		source := hashText(file)
+		// Files are checked before they are read, so a change made while
+		// reading is seen by the next scan.
+		fingerprint, checked := claudeFingerprintOf(file)
+		if checked && fingerprints[source] == fingerprint {
+			nextFingerprints[source] = fingerprint
+			unchanged[source] = true
 			continue
 		}
-		// Freeze each source prefix; an unterminated last line is retried next scan.
-		lines := bytes.Split(data, []byte("\n"))
-		// The final element is either empty (terminated file) or an unfinished line.
-		lines = lines[:len(lines)-1]
-		for index, text := range lines {
-			text = bytes.TrimSuffix(text, []byte("\r"))
-			if !bytes.Contains(text, []byte(`"usage"`)) {
-				continue
-			}
-			value, err := parseJS(text)
-			if err != nil {
-				invalidLines++
-				continue
-			}
-			records, err := parseClaudeEntry(value, file, int64(index+1))
-			if err != nil {
-				invalidLines++
-				continue
-			}
-			raw = append(raw, records...)
+		records, invalid, read := readClaudeTranscript(file)
+		if !read {
+			continue
 		}
+		processed++
+		if checked {
+			nextFingerprints[source] = fingerprint
+		}
+		invalidLines += invalid
+		raw = append(raw, records...)
 	}
 
 	rows, err := db.records(ctx)
@@ -530,6 +611,7 @@ func scanClaude(ctx context.Context, db *ledgerDB, homes []string) (claudeScan, 
 			}
 		}
 	}
+	const conflict = "相同請求出現互相衝突的分類計數，保留既有完整值"
 	merged := map[string]ClaudeRecord{}
 	var order []string
 	for _, r := range raw {
@@ -544,14 +626,11 @@ func scanClaude(ctx context.Context, db *ledgerDB, homes []string) (claudeScan, 
 			continue
 		}
 		duplicateLines++
-		if r.Totals.monotonicFrom(prior.Totals) {
-			if prior.Timestamp < r.Timestamp {
-				r.Timestamp = prior.Timestamp
-			}
-			merged[r.ID] = r
-		} else if !prior.Totals.monotonicFrom(r.Totals) {
-			issues = append(issues, "相同請求出現互相衝突的分類計數，保留既有完整值")
+		kept, ok := mergeClaudeCopies(prior, r)
+		if !ok {
+			issues = append(issues, conflict)
 		}
+		merged[r.ID] = kept
 	}
 	byID := make(map[string]ClaudeRecord, len(existing))
 	for _, r := range existing {
@@ -572,11 +651,24 @@ func scanClaude(ctx context.Context, db *ledgerDB, homes []string) (claudeScan, 
 	defer tx.Rollback()
 	for _, id := range order {
 		r := merged[id]
+		before, ok := byID[id]
+		if ok && before.Excluded == "" && unchanged[before.Source] {
+			// The saved copy is still in a transcript that was not read again.
+			duplicateLines++
+			kept, merges := mergeClaudeCopies(before, r)
+			if !merges {
+				issues = append(issues, conflict)
+			}
+			if !merges || kept.Totals == before.Totals {
+				continue
+			}
+			r = kept
+		}
 		next, err := marshalJS(r)
 		if err != nil {
 			return claudeScan{}, err
 		}
-		if before, ok := byID[id]; ok {
+		if ok {
 			if before.Totals.Total > r.Totals.Total {
 				issues = append(issues, "來源請求計數小於已儲存值，保留帳本待核對")
 				continue
@@ -637,15 +729,19 @@ func scanClaude(ctx context.Context, db *ledgerDB, homes []string) (claudeScan, 
 		}
 	}
 	scan := claudeScan{
-		SourceFiles: len(files), InventoryComplete: complete, MissingSources: missing, Observations: len(raw),
+		SourceFiles: len(files), FilesProcessed: processed, UnchangedSources: len(unchanged),
+		InventoryComplete: complete, MissingSources: missing, Observations: len(raw),
 		UniqueSourceRequests: len(merged), DuplicateLines: duplicateLines, InvalidLines: invalidLines,
 		Issues: uniqueStrings(issues), Inserted: inserted, Updated: updated,
-		LastScan: stamp, NextScan: jsISOTime(now.Add(time.Hour)),
+		LastScan: stamp, NextScan: jsISOTime(now.Add(interval)),
 	}
 	if scan.Issues == nil {
 		scan.Issues = []string{}
 	}
 	if err := putState(ctx, tx, "sources", uniqueStrings(append(known, liveList...))); err != nil {
+		return claudeScan{}, err
+	}
+	if err := putState(ctx, tx, "source-fingerprints", nextFingerprints); err != nil {
 		return claudeScan{}, err
 	}
 	if err := putState(ctx, tx, "scan", scan); err != nil {
@@ -692,6 +788,11 @@ func priceClaude(r ClaudeRecord, overrides []DatedOverride) Price {
 	}
 	var input, output, read, write5m, write1h float64
 	if manual != nil {
+		// A custom rate saved without a one-hour write rate cannot price
+		// one-hour writes; they are not costed as free.
+		if manual.CacheWrite1h == nil && r.Cache1h > 0 {
+			return unpriced("cache_write_rate_missing", "自訂費率缺少 1 小時快取寫入單價")
+		}
 		input, output, read, write5m = manual.Input, manual.Output, manual.CacheRead, manual.CacheWrite
 		if manual.CacheWrite1h != nil {
 			write1h = *manual.CacheWrite1h

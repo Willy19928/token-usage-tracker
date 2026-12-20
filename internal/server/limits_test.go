@@ -210,23 +210,30 @@ func TestLimitWindowsCarryTokensAndCost(t *testing.T) {
 	for _, tier := range []string{"default", "priority"} {
 		if _, err := data.InsertEvent(ctx, model.UsageEvent{ID: "e" + tier, SessionID: "s", TurnID: "t" + tier, Timestamp: now.Add(-time.Hour),
 			Model: "gpt-6-astra", Usage: model.TokenUsage{Input: 1000000, Total: 1000000}, ServiceMode: model.ModeFromTier(tier, "jsonl_turn_context"),
-			Provenance: model.ProvenanceSessionJSONL}, ""); err != nil {
+			Provenance: model.ProvenanceSessionJSONL, CodexHome: "h"}, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// An API request in the account's own minutes never uses its limits.
 	if _, err := data.InsertEvent(ctx, model.UsageEvent{ID: "api", SessionID: "s", TurnID: "tapi", Timestamp: now.Add(-time.Hour),
-		Model: "gpt-6-astra", Usage: model.TokenUsage{Input: 700000, Total: 700000}, Provenance: model.ProvenanceSessionJSONL}, ""); err != nil {
+		Model: "gpt-6-astra", Usage: model.TokenUsage{Input: 700000, Total: 700000}, Provenance: model.ProvenanceSessionJSONL, CodexHome: "h"}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := data.PutTurnPlans(ctx, []store.TurnPlan{{SessionID: "s", TurnID: "tdefault", Plan: "pro"},
 		{SessionID: "s", TurnID: "tpriority", Plan: "pro"}, {SessionID: "s", TurnID: "tapi"}}); err != nil {
 		t.Fatal(err)
 	}
-	// Another account's usage in the same window is not this account's.
-	if _, err := data.InsertEvent(ctx, model.UsageEvent{ID: "other", SessionID: "s2", TurnID: "t", Timestamp: now.Add(-30 * time.Minute),
-		Model: "gpt-6-astra", Usage: model.TokenUsage{Input: 500000, Total: 500000}, Provenance: model.ProvenanceSessionJSONL}, ""); err != nil {
-		t.Fatal(err)
+	// Another account's usage in the same window is not this account's, nor
+	// is usage in another Codex home signed in to another account at the
+	// same minute.
+	for _, other := range []model.UsageEvent{
+		{ID: "other", SessionID: "s2", TurnID: "t", Timestamp: now.Add(-30 * time.Minute), CodexHome: "h"},
+		{ID: "other-home", SessionID: "s3", TurnID: "t", Timestamp: now.Add(-time.Hour), CodexHome: "h2"},
+	} {
+		other.Model, other.Usage, other.Provenance = "gpt-6-astra", model.TokenUsage{Input: 500000, Total: 500000}, model.ProvenanceSessionJSONL
+		if _, err := data.InsertEvent(ctx, other, ""); err != nil {
+			t.Fatal(err)
+		}
 	}
 	limitsDir := t.TempDir()
 	st, err := limits.Open(limitsDir)
@@ -240,8 +247,8 @@ func TestLimitWindowsCarryTokensAndCost(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer raw.Close()
-	if _, err := raw.Exec(`INSERT INTO codex_usage_accounts(home,minute,account) VALUES('h',?,'a'),('h',?,'b')`,
-		now.Add(-time.Hour).Unix()/60*60, now.Add(-30*time.Minute).Unix()/60*60); err != nil {
+	if _, err := raw.Exec(`INSERT INTO codex_usage_accounts(home,minute,account) VALUES('h',?,'a'),('h',?,'b'),('h2',?,'b')`,
+		now.Add(-time.Hour).Unix()/60*60, now.Add(-30*time.Minute).Unix()/60*60, now.Add(-time.Hour).Unix()/60*60); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Observe(ctx, limits.Observation{Provider: limits.Codex, Account: "a", Key: "codex:300", WindowMinutes: 300,
@@ -535,6 +542,78 @@ func TestAntigravityLimitWindowsSplitByAccount(t *testing.T) {
 			if window.Tokens != nil {
 				got[window.Account] = *window.Tokens
 			}
+		}
+	}
+	if got["a"] != 110 || got["b"] != 1000 {
+		t.Fatalf("tokens by account = %v, want a=110 b=1000; %s", got, w.Body.String())
+	}
+}
+
+// Claude Code is signed in to one account at a time, like Antigravity: each
+// account's window counts only the usage from while that account was signed in.
+func TestClaudeLimitWindowsSplitByAccount(t *testing.T) {
+	data, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+	home := t.TempDir()
+	dir := filepath.Join(home, "projects", "demo")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var content strings.Builder
+	for i, r := range []struct {
+		ago   time.Duration
+		total int64
+	}{{3 * time.Hour, 100}, {90 * time.Minute, 1000}, {30 * time.Minute, 10}} {
+		fmt.Fprintf(&content, `{"type":"assistant","sessionId":"s1","uuid":"u-%d","requestId":"req_%d","timestamp":%q,`+
+			`"message":{"id":"msg_%d","model":"claude-opus-5-5","usage":{"input_tokens":%d,"output_tokens":0}}}`+"\n",
+			i, i, now.Add(-r.ago).UTC().Format(time.RFC3339), i, r.total)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "session-a.jsonl"), []byte(content.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	claude, err := ledger.OpenClaude(t.TempDir(), []string{home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer claude.Close()
+	if err := claude.Scan(ctx); err != nil || len(claude.Entries()) != 3 {
+		t.Fatalf("entries = %d, %v", len(claude.Entries()), err)
+	}
+	st, err := limits.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for _, sign := range []struct {
+		account string
+		ago     time.Duration
+	}{{"a", 4 * time.Hour}, {"b", 2 * time.Hour}, {"a", time.Hour}} {
+		if err := st.RecordAccount(ctx, limits.Claude, "", limits.Account{ID: sign.account}, now.Add(-sign.ago)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, account := range []string{"a", "b"} {
+		if err := st.Observe(ctx, limits.Observation{Provider: limits.Claude, Account: account, Key: "five_hour", Label: "five_hour",
+			WindowMinutes: 300, UsedPercent: 40, ResetsAt: now.Add(time.Hour), ObservedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &Server{Store: data, Limits: &limits.Manager{Store: st}, Ledgers: []*ledger.Provider{claude}}
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1:43189/api/v1/limits?provider=claude", nil))
+	var body limitsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	got := map[string]int64{}
+	for _, window := range body.Current {
+		if window.Tokens != nil {
+			got[window.Account] = *window.Tokens
 		}
 	}
 	if got["a"] != 110 || got["b"] != 1000 {

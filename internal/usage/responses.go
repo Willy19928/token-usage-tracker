@@ -110,11 +110,12 @@ func (s *Scanner) processResponse(ctx context.Context, env envelope, path, home 
 		}
 	}
 	event := model.UsageEvent{
-		ID:        fmt.Sprintf("jsonl-response:%x", sha256.Sum256([]byte(record.ThreadID+"\x00"+record.ResponseID))),
+		ID:        responseEventID(record.ThreadID, record.ResponseID),
 		SessionID: record.ThreadID, TurnID: record.TurnID, Timestamp: at, ObservedAt: s.Now(),
 		Model: requestModel(record, cursor, meta, previousTurn), Source: firstNonEmpty(cursor.Source, meta.Source, meta.ThreadSource),
 		AgentType: firstNonEmpty(cursor.AgentType, meta.AgentType, "main"), ProjectPath: firstNonEmpty(cursor.ProjectPath, meta.ProjectPath),
 		ThreadTitle: meta.Title, Usage: delta, Provenance: model.ProvenanceSessionJSONL, Confidence: confidence, CodexHome: home,
+		ServiceMode: recordMode(cursor),
 	}
 	if inserted, err := s.Store.InsertEvent(ctx, event, path); err != nil {
 		return err
@@ -124,6 +125,11 @@ func (s *Scanner) processResponse(ctx context.Context, env envelope, path, home 
 		result.Duplicates++
 	}
 	return nil
+}
+
+// responseEventID is the ledger identity of a request's usage record.
+func responseEventID(thread, response string) string {
+	return fmt.Sprintf("jsonl-response:%x", sha256.Sum256([]byte(thread+"\x00"+response)))
 }
 
 // requestModel is the model that served a request: the one it names, else its

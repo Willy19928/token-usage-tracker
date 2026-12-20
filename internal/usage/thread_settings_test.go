@@ -130,29 +130,160 @@ func TestThreadSettingsServiceTierSetsTurnMode(t *testing.T) {
 	}
 }
 
-// A tier switched within one turn leaves that turn's mode unknown, and an
-// explicit turn_context tier still decides over the applied settings.
-func TestThreadSettingsTierConflictAndExplicitTurnContext(t *testing.T) {
-	st, home, path, _ := settingsFixture(t)
+func requestModes(t *testing.T, st *store.Store) map[string]model.ServiceMode {
+	t.Helper()
+	events, err := st.Events(context.Background(), store.EventQuery{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]model.ServiceMode{}
+	for _, event := range events {
+		out[event.ID] = event.ServiceMode
+	}
+	return out
+}
+
+func requestMode(t *testing.T, st *store.Store, response string) model.ServiceMode {
+	t.Helper()
+	m, ok := requestModes(t, st)[responseEventID(settingsThread, response)]
+	if !ok {
+		t.Fatalf("request %s not counted", response)
+	}
+	return m
+}
+
+// A tier switched while a turn runs (/fast toggled mid-turn) applies from its
+// record on: the requests before it keep the old tier, the ones after take the
+// new one. An explicit turn_context tier still decides for its whole turn.
+func TestThreadSettingsTierSwitchWithinTurnAndExplicitTurnContext(t *testing.T) {
+	for _, incremental := range []bool{false, true} {
+		t.Run(fmt.Sprint(incremental), func(t *testing.T) {
+			st, home, path, _ := settingsFixture(t)
+			parts := []string{
+				`{"type":"session_meta","payload":{"id":"` + settingsThread + `"}}` + "\n" +
+					settingsLine(settingsThread, "gpt-6.3-astra", `"priority"`) + startedLine("mixed") +
+					modelRecord("mixed", "mixed-a", "", 10),
+				settingsLine(settingsThread, "gpt-6.3-astra", `"default"`) +
+					modelRecordTotal("mixed", "mixed-b", "", 20, 30),
+				settingsLine(settingsThread, "gpt-6.3-astra", `"priority"`) +
+					modelRecordTotal("mixed", "mixed-c", "", 5, 35) +
+					startedLine("explicit") +
+					`{"type":"turn_context","payload":{"turn_id":"explicit","model":"gpt-6.3-astra","service_tier":"default"}}` + "\n" +
+					modelRecord("explicit", "explicit-a", "", 30) +
+					settingsLine(settingsThread, "gpt-6.3-astra", `null`) + startedLine("cleared") + modelRecord("cleared", "cleared-a", "", 40),
+			}
+			for _, part := range parts {
+				appendAccounting(t, path, part)
+				if incremental {
+					scanResponses(t, st, home)
+				}
+			}
+			scanResponses(t, st, home)
+			for response, want := range map[string]string{"mixed-a": model.ModeFast, "mixed-b": model.ModeStandard, "mixed-c": model.ModeFast} {
+				if m := requestMode(t, st, response); m.ServiceMode != want || m.ModeSource != "jsonl_thread_settings" {
+					t.Fatalf("%s mode=%+v want %s", response, m, want)
+				}
+			}
+			if m := requestMode(t, st, "explicit-a"); m.ServiceMode != model.ModeStandard || m.ModeSource != "jsonl_turn_context" {
+				t.Fatalf("explicit turn mode=%+v", m)
+			}
+			// A null tier says nothing; the turn has no tier of its own.
+			if m := requestMode(t, st, "cleared-a"); m.ServiceMode != model.ModeUnknown {
+				t.Fatalf("null tier turn mode=%+v", m)
+			}
+			s, err := st.Summary(context.Background(), model.Filter{})
+			if err != nil || s.Modes.Fast.Total != 15 || s.Modes.Unknown.Total != 40 {
+				t.Fatalf("mode totals %+v %v", s.Modes, err)
+			}
+		})
+	}
+}
+
+// A ledger whose turn was left unknown by a tier switched within it, as
+// earlier versions recorded it, gives each request its own tier once opened
+// with this version, and a rebuild leaves no trace of the old turn mode.
+func TestUpgradeSplitsTurnWithSwitchedTier(t *testing.T) {
+	ctx := context.Background()
+	st, home, path, dbPath := settingsFixture(t)
 	appendAccounting(t, path, `{"type":"session_meta","payload":{"id":"`+settingsThread+`"}}`+"\n"+
 		settingsLine(settingsThread, "gpt-6.3-astra", `"priority"`)+startedLine("mixed")+
-		modelRecord("mixed", "mixed-a", "", 10)+settingsLine(settingsThread, "gpt-6.3-astra", `"default"`)+
-		modelRecordTotal("mixed", "mixed-b", "", 20, 30)+
-		startedLine("explicit")+
-		`{"type":"turn_context","payload":{"turn_id":"explicit","model":"gpt-6.3-astra","service_tier":"priority"}}`+"\n"+
-		modelRecord("explicit", "explicit-a", "", 30)+
-		settingsLine(settingsThread, "gpt-6.3-astra", `null`)+startedLine("cleared")+modelRecord("cleared", "cleared-a", "", 40))
+		newerTurnContext("mixed", "gpt-6.3-astra")+modelRecord("mixed", "mixed-a", "", 10)+
+		settingsLine(settingsThread, "gpt-6.3-astra", `"default"`)+modelRecordTotal("mixed", "mixed-b", "", 20, 30))
 	scanResponses(t, st, home)
-	events := turnModes(t, st)
-	if m := events["mixed"].ServiceMode; m.ServiceMode != model.ModeUnknown || !strings.HasSuffix(m.ModeSource, "_conflict") {
-		t.Fatalf("mixed turn mode=%+v", m)
+	st.Close()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if m := events["explicit"].ServiceMode; m.ServiceMode != model.ModeFast || m.ModeSource != "jsonl_turn_context" {
-		t.Fatalf("explicit turn mode=%+v", m)
+	for _, q := range []string{
+		`UPDATE turn_service_modes SET service_mode='unknown',service_tier='',mode_source='jsonl_thread_settings_conflict'`,
+		`UPDATE usage_events SET service_mode='unknown',service_tier='',mode_source='jsonl_thread_settings_conflict'`,
+		`UPDATE meta SET value='4' WHERE key='mode_backfill_version'`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
 	}
-	if m := events["cleared"].ServiceMode; m.ServiceMode != model.ModeUnknown {
-		t.Fatalf("null tier turn mode=%+v", m)
+	db.Close()
+	if st, err = store.Open(dbPath); err != nil {
+		t.Fatal(err)
 	}
+	defer st.Close()
+	check := func(label string) {
+		t.Helper()
+		if a, b := requestMode(t, st, "mixed-a"), requestMode(t, st, "mixed-b"); a.ServiceMode != model.ModeFast || b.ServiceMode != model.ModeStandard {
+			t.Fatalf("%s: mixed-a=%+v mixed-b=%+v", label, a, b)
+		}
+	}
+	scanResponses(t, st, home)
+	check("upgraded")
+	if _, err := (&Scanner{Store: st}).Scan(ctx, []string{home}, true); err != nil {
+		t.Fatal(err)
+	}
+	check("rebuilt")
+}
+
+// A turn that goes on in the session's next file keeps, for the next file's
+// requests, the tier its earlier file applied last, while the earlier file's
+// requests keep theirs, also when both files are read again after an upgrade.
+func TestTurnSwitchedInEarlierFileKeepsEachRequestsTier(t *testing.T) {
+	st, home, _, dbPath := settingsFixture(t)
+	dir := filepath.Join(home, "sessions")
+	meta := `{"type":"session_meta","payload":{"id":"` + settingsThread + `"}}` + "\n"
+	appendAccounting(t, filepath.Join(dir, "rollout-2026-09-08T01-00-00-"+settingsThread+".jsonl"), meta+
+		settingsLine(settingsThread, "gpt-6.3-astra", `"priority"`)+startedLine("spanning")+
+		newerTurnContext("spanning", "gpt-6.3-astra")+modelRecord("spanning", "first-a", "", 10)+
+		settingsLine(settingsThread, "gpt-6.3-astra", `"default"`)+modelRecordTotal("spanning", "first-b", "", 20, 30))
+	appendAccounting(t, filepath.Join(dir, "rollout-2026-09-08T02-00-00-"+settingsThread+".jsonl"), meta+
+		modelRecordTotal("spanning", "first-c", "", 5, 35))
+	want := map[string]string{"first-a": model.ModeFast, "first-b": model.ModeStandard, "first-c": model.ModeStandard}
+	check := func(label string) {
+		t.Helper()
+		for response, mode := range want {
+			if m := requestMode(t, st, response); m.ServiceMode != mode {
+				t.Fatalf("%s: %s mode=%+v want %s", label, response, m, mode)
+			}
+		}
+	}
+	scanResponses(t, st, home)
+	check("live")
+	st.Close()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`UPDATE meta SET value='4' WHERE key='mode_backfill_version'`)
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err = store.Open(dbPath); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	scanResponses(t, st, home)
+	check("read again")
 }
 
 // A ledger from a version that ignored thread settings already marked every

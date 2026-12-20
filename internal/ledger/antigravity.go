@@ -105,7 +105,10 @@ func OpenAntigravity(directory, geminiHome string) (*Provider, error) {
 		Name: ProviderAntigravity, Label: "Antigravity", ledger: db, rules: antigravityRules,
 		notes: []string{"gemini_long_context", "routing_model"},
 	}
-	p.scan = func(ctx context.Context) error { _, err := scanAntigravity(ctx, db, geminiHome); return err }
+	p.scan = func(ctx context.Context) error {
+		_, err := scanAntigravity(ctx, db, geminiHome, p.ScanInterval)
+		return err
+	}
 	p.load = func(ctx context.Context) ([]Entry, error) { return loadAntigravity(ctx, db) }
 	return p, nil
 }
@@ -221,7 +224,7 @@ type agFingerprint struct {
 
 // antigravityParserVersion must change whenever the same files would give
 // different records, so every conversation is read again once.
-const antigravityParserVersion = 3
+const antigravityParserVersion = 4
 
 // fingerprint stats the conversation's files; ok is false when one could not
 // be checked.
@@ -514,10 +517,11 @@ type agConversation struct {
 	// missing or unreadable, so transcript counters are used instead; an empty
 	// map means it was read fine but holds no usage metadata yet.
 	Turns map[int64]agTurn
-	// Planner lists the planner response steps in order, and Times the time
-	// each one recorded.
-	Planner []int64
-	Times   map[int64]time.Time
+	// Billed lists the steps that call a model, in order: planner responses
+	// and checkpoints, which summarize a long conversation. Times holds the
+	// time each one recorded.
+	Billed []int64
+	Times  map[int64]time.Time
 }
 
 // agStepTime reads a step's google.protobuf.Timestamp (field 1 of its
@@ -587,7 +591,10 @@ func readConversationDB(ctx context.Context, path string) (conv agConversation, 
 	rows.Close()
 	conv.Turns = steps
 	conv.Times = map[int64]time.Time{}
-	stepRows, err := db.QueryContext(ctx, `SELECT idx, metadata FROM steps WHERE step_type=15 ORDER BY idx`)
+	// The steps that call a model: planner responses (15) and checkpoints
+	// (23), whose model call summarizes the conversation so far. Field 9 of
+	// a step's metadata holds its usage.
+	stepRows, err := db.QueryContext(ctx, `SELECT idx, metadata FROM steps WHERE step_type IN (15,23) ORDER BY idx`)
 	if err != nil {
 		return conv, false
 	}
@@ -598,7 +605,7 @@ func readConversationDB(ctx context.Context, path string) (conv agConversation, 
 		if err := stepRows.Scan(&idx, &data); err != nil {
 			continue
 		}
-		conv.Planner = append(conv.Planner, idx)
+		conv.Billed = append(conv.Billed, idx)
 		blob, ok := data.([]byte)
 		if !ok {
 			continue
@@ -636,12 +643,8 @@ var (
 	agNonSlug         = regexp.MustCompile(`[^a-z0-9.]+`)
 	agEdgeDashes      = regexp.MustCompile(`^-+|-+$`)
 	agDashRuns        = regexp.MustCompile(`-{2,}`)
-	// A step that names no choice reports the model ID it was served by, which
-	// may carry a serving variant of the chosen model ("gemini-4-argon-s").
-	// Gemini 3.8 Flash names its tier the same way, in its label and its ID.
-	agServingVariant = regexp.MustCompile(`^(gemini-\d+(?:\.\d+)?-[a-z]+)-(?:s|trial)$|^(gemini-3\.8-flash)-(?:tiered|n)$`)
-	agKnownPrefix    = regexp.MustCompile(`^(gemini|claude|gpt)-`)
-	agProRouteLabel  = regexp.MustCompile(`(?i)^Gemini 3\.1 Pro(?: \((?:High|Medium|Low)\))?$`)
+	agKnownPrefix     = regexp.MustCompile(`^(gemini|claude|gpt)-`)
+	agProRouteLabel   = regexp.MustCompile(`(?i)^Gemini 3\.1 Pro(?: \((?:High|Medium|Low)\))?$`)
 )
 
 func normalizeAGModel(name string) string {
@@ -657,9 +660,7 @@ func normalizeAGModel(name string) string {
 	if slug == "" {
 		return ""
 	}
-	if m := agServingVariant.FindStringSubmatch(slug); m != nil {
-		slug = m[1] + m[2]
-	}
+	slug = agServedBase(slug)
 	for _, marker := range []string{"gemini", "claude", "gpt"} {
 		if index := strings.Index(slug, marker); index >= 0 {
 			slug = slug[index:]
@@ -672,6 +673,66 @@ func normalizeAGModel(name string) string {
 	return "antigravity-" + slug
 }
 
+// A step that names no choice reports the model ID it was served by, which
+// may add to the model's name a serving variant ("gemini-4-argon-s",
+// "gemini-4-neon-a"), a tier ("gemini-3.8-flash-tiered") or a thinking level
+// ("gemini-4-hydrogen-tiered-xhigh"). An Orchestrator planner reports its
+// role and model ("gemini-pro-orchestrator-neon").
+var (
+	agServingSuffix      = regexp.MustCompile(`-(?:s|trial|a|n|tiered|xhigh|high|medium|low)$`)
+	agOrchestratorServed = regexp.MustCompile(`^gemini-pro-orchestrator-([a-z]+)$`)
+	agGeminiGeneration   = regexp.MustCompile(`^gemini-(?:4-)?([a-z]+)$`)
+)
+
+// agServedBase returns the Gemini model a served ID stands for, as named in
+// the ID. Only parts that leave a known model are removed, so a distinct
+// model ("gemini-3.5-flash-lite") keeps its own name.
+func agServedBase(slug string) string {
+	if !strings.HasPrefix(slug, "gemini-") {
+		return slug
+	}
+	base := slug
+	if m := agOrchestratorServed.FindStringSubmatch(base); m != nil {
+		base = "gemini-" + m[1]
+	}
+	for {
+		if _, ok := agGeminiModel(base); ok {
+			return base
+		}
+		trimmed := agServingSuffix.ReplaceAllString(base, "")
+		if trimmed == base {
+			return slug
+		}
+		base = trimmed
+	}
+}
+
+// agGeminiModels are the Gemini models with built-in rates.
+var agGeminiModels = func() map[string]bool {
+	out := map[string]bool{}
+	for _, row := range geminiRateCards {
+		out[row.Model] = true
+	}
+	return out
+}()
+
+// agGeminiModel returns the rate-card key of a Gemini model. Gemini 4 models
+// are named with and without their generation ("gemini-4-neon", and
+// "gemini-neon" since Antigravity 2.42); both name one model.
+func agGeminiModel(name string) (string, bool) {
+	if agGeminiModels[name] {
+		return name, true
+	}
+	if m := agGeminiGeneration.FindStringSubmatch(name); m != nil {
+		for _, key := range []string{"gemini-4-" + m[1], "gemini-" + m[1]} {
+			if agGeminiModels[key] {
+				return key, true
+			}
+		}
+	}
+	return "", false
+}
+
 // Orchestrator is a picker option, not a model: a planner (Carbon, Argon or Neon,
 // named in the option) plans and reviews, and Gemini 4 Hydrogen implements.
 // Its steps report the role in their model id, so each step is priced as the
@@ -681,7 +742,7 @@ var agOrchestratorOption = regexp.MustCompile(`(?i)^\s*orchestrator\s*\(\s*(carb
 // agOrchestratorPlanner returns the planner model of an Orchestrator option.
 func agOrchestratorPlanner(label string) string {
 	if m := agOrchestratorOption.FindStringSubmatch(label); m != nil {
-		return "gemini-4-" + strings.ToLower(m[1])
+		return agCanonical("gemini-" + m[1])
 	}
 	return ""
 }
@@ -693,7 +754,7 @@ func agStepModel(model, planner, reported string) string {
 	}
 	switch {
 	case agWorkerStep(reported):
-		return "gemini-4-hydrogen"
+		return agCanonical("gemini-hydrogen")
 	case strings.Contains(strings.ToLower(reported), "orchestrator"), model == "antigravity-orchestrator":
 		return planner
 	}
@@ -813,22 +874,23 @@ func (r *AntigravityRecord) setTurn(turn *agTurn) {
 }
 
 // parseAntigravityConversation reads one conversation: its transcript when it
-// has one, and its database for every planner response the transcript does
-// not hold. Those are a conversation run by another agent, which has no
+// has one, and its database for every billed step the transcript does not
+// hold. Those are a conversation run by another agent, which has no
 // transcript, and the start of a long conversation, which Antigravity trims
-// from the transcript. readFully is false when a file could not be read in
-// full, so a later read may give better records.
-func parseAntigravityConversation(ctx context.Context, source agSource) (records []AntigravityRecord, readFully bool) {
+// from the transcript. invalid counts the transcript lines that are not
+// JSON. readFully is false when a file could not be read in full, so a later
+// read may give better records.
+func parseAntigravityConversation(ctx context.Context, source agSource) (records []AntigravityRecord, invalid int, readFully bool) {
 	conv, readFully := readConversationDB(ctx, source.DB)
 	fromDB := agDatabaseRecords(conv, hashText(agSessionName(source.Path)))
 	if source.Transcript == "" {
-		return fromDB, readFully
+		return fromDB, 0, readFully
 	}
 	data, err := os.ReadFile(source.Transcript)
 	if err != nil {
-		return nil, false
+		return nil, 0, false
 	}
-	records = parseAntigravityTranscript(source.Transcript, conv, data)
+	records, invalid, unfinished := parseAntigravityTranscript(source.Transcript, conv, data)
 	covered := make(map[string]bool, len(records))
 	for _, record := range records {
 		covered[record.key()] = true
@@ -838,17 +900,18 @@ func parseAntigravityConversation(ctx context.Context, source agSource) (records
 			records = append(records, record)
 		}
 	}
-	return records, readFully
+	return records, invalid, readFully && !unfinished
 }
 
 // agDatabaseRecords reads a conversation from its database alone, emitting one
-// record per planner response with recorded usage. The model is followed as
-// the transcript would follow it: the choice each step names, and the
-// Orchestrator roles.
+// record per billed step with recorded usage. The model is followed as the
+// transcript would follow it: the choice each step names, and the
+// Orchestrator roles. A checkpoint names no model, so the conversation's
+// model carries on.
 func agDatabaseRecords(conv agConversation, session string) []AntigravityRecord {
 	var out []AntigravityRecord
 	currentModel, planner := "", ""
-	for _, idx := range conv.Planner {
+	for _, idx := range conv.Billed {
 		turn, found := conv.Turns[idx]
 		if !found {
 			continue
@@ -889,14 +952,17 @@ func agDatabaseRecords(conv agConversation, session string) []AntigravityRecord 
 }
 
 // parseAntigravityTranscript walks one transcript from the start, emitting one
-// record per billed planner response.
-func parseAntigravityTranscript(file string, conv agConversation, data []byte) []AntigravityRecord {
+// record per billed planner response and checkpoint. A line that is not JSON
+// is skipped and counted in invalid; unfinished is set when that line is the
+// last one and has no line end yet, so it may still be being written.
+func parseAntigravityTranscript(file string, conv agConversation, data []byte) (out []AntigravityRecord, invalid int, unfinished bool) {
 	raw := string(data)
 	if jsTrim(raw) == "" {
-		return nil
+		return nil, 0, false
 	}
 	var lines []string
-	for _, line := range strings.Split(raw, "\n") {
+	split := strings.Split(raw, "\n")
+	for _, line := range split {
 		line = jsTrim(strings.TrimSuffix(line, "\r"))
 		if line != "" {
 			lines = append(lines, line)
@@ -907,45 +973,56 @@ func parseAntigravityTranscript(file string, conv agConversation, data []byte) [
 	for i, line := range lines {
 		if value, err := parseJS([]byte(line)); err == nil {
 			events[i], parsed[i] = value, true
+		} else {
+			invalid++
 		}
+	}
+	if n := len(lines); n > 0 && !parsed[n-1] && jsTrim(split[len(split)-1]) != "" {
+		invalid, unfinished = invalid-1, true
 	}
 	steps := conv.Turns
 	selections := selectionTimeline(events, parsed)
 	session := hashText(agSessionName(file))
-	// The line and time of the latest planner response for each step index.
-	// Only that response may take the step's database record.
+	// The line and time of the latest billed step for each step index. Only
+	// that step may take the step's database record.
 	type stepUse struct {
 		line int
 		at   string
 	}
 	latest := map[int64]stepUse{}
-	plannerStep := func(event jsValue) (int64, bool) {
-		if kind, _ := event.str("type"); kind != "PLANNER_RESPONSE" {
+	billedStep := func(event jsValue) (int64, bool) {
+		kind, _ := event.str("type")
+		if kind != "PLANNER_RESPONSE" && kind != "CHECKPOINT" {
 			return 0, false
 		}
 		value, ok := event.get("step_index")
 		if !ok || value.kind != 'f' || math.IsInf(value.f, 0) || math.IsNaN(value.f) {
 			return 0, false
 		}
-		return safeIntFloat(value.f)
+		n, ok := safeIntFloat(value.f)
+		// A checkpoint that records no usage made no model call, so it is no
+		// use of its step index.
+		if ok && kind == "CHECKPOINT" && transcriptUsage(event) == nil && steps[n].Usage == nil {
+			return 0, false
+		}
+		return n, ok
 	}
 	for i := range lines {
 		if !parsed[i] {
-			break
+			continue
 		}
-		if n, ok := plannerStep(events[i]); ok {
+		if n, ok := billedStep(events[i]); ok {
 			at, _ := events[i].str("created_at")
 			latest[n] = stepUse{i, at}
 		}
 	}
 
-	var out []AntigravityRecord
 	currentModel, planner := "", ""
 	var contextTokens, previousContext int64
 	lastPlannerModel, hasLastPlanner := "", false
 	for i := range lines {
 		if !parsed[i] {
-			break
+			continue
 		}
 		event := events[i]
 		kind, _ := event.str("type")
@@ -961,7 +1038,7 @@ func parseAntigravityTranscript(file string, conv agConversation, data []byte) [
 		var turn *agTurn
 		stepValue, hasStepValue := event.get("step_index")
 		superseded := ""
-		if n, ok := plannerStep(event); ok {
+		if n, ok := billedStep(event); ok {
 			if use := latest[n]; use.line != i {
 				// An earlier use of a reused step index; the database holds
 				// the latest use, not this one.
@@ -1026,7 +1103,15 @@ func parseAntigravityTranscript(file string, conv agConversation, data []byte) [
 		}
 		var delta agTotals
 		billed := false
-		if kind == "PLANNER_RESPONSE" {
+		switch {
+		case kind == "CHECKPOINT":
+			// A checkpoint is billed only by its recorded usage, and leaves the
+			// context estimate of the planner responses as it was.
+			if exact != nil {
+				delta = agExactTotals(exact)
+				billed = delta.Total > 0
+			}
+		case kind == "PLANNER_RESPONSE":
 			if exact != nil {
 				delta = agExactTotals(exact)
 				billed = delta.Total > 0
@@ -1039,7 +1124,7 @@ func parseAntigravityTranscript(file string, conv agConversation, data []byte) [
 				if dbContext > 0 {
 					contextTokens = dbContext
 				}
-				if hasLastPlanner && modelName != lastPlannerModel {
+				if hasLastPlanner && agCanonical(modelName) != agCanonical(lastPlannerModel) {
 					previousContext = 0
 				}
 				inputDelta := contextTokens - previousContext
@@ -1086,11 +1171,13 @@ func parseAntigravityTranscript(file string, conv agConversation, data []byte) [
 			}
 		}
 		out = append(out, record)
-		previousContext = contextTokens
-		lastPlannerModel, hasLastPlanner = modelName, true
+		if kind == "PLANNER_RESPONSE" {
+			previousContext = contextTokens
+			lastPlannerModel, hasLastPlanner = modelName, true
+		}
 		contextTokens += eventContext
 	}
-	return out
+	return out, invalid, unfinished
 }
 
 func transcriptUsage(event jsValue) *agUsage {
@@ -1121,8 +1208,11 @@ func (v jsValue) safeIntSelf() (int64, bool) {
 // ---- scan ----
 
 type agScan struct {
-	FilesProcessed        int      `json:"filesProcessed"`
-	UnchangedSources      int      `json:"unchangedSources"`
+	FilesProcessed   int `json:"filesProcessed"`
+	UnchangedSources int `json:"unchangedSources"`
+	// InvalidLines counts the transcript lines read this scan that are not
+	// JSON; each is skipped.
+	InvalidLines          int      `json:"invalidLines"`
 	Observations          int      `json:"observations"`
 	CorrectedRecords      int      `json:"correctedRecords"`
 	AccountingRevision    int      `json:"accountingRevision"`
@@ -1134,7 +1224,7 @@ type agScan struct {
 	NextScan              string   `json:"nextScan"`
 }
 
-func scanAntigravity(ctx context.Context, db *ledgerDB, geminiHome string) (agScan, error) {
+func scanAntigravity(ctx context.Context, db *ledgerDB, geminiHome string, interval time.Duration) (agScan, error) {
 	var known []string
 	if found, err := db.state(ctx, "known-sources", &known); err != nil {
 		return agScan{}, err
@@ -1182,7 +1272,58 @@ func scanAntigravity(ctx context.Context, db *ledgerDB, geminiHome string) (agSc
 	defer tx.Rollback()
 	now := time.Now()
 	stamp := jsISOTime(now)
-	observations, corrected, processed, unchanged := 0, 0, 0, 0
+	observations, corrected, processed, unchanged, invalidLines := 0, 0, 0, 0, 0
+	// put saves a record. A new use of a step replaces the saved record of
+	// its key outright; otherwise the richer of the two is kept.
+	put := func(record AntigravityRecord, newUse bool) error {
+		id := record.key()
+		old, found := existing[id]
+		upsert := `INSERT INTO records(id,payload) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload`
+		if !newUse {
+			upsert += ` WHERE NOT(json_extract(records.payload,'$.precision')='recorded' AND json_extract(excluded.payload,'$.precision')='estimated')`
+		}
+		var prior AntigravityRecord
+		if found && !newUse {
+			if err := jsonUnmarshal(old.Payload, &prior); err != nil {
+				return err
+			}
+			// Never replace a richer exact split with transcript-only or estimated data.
+			if prior.Precision == "recorded" && record.Precision != "recorded" {
+				return nil
+			}
+			// A step read from its transcript keeps the model the transcript
+			// showed when the transcript is later gone.
+			if record.Source == agSourceDatabase && prior.Source != agSourceDatabase {
+				return nil
+			}
+			if prior.AccountingRevision >= 3 && prior.fromDatabaseUsage() && record.TokenSource == "transcript-counters" {
+				return nil
+			}
+			record.RecoveryEvidence = prior.RecoveryEvidence
+		}
+		next, err := marshalJS(record)
+		if err != nil {
+			return err
+		}
+		if found && !newUse {
+			if prior.Totals != record.Totals || prior.Precision != record.Precision {
+				if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO record_revisions VALUES(?,?,?,?,?,?)`,
+					id, hashText(old.Payload), old.Payload, next, "native-usage-schema-v3", stamp); err != nil {
+					return err
+				}
+				corrected++
+			} else if old.Payload == next {
+				observations++
+				return nil
+			}
+		}
+		if _, err := tx.ExecContext(ctx, upsert, id, next); err != nil {
+			return err
+		}
+		existing[id] = rawRecord{ID: id, Payload: next}
+		observations++
+		return nil
+	}
 	for _, source := range sources {
 		// Files are checked before they are read, so a change made while
 		// reading is seen by the next scan.
@@ -1192,68 +1333,50 @@ func scanAntigravity(ctx context.Context, db *ledgerDB, geminiHome string) (agSc
 			unchanged++
 			continue
 		}
-		records, readFully := parseAntigravityConversation(ctx, source)
+		records, invalid, readFully := parseAntigravityConversation(ctx, source)
 		processed++
+		invalidLines += invalid
 		if checked && readFully {
 			nextFingerprints[source.Path] = fingerprint
 		}
 		for _, record := range records {
-			id := record.key()
-			next, err := marshalJS(record)
-			if err != nil {
-				return agScan{}, err
+			newUse := false
+			if record.StepIndex != nil && record.Superseded == "" {
+				if old, found := existing[record.key()]; found {
+					var prior AntigravityRecord
+					if err := jsonUnmarshal(old.Payload, &prior); err != nil {
+						return agScan{}, err
+					}
+					if !prior.sameUse(record) {
+						// The step index was reused, after a rewind or in a new
+						// CLI turn: the saved request is an earlier use, kept
+						// with everything it recorded.
+						prior.Superseded = prior.Timestamp
+						if err := put(prior, false); err != nil {
+							return agScan{}, err
+						}
+						newUse = true
+					}
+				}
 			}
-			if old, ok := existing[id]; ok {
-				var prior AntigravityRecord
-				if err := jsonUnmarshal(old.Payload, &prior); err != nil {
+			if record.Superseded != "" && !record.fromDatabaseUsage() {
+				if err := takeSavedUsage(ctx, tx, existing, &record); err != nil {
 					return agScan{}, err
 				}
-				// Never replace a richer exact split with transcript-only or estimated data.
-				if prior.Precision == "recorded" && record.Precision != "recorded" {
-					continue
-				}
-				// A step read from its transcript keeps the model the transcript
-				// showed when the transcript is later gone.
-				if record.Source == agSourceDatabase && prior.Source != agSourceDatabase {
-					continue
-				}
-				if prior.AccountingRevision >= 3 && (prior.TokenSource == "gen-metadata" || prior.TokenSource == "steps-metadata") && record.TokenSource == "transcript-counters" {
-					continue
-				}
-				record.RecoveryEvidence = prior.RecoveryEvidence
-				if record.RecoveryEvidence != nil {
-					if next, err = marshalJS(record); err != nil {
-						return agScan{}, err
-					}
-				}
-				if prior.Totals != record.Totals || prior.Precision != record.Precision {
-					if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO record_revisions VALUES(?,?,?,?,?,?)`,
-						id, hashText(old.Payload), old.Payload, next, "native-usage-schema-v3", stamp); err != nil {
-						return agScan{}, err
-					}
-					corrected++
-				} else if old.Payload == next {
-					observations++
-					continue
-				}
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO records(id,payload) VALUES(?,?)
-				ON CONFLICT(id) DO UPDATE SET payload=excluded.payload
-				WHERE NOT(json_extract(records.payload,'$.precision')='recorded' AND json_extract(excluded.payload,'$.precision')='estimated')`, id, next); err != nil {
+			if err := put(record, newUse); err != nil {
 				return agScan{}, err
 			}
-			existing[id] = rawRecord{ID: id, Payload: next}
-			observations++
 		}
 	}
 	if missingSessions == nil {
 		missingSessions = []string{}
 	}
 	scan := agScan{
-		FilesProcessed: processed, UnchangedSources: unchanged, Observations: observations, CorrectedRecords: corrected,
+		FilesProcessed: processed, UnchangedSources: unchanged, InvalidLines: invalidLines, Observations: observations, CorrectedRecords: corrected,
 		AccountingRevision: antigravityAccountingRevision, SourceFiles: len(sources), InventoryComplete: complete,
 		MissingSources: missing, MissingSourceSessions: missingSessions,
-		LastScan: stamp, NextScan: jsISOTime(now.Add(time.Hour)),
+		LastScan: stamp, NextScan: jsISOTime(now.Add(interval)),
 	}
 	for _, source := range sources {
 		known = append(known, source.Path)
@@ -1273,11 +1396,79 @@ func scanAntigravity(ctx context.Context, db *ledgerDB, geminiHome string) (agSc
 	return scan, tx.Commit()
 }
 
+// fromDatabaseUsage reports a record whose usage came from the conversation
+// database, with its response ID and thinking split.
+func (r AntigravityRecord) fromDatabaseUsage() bool {
+	return r.TokenSource == "gen-metadata" || r.TokenSource == "steps-metadata"
+}
+
+// sameUse reports whether two records of one step key are the same request:
+// the same response ID, or without one, the same second. A database time is
+// less than a second after the transcript's, which has whole seconds.
+func (r AntigravityRecord) sameUse(other AntigravityRecord) bool {
+	if r.ResponseID != nil && *r.ResponseID != "" && other.ResponseID != nil && *other.ResponseID != "" {
+		return *r.ResponseID == *other.ResponseID
+	}
+	a, okA := parseJSTime(r.Timestamp)
+	b, okB := parseJSTime(other.Timestamp)
+	return okA && okB && a.Truncate(time.Second).Equal(b.Truncate(time.Second))
+}
+
+// takeSavedUsage gives an earlier use of a reused step, which only its
+// transcript counters still describe, the database usage saved for it while
+// it was the latest use: the step's record then, or a revision of it. The
+// counts must agree.
+func takeSavedUsage(ctx context.Context, tx *sql.Tx, existing map[string]rawRecord, record *AntigravityRecord) error {
+	latest := *record
+	latest.Superseded = ""
+	id := latest.key()
+	var payloads []string
+	if row, ok := existing[id]; ok {
+		payloads = append(payloads, row.Payload)
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT old_payload FROM record_revisions WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var payload string
+		if err := rows.Scan(&payload); err != nil {
+			rows.Close()
+			return err
+		}
+		payloads = append(payloads, payload)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	t := record.Totals
+	for _, payload := range payloads {
+		var saved AntigravityRecord
+		if err := jsonUnmarshal(payload, &saved); err != nil {
+			return err
+		}
+		s := saved.Totals
+		if !saved.fromDatabaseUsage() || !saved.sameUse(*record) ||
+			s.Input != t.Input || s.Cached != t.Cached || s.Output+s.Reasoning != t.Output+t.Reasoning {
+			continue
+		}
+		record.ResponseID, record.ReportedModel, record.ModelCode = saved.ResponseID, saved.ReportedModel, saved.ModelCode
+		record.Totals, record.Precision, record.TokenSource, record.OutputSplit = saved.Totals, saved.Precision, saved.TokenSource, saved.OutputSplit
+		return nil
+	}
+	return nil
+}
+
 // ---- pricing ----
 
 // Public Standard API equivalent, never subscription charges.
 // Verified 2026-12-20: https://aistudio.google.com/docs/pricing
 // From 2027-01-12 cache writes on all Gemini 4 models cost 1.25x base input.
+// Gemini Helium is one: it succeeds Gemini 4 Hydrogen, and Antigravity serves
+// it as gemini-4-helium. Gemini 3.5 Flash-Lite is a model of its own, not a
+// variant of Gemini 3.8 Flash.
 var geminiRateCards = []rateRow{
 	{Model: "gemini-4-carbon", ValidFrom: mustDate("2026-11-10T00:00:00Z"), Input: 2, Output: 10, CacheRead: .1},
 	{Model: "gemini-4-carbon", ValidFrom: mustDate("2026-12-01T00:00:00Z"), Input: 4, Output: 20, CacheRead: .2},
@@ -1287,6 +1478,7 @@ var geminiRateCards = []rateRow{
 	{Model: "gemini-4-neon", ValidFrom: mustDate("2026-11-18T00:00:00Z"), Input: 3, Output: 15, CacheRead: .15},
 	{Model: "gemini-4-neon", ValidFrom: gemini4CacheWrites, Input: 3, Output: 15, CacheRead: .15, CacheWrite: 3.75},
 	{Model: "gemini-helium", ValidFrom: mustDate("2026-12-18T00:00:00Z"), Input: 1.5, Output: 7.5, CacheRead: .075},
+	{Model: "gemini-helium", ValidFrom: gemini4CacheWrites, Input: 1.5, Output: 7.5, CacheRead: .075, CacheWrite: 1.875},
 	{Model: "gemini-3.1-pro", ValidFrom: mustDate("2026-02-19T00:00:00Z"), Input: 2, Output: 12, CacheRead: .2},
 	{Model: "gemini-3.1-pro", ValidFrom: mustDate("2026-02-19T00:00:00Z"), MinPromptTokens: 200001, Input: 4, Output: 18, CacheRead: .4},
 	{Model: "gemini-4-argon", ValidFrom: mustDate("2026-10-13T00:00:00Z"), Input: 2, Output: 10, CacheRead: .1},
@@ -1294,6 +1486,7 @@ var geminiRateCards = []rateRow{
 	{Model: "gemini-4-argon", ValidFrom: gemini4CacheWrites, Input: 4, Output: 20, CacheRead: .2, CacheWrite: 5},
 	{Model: "gemini-3.8-flash", ValidFrom: mustDate("2026-09-02T00:00:00Z"), Input: .75, Output: 3.75, CacheRead: .075},
 	{Model: "gemini-3.8-flash", ValidFrom: mustDate("2027-01-01T00:00:00Z"), Input: 1.5, Output: 7.5, CacheRead: .15},
+	{Model: "gemini-3.5-flash-lite", ValidFrom: mustDate("2026-07-21T00:00:00Z"), Input: .3, Output: 2.5, CacheRead: .03},
 }
 
 var gemini4CacheWrites = mustDate("2027-01-12T00:00:00Z")
@@ -1312,16 +1505,14 @@ func claudeRows(models []string) []rateRow {
 	return out
 }
 
-// Model IDs a step reports that differ from the name its picker shows.
-var agServedAliases = map[string]string{"gemini-4-helium": "gemini-helium"}
-
 // agCanonical is the model key of a saved Antigravity step, for display,
-// rates and custom rates alike. Served IDs resolve here, not when parsing,
-// so rows saved with one resolve without being parsed again.
+// rates and custom rates alike. Served IDs and both names of a Gemini 4
+// model resolve here, not only when parsing, so rows saved with one resolve
+// without being parsed again.
 func agCanonical(name string) string {
 	key := canonicalModel(strings.TrimSpace(name))
-	if alias, ok := agServedAliases[key]; ok {
-		return alias
+	if model, ok := agGeminiModel(agServedBase(key)); ok {
+		return model
 	}
 	return key
 }
@@ -1395,22 +1586,51 @@ func loadAntigravity(ctx context.Context, db *ledgerDB) ([]Entry, error) {
 	// A conversation branched or copied from another one repeats its steps
 	// under a new conversation: the same response then appears in both, and
 	// counts once, in the conversation that started first, or with the same
-	// start, the one recorded first.
-	owner := map[string]string{}
-	for _, l := range records {
-		if l.r.ResponseID == nil || *l.r.ResponseID == "" {
+	// start, the one recorded first. A response saved twice in one
+	// conversation counts once, at its first time. A step without a response
+	// ID is told by its time, model and counts, and counts only in the first
+	// conversation that has it.
+	earlier := func(a, b string) bool {
+		if !first[a].Equal(first[b]) {
+			return first[a].Before(first[b])
+		}
+		return recorded[a] < recorded[b]
+	}
+	type usageKey struct {
+		at                                   int64
+		model                                string
+		input, cached, cacheWrite, outputSum int64
+	}
+	keyOf := func(l loaded) usageKey {
+		t := l.r.Totals
+		return usageKey{l.at.Unix(), agCanonical(l.r.Model), t.Input, t.Cached, t.CacheCreation, t.Output + t.Reasoning}
+	}
+	responseID := func(r AntigravityRecord) string {
+		if r.ResponseID == nil {
+			return ""
+		}
+		return *r.ResponseID
+	}
+	counted := map[string]int{}
+	owner := map[usageKey]string{}
+	for i, l := range records {
+		if current, seen := owner[keyOf(l)]; !seen || earlier(l.r.Session, current) {
+			owner[keyOf(l)] = l.r.Session
+		}
+		id := responseID(l.r)
+		if id == "" {
 			continue
 		}
-		id := *l.r.ResponseID
-		if current, seen := owner[id]; !seen || first[l.r.Session].Before(first[current]) ||
-			(first[l.r.Session].Equal(first[current]) && recorded[l.r.Session] < recorded[current]) {
-			owner[id] = l.r.Session
+		j, seen := counted[id]
+		if !seen || earlier(l.r.Session, records[j].r.Session) ||
+			(l.r.Session == records[j].r.Session && l.at.Before(records[j].at)) {
+			counted[id] = i
 		}
 	}
 	out := make([]Entry, 0, len(records))
-	for _, l := range records {
+	for i, l := range records {
 		r, at := l.r, l.at
-		if r.ResponseID != nil && *r.ResponseID != "" && owner[*r.ResponseID] != r.Session {
+		if id := responseID(r); (id != "" && counted[id] != i) || (id == "" && owner[keyOf(l)] != r.Session) {
 			continue
 		}
 		t := r.Totals

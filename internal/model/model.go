@@ -165,6 +165,8 @@ type Filter struct {
 	Confidence string
 	// Billing is "subscription", "api" or "" for both.
 	Billing string
+	// CodexHome limits Codex usage to one Codex home.
+	CodexHome string
 }
 
 type Summary struct {

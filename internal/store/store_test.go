@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -710,5 +711,71 @@ func TestTimeseriesKeepsIngestionLocalDateAfterTimezoneChange(t *testing.T) {
 	}
 	if len(points) != 1 || points[0].Date != "2026-07-31" || points[0].Usage.Total != 10 {
 		t.Fatalf("stored local day drifted with query timezone: %+v", points)
+	}
+}
+
+// A rebuild derives everything from the sources again, so it leaves no row of
+// any table but the settings in meta, whatever tables later versions add.
+func TestResetHistoricalEmptiesEveryDerivedTable(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	tables := func() []string {
+		rows, err := st.db.Query(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('meta','sqlite_sequence') ORDER BY name`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, name)
+		}
+		return out
+	}
+	for _, table := range tables() {
+		rows, err := st.db.Query(`SELECT name,type FROM pragma_table_info(?)`, table)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var columns, marks []string
+		var values []any
+		for rows.Next() {
+			var name, kind string
+			if err := rows.Scan(&name, &kind); err != nil {
+				t.Fatal(err)
+			}
+			columns, marks = append(columns, name), append(marks, "?")
+			if strings.Contains(strings.ToUpper(kind), "INT") {
+				values = append(values, 1)
+			} else {
+				values = append(values, "x")
+			}
+		}
+		rows.Close()
+		if _, err := st.db.Exec(`INSERT INTO `+table+`(`+strings.Join(columns, ",")+`) VALUES(`+strings.Join(marks, ",")+`)`, values...); err != nil {
+			t.Fatalf("%s: %v", table, err)
+		}
+	}
+	if err := st.ResetHistorical(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range tables() {
+		var n int
+		if err := st.db.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&n); err != nil || n != 0 {
+			t.Errorf("%s keeps %d rows after a rebuild (%v)", table, n, err)
+		}
+	}
+	for _, key := range []string{"machine", "accounting_timezone", "schema_version", "mode_backfill_version", "provider_backfill_version"} {
+		var value string
+		if err := st.db.QueryRow(`SELECT value FROM meta WHERE key=?`, key).Scan(&value); err != nil || value == "" {
+			t.Errorf("meta %s lost: %v", key, err)
+		}
 	}
 }

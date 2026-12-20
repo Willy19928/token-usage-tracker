@@ -250,17 +250,19 @@ func (c *CodexCollector) backfillCountingMinutes(ctx context.Context, homes []st
 
 // readRecord returns the next complete line when it may hold a rate-limit
 // snapshot or mark a turn, skipping large unrelated records without keeping
-// them in memory.
+// them in memory. A record's type is at its start, so its first fragment says
+// whether it marks a turn; a line longer than the buffer is kept, within
+// maxLimitRecord, until its end shows whether it holds a snapshot.
 func readRecord(reader *bufio.Reader) (line []byte, consumed int64, complete bool, err error) {
 	var kept []byte
-	relevant, decided, turn := false, false, false
+	relevant, started, turn := false, false, false
 	for {
 		fragment, readErr := reader.ReadSlice('\n')
 		consumed += int64(len(fragment))
-		if !decided && len(fragment) > 0 {
+		if !started && len(fragment) > 0 {
 			turn = usage.TurnLine(fragment)
 			relevant = turn || bytes.Contains(fragment, []byte(`"rate_limits"`)) || errors.Is(readErr, bufio.ErrBufferFull)
-			decided = !errors.Is(readErr, bufio.ErrBufferFull)
+			started = true
 		}
 		if relevant && len(kept)+len(fragment) <= maxLimitRecord {
 			kept = append(kept, fragment...)

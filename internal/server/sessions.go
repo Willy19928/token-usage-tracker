@@ -195,7 +195,7 @@ func (s *Server) handleMixedSessionPage(w http.ResponseWriter, r *http.Request, 
 	var revision string
 	err := s.Store.ReadSnapshot(r.Context(), func(data *store.Store) error {
 		var err error
-		if revision, err = s.combinedRevision(r.Context(), sel); err != nil {
+		if revision, err = s.revisionIn(r.Context(), data, sel); err != nil {
 			return err
 		}
 		rows, owners, err := s.mixedSessionRows(r.Context(), data, sel, filter)

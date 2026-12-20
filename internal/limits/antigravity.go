@@ -99,8 +99,13 @@ type antigravityBucket struct {
 
 // fresher says bucket is a later reading of the same bucket than other: a
 // later window, or more of the same window used. Each running language server
-// keeps its own copy of the summary, and some lag behind the others.
+// keeps its own copy of the summary, and some lag behind the others. A
+// disabled bucket reads nothing, so any server that still reads the bucket
+// wins over it.
 func (bucket antigravityBucket) fresher(other antigravityBucket) bool {
+	if bucket.Disabled != other.Disabled {
+		return other.Disabled
+	}
 	resets, err := time.Parse(time.RFC3339Nano, bucket.ResetTime)
 	if err != nil {
 		return false

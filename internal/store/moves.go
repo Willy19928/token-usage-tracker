@@ -25,10 +25,13 @@ func (s *Store) CursorPathsEndingWith(ctx context.Context, suffix string) ([]str
 	return out, rows.Err()
 }
 
-// MoveCursor addresses a rollout's cursor and per-file markers by the path the
-// file moved to.
+// MoveCursor addresses a rollout's cursor, per-file markers and the events
+// read from it by the path the file moved to.
 func (s *Store) MoveCursor(ctx context.Context, from, to string) error {
 	if _, err := s.writer().ExecContext(ctx, `UPDATE file_cursors SET path=? WHERE path=?`, to, from); err != nil {
+		return err
+	}
+	if _, err := s.writer().ExecContext(ctx, `UPDATE usage_events SET origin_path=? WHERE origin_path=?`, to, from); err != nil {
 		return err
 	}
 	for _, table := range []string{"mode_file_backfills", "plan_backfills", "relationship_backfills", "provider_backfills"} {

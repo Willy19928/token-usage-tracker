@@ -141,12 +141,11 @@ func (c *ClaudeCollector) Collect(ctx context.Context) error {
 		// without it would show as a separate, unrecorded account.
 		account, err := c.fetchProfile(ctx, token)
 		if errors.Is(err, errClaudeUnauthorized) {
-			if token, err = c.accessToken(ctx, true); err == nil {
-				account, err = c.fetchProfile(ctx, token)
+			// Without a refreshed login the usage request fails the same way.
+			if token, err = c.accessToken(ctx, true); err != nil {
+				return err
 			}
-		}
-		if errors.Is(err, ErrClaudeSignedOut) {
-			return err
+			account, err = c.fetchProfile(ctx, token)
 		}
 		if err == nil && account.ID == "" {
 			err = errors.New("沒有帳號識別碼")

@@ -150,7 +150,9 @@ func (s *Scanner) insertSessionEvent(ctx context.Context, env envelope, offset i
 		return &recordError{errors.New("計算出負 Token 增量: " + delta.String())}
 	}
 	timestamp, parseErr := parseTimestamp(env.Timestamp)
-	if parseErr != nil {
+	if parseErr == nil {
+		timestamp = s.recordTime(cursor, cursor.TurnID, timestamp)
+	} else {
 		confidence = model.ConfidenceGapFallback
 		if err := s.Store.AddWarning(ctx, "timestamp", path,
 			"offset="+strconv.FormatInt(offset, 10)+": "+parseErr.Error()+"；事件保留為未歸屬時間"); err != nil {
@@ -175,6 +177,7 @@ func (s *Scanner) insertSessionEvent(ctx context.Context, env envelope, offset i
 		Provenance:  model.ProvenanceSessionJSONL,
 		Confidence:  confidence,
 		CodexHome:   home,
+		ServiceMode: recordMode(cursor),
 	}
 	inserted, err := s.Store.InsertEvent(ctx, event, path)
 	if err != nil {
