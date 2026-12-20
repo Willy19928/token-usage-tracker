@@ -247,3 +247,29 @@ func TestFillDailyIncludesZeroDaysAndHonorsExclusiveUntil(t *testing.T) {
 		t.Fatalf("zero day is not empty: %#v", filled.Points[1])
 	}
 }
+
+// Every daily point starts at its local midnight, with usage or without.
+func TestDailyPointsStartAtLocalMidnight(t *testing.T) {
+	loc := time.FixedZone("test", 8*60*60)
+	b, err := NewBuilderForBasis(nil, Basis, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Add(model.UsageEvent{Timestamp: time.Date(2026, 7, 30, 1, 0, 0, 0, time.UTC), Model: "gpt-5.4",
+		Confidence: model.ConfidenceExact, Usage: model.TokenUsage{Input: 10, Total: 10}}); err != nil {
+		t.Fatal(err)
+	}
+	filled, err := FillDaily(b.Report(), time.Date(2026, 7, 29, 16, 0, 0, 0, time.UTC), time.Date(2026, 7, 31, 16, 0, 0, 0, time.UTC), time.Time{}, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(filled.Points) != 2 || filled.Points[0].Usage.Total != 10 {
+		t.Fatalf("points = %#v", filled.Points)
+	}
+	for _, point := range filled.Points {
+		day, _ := time.ParseInLocation("2006-01-02", point.Date, loc)
+		if !point.Time.Equal(day) || point.Time.Location() != time.UTC {
+			t.Errorf("%s starts at %v", point.Date, point.Time)
+		}
+	}
+}

@@ -40,6 +40,11 @@ func init() {
 // then lost their provider for good.
 const providerBackfillVersion = "2"
 
+// Version 2 reads every rollout's turn plans once more: earlier versions took
+// a subscription's review agent, whose rate limits name no plan beside the
+// plan's windows, for an API request.
+const planBackfillVersion = "2"
+
 func migrateProviders(ctx context.Context, tx *sql.Tx) error {
 	if err := execMigration(ctx, tx,
 		`ALTER TABLE sessions ADD COLUMN model_provider TEXT NOT NULL DEFAULT ''`,
@@ -49,19 +54,28 @@ func migrateProviders(ctx context.Context, tx *sql.Tx) error {
 	); err != nil {
 		return err
 	}
-	var version string
-	err := tx.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='provider_backfill_version'`).Scan(&version)
+	if err := resetBackfills(ctx, tx, "provider_backfill_version", providerBackfillVersion, "provider_backfills"); err != nil {
+		return err
+	}
+	return resetBackfills(ctx, tx, "plan_backfill_version", planBackfillVersion, "plan_backfills")
+}
+
+// resetBackfills forgets which files a backfill checked when its version
+// changed, so each is read again.
+func resetBackfills(ctx context.Context, tx *sql.Tx, key, version, table string) error {
+	var saved string
+	err := tx.QueryRowContext(ctx, `SELECT value FROM meta WHERE key=?`, key).Scan(&saved)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if version == providerBackfillVersion {
+	if saved == version {
 		return nil
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM provider_backfills`); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM `+table); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('provider_backfill_version',?)
-		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, providerBackfillVersion)
+	_, err = tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES(?,?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, version)
 	return err
 }
 
@@ -108,7 +122,13 @@ type TurnPlan struct {
 // PutTurnPlans records turn plans. A named plan wins over none, so a turn
 // that ever named its plan counts as a subscription turn.
 func (s *Store) PutTurnPlans(ctx context.Context, items []TurnPlan) error {
-	if len(items) == 0 {
+	return s.ReplaceTurnPlans(ctx, "", nil, items)
+}
+
+// ReplaceTurnPlans records turn plans after dropping the "no plan" recorded
+// for the given turns of a session, which were read again in full.
+func (s *Store) ReplaceTurnPlans(ctx context.Context, session string, turns []string, items []TurnPlan) error {
+	if len(items) == 0 && len(turns) == 0 {
 		return nil
 	}
 	tx, commit, rollback, err := s.beginWrite(ctx)
@@ -116,6 +136,11 @@ func (s *Store) PutTurnPlans(ctx context.Context, items []TurnPlan) error {
 		return err
 	}
 	defer rollback()
+	for _, turn := range turns {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM turn_plans WHERE session_id=? AND turn_id=? AND plan='`+planUnset+`'`, session, turn); err != nil {
+			return err
+		}
+	}
 	for _, item := range items {
 		if item.SessionID == "" || item.TurnID == "" {
 			continue

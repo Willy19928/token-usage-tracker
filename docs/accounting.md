@@ -29,7 +29,7 @@
 
 篩選面板的「計費」可以只看訂閱或只看 API（中轉站、API 金鑰等按 Token 計費的服務）的用量：
 
-- **Codex**：每次回應的用量紀錄附有額度資訊，其中的 `plan_type` 是服務這次請求的 ChatGPT 方案。回合內的回應有方案（例如 `plus`、`team`）算訂閱，沒有方案算 API；透過中轉站轉送、但回傳了方案的請求也算訂閱。沒有額度資訊的回合才改看對話記錄的 `model_provider` 與模型名稱：服務商不是 `openai`，或模型名稱像中轉站（含 `/`、`:`，或可以自動對應）算 API，其他算訂閱。`model_provider` 只在對話建立時記錄一次，之後換服務商不會更新，Codex 也會改寫它，所以只作為備用。原始檔已刪除的舊紀錄無法重讀，只能用備用規則。
+- **Codex**：每次回應的用量紀錄附有額度資訊，其中的 `plan_type` 是服務這次請求的 ChatGPT 方案。回合內的回應有方案（例如 `plus`、`team`）算訂閱；沒有方案、也沒有任何額度視窗與 credits 的算 API。沒有方案但帶有訂閱額度視窗的回應（例如訂閱帳號的自動審查）改用下面的備用規則；透過中轉站轉送、但回傳了方案的請求也算訂閱。沒有額度資訊的回合才改看對話記錄的 `model_provider` 與模型名稱：服務商不是 `openai`，或模型名稱像中轉站（含 `/`、`:`，或可以自動對應）算 API，其他算訂閱。`model_provider` 只在對話建立時記錄一次，之後換服務商不會更新，Codex 也會改寫它，所以只作為備用。原始檔已刪除的舊紀錄無法重讀，只能用備用規則。
 - **Claude Code**：對話紀錄沒有記錄連線的伺服器，也沒有記錄登入方式，只能看模型名稱：名稱像中轉站的算 API，其他算訂閱。直接使用官方模型名稱的中轉站，或用官方 API 金鑰的請求，會被算成訂閱。
 - **Antigravity**：一律算訂閱。
 
@@ -154,7 +154,7 @@ Codex 會把較舊的對話壓縮成同名的 `.jsonl.zst` 並刪除原檔。程
 
 ### 模型歸屬
 
-以當次的模型選擇為準：優先採用資料庫記錄的選擇標籤，其次是 transcript 中「Model Selection」設定變更的時間軸。兩者都沒有時，採用資料庫記錄的服務模型 ID；連 ID 也沒有，就沿用同一對話前一步的模型。名稱統一成小寫並去掉思考等級，例如「Gemini 3.1 Pro (High)」記為 `gemini-3.1-pro`；服務模型 ID 的 `-s`、`-trial` 後綴也會去掉，例如 `gemini-4-argon-s` 記為 `gemini-4-argon`。
+以當次的模型選擇為準：步驟在資料庫記錄的選擇標籤優先，否則沿用最近一次的選擇，不論它來自資料庫標籤還是 transcript 中「Model Selection」設定變更。兩者都沒有時，採用資料庫記錄的服務模型 ID；連 ID 也沒有，就沿用同一對話前一步的模型。名稱統一成小寫並去掉思考等級，例如「Gemini 3.1 Pro (High)」記為 `gemini-3.1-pro`；服務模型 ID 的 `-s`、`-trial` 後綴也會去掉，例如 `gemini-4-argon-s` 記為 `gemini-4-argon`。
 
 「Orchestrator (Carbon)」、「Orchestrator (Argon)」與「Orchestrator (Neon)」不是單一模型：括號裡的模型負責規劃與審查，Gemini 4 Hydrogen 負責實作。每一步依資料庫記錄的模型身分歸屬，模型 ID 含 `orchestrator` 的步驟記為規劃模型（`gemini-4-carbon`、`gemini-4-argon` 或 `gemini-4-neon`），含 `worker` 的步驟記為 `gemini-4-hydrogen`，各自依該模型的費率計價。
 

@@ -245,8 +245,16 @@ func TestRewrittenTurnCompletedWithoutStartMovesToCompletion(t *testing.T) {
 	if lines[len(lines)-1] == last {
 		t.Fatal("fixture still names the start")
 	}
-	appendAccounting(t, path, strings.Join(lines, "\n")+"\n")
-	scanResponses(t, st, home)
+	// The completion arrives in a later scan than the start.
+	appendAccounting(t, path, strings.Join(lines[:len(lines)-1], "\n")+"\n")
+	scan := &Scanner{Store: st}
+	if _, err := scan.Scan(context.Background(), []string{home}, false); err != nil {
+		t.Fatal(err)
+	}
+	appendAccounting(t, path, lines[len(lines)-1]+"\n")
+	if _, err := scan.Scan(context.Background(), []string{home}, false); err != nil {
+		t.Fatal(err)
+	}
 	flat, _ := time.Parse(time.RFC3339, rewriteFlat)
 	for _, event := range allEvents(t, st) {
 		if event.TurnID == rewriteTurn2 && !event.Timestamp.Equal(flat.Add(7263*time.Second)) {
@@ -303,4 +311,11 @@ func TestRewrittenBranchRequestTakesTurnStart(t *testing.T) {
 	if !found {
 		t.Fatal("branch request not counted")
 	}
+}
+
+// A damaged line that closes more than it opened is read without failing.
+func TestCompactedFieldsSurviveUnbalancedLine(t *testing.T) {
+	f := newCompactedFields()
+	f.feed([]byte(`{"type":"compacted"}}}]{"payload":{[`))
+	_ = f.record()
 }

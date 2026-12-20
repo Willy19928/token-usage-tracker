@@ -3,6 +3,7 @@ package usage
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -40,6 +41,8 @@ func billingSession(t *testing.T, home, name, provider, modelName, limits string
 const (
 	plusLimits = `{"limit_id":"codex","plan_type":"plus"}`
 	noPlan     = `{"limit_id":"codex","plan_type":null}`
+	// A subscription's review agent names no plan beside the plan's windows.
+	reviewLimits = `{"limit_id":"codex","plan_type":null,"primary":{"used_percent":1,"window_minutes":300,"resets_at":1},"secondary":null,"credits":{"has_credits":false}}`
 )
 
 func TestBillingFilterSplitsSubscriptionAndAPIRequests(t *testing.T) {
@@ -55,11 +58,12 @@ func TestBillingFilterSplitsSubscriptionAndAPIRequests(t *testing.T) {
 	billingSession(t, home, "relay-provider", "example-relay", "gpt-5.4", "", 1000)
 	billingSession(t, home, "relay-name", "openai", "relay/gpt-5.4", "", 10000)
 	billingSession(t, home, "older-session", "", "gpt-5.4", "", 100000)
+	billingSession(t, home, "review-session", "openai", "gpt-5.4", reviewLimits, 1000000)
 	if _, err := (&Scanner{Store: st}).Scan(ctx, []string{home}, false); err != nil {
 		t.Fatal(err)
 	}
 	all, sub, api := billingTotal(t, st, ""), billingTotal(t, st, "subscription"), billingTotal(t, st, "api")
-	if all != 111111 || sub != 100101 || api != 11010 {
+	if all != 1111111 || sub != 1100101 || api != 11010 {
 		t.Fatalf("all=%d subscription=%d api=%d", all, sub, api)
 	}
 }
@@ -99,15 +103,15 @@ func TestUnchangedRolloutBackfillsPlansAndProviderWithoutChangingUsage(t *testin
 
 func TestPlanOf(t *testing.T) {
 	for raw, want := range map[string]string{
-		plusLimits:       "plus",
-		noPlan:           "",
-		`{"primary":{}}`: "",
+		plusLimits: "plus",
+		noPlan:     "",
+		`{"plan_type":null,"primary":null,"secondary":null,"credits":null}`: "",
 	} {
 		if got, ok := planOf([]byte(raw)); !ok || got != want {
 			t.Errorf("planOf(%s) = %q, %v; want %q", raw, got, ok, want)
 		}
 	}
-	for _, raw := range []string{"", "null", "not json"} {
+	for _, raw := range []string{"", "null", "not json", reviewLimits, `{"primary":{}}`} {
 		if _, ok := planOf([]byte(raw)); ok {
 			t.Errorf("planOf(%q) reported rate limits", raw)
 		}
@@ -223,5 +227,44 @@ func TestForkPlanBackfillSkipsReplayedParent(t *testing.T) {
 	var checked int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM plan_backfills`).Scan(&checked); err != nil || checked != 1 {
 		t.Fatalf("plan backfill marks = %d, %v", checked, err)
+	}
+}
+
+// Earlier versions took a review agent's turns for API requests. Reading the
+// rollouts again corrects them, and leaves the API turns of rollouts that are
+// gone as they were.
+func TestPlanBackfillCorrectsReviewTurns(t *testing.T) {
+	st, home, _ := accountingFixture(t)
+	ctx := context.Background()
+	billingSession(t, home, "review-session", "openai", "gpt-5.4", reviewLimits, 100)
+	billingSession(t, home, "gone-session", "openai", "gpt-5.4", noPlan, 7)
+	scan := &Scanner{Store: st}
+	if _, err := scan.Scan(ctx, []string{home}, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := billingTotal(t, st, "api"); got != 7 {
+		t.Fatalf("api total = %d", got)
+	}
+	// Simulate a database filled by an earlier version, then a removed rollout.
+	db, err := sql.Open("sqlite", st.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO turn_plans SELECT session_id, turn_id, '-' FROM usage_events WHERE session_id='review-session'
+		ON CONFLICT DO NOTHING; DELETE FROM plan_backfills; UPDATE meta SET value='1' WHERE key='plan_backfill_version'`); err != nil {
+		t.Fatal(err)
+	}
+	if got := billingTotal(t, st, "api"); got != 107 {
+		t.Fatalf("api total as an earlier version left it = %d", got)
+	}
+	if err := os.Remove(filepath.Join(home, "sessions", "gone-session.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scan.Scan(ctx, []string{home}, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := billingTotal(t, st, "api"); got != 7 {
+		t.Fatalf("api total after reading the rollouts again = %d", got)
 	}
 }

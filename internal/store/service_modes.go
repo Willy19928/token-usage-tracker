@@ -7,6 +7,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"modernc.org/sqlite"
 
@@ -58,21 +59,7 @@ func migrateServiceModes(ctx context.Context, tx *sql.Tx) error {
 	}
 	// Newer Codex writes the service tier only in thread settings, which
 	// earlier passes ignored: read every rollout's modes once more.
-	var version string
-	err := tx.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='mode_backfill_version'`).Scan(&version)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if version != modeBackfillVersion {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM mode_file_backfills`); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('mode_backfill_version',?)
-			ON CONFLICT(key) DO UPDATE SET value=excluded.value`, modeBackfillVersion); err != nil {
-			return err
-		}
-	}
-	return nil
+	return resetBackfills(ctx, tx, "mode_backfill_version", modeBackfillVersion, "mode_file_backfills")
 }
 
 // Version 3 reads every rollout again to drop modes that version 2 gave a turn
@@ -83,8 +70,9 @@ func migrateServiceModes(ctx context.Context, tx *sql.Tx) error {
 // thread's compacted context inherits in place of the rewrite mark versions
 // before 1.1.19 gave it. Version 5 reads them again to give each request the
 // tier in effect at its own record, where earlier versions left a turn whose
-// tier was switched while it ran unknown.
-const modeBackfillVersion = "5"
+// tier was switched while it ran unknown. Version 6 reads them again so the
+// requests a turn ran before a tier was applied within it keep no tier.
+const modeBackfillVersion = "6"
 
 // SessionFileBefore returns the turn and the thread's service tier where the
 // session's file read just before path left off: the one whose name sorts
@@ -139,6 +127,9 @@ func init() {
 type TurnMode struct {
 	Home, SessionID, TurnID string
 	Mode                    model.ServiceMode
+	// Since, when set, is when thread settings gave the turn this tier: the
+	// turn's requests read before then had none, and keep none.
+	Since time.Time
 }
 
 // EventMode is the mode the thread settings in effect at one request's record
@@ -164,7 +155,8 @@ func (s *Store) ModeForTurn(ctx context.Context, home, session, turn string) (mo
 // its own record, and a tier switched within a turn splits it. The turn's
 // thread settings row holds the tier applied to it last; it stands in for
 // requests read with no tier in effect, such as the first requests of a file
-// that goes on with a turn of the session's earlier file.
+// that goes on with a turn of the session's earlier file, but not for those
+// of the turn read before any tier was applied.
 const rankThreadSettings = 2
 
 func modeRank(source string) int {
@@ -279,9 +271,13 @@ func putTurnModes(ctx context.Context, tx database, items []TurnMode) error {
 		if rank == rankThreadSettings {
 			below = rank
 		}
+		since := int64(0)
+		if !item.Since.IsZero() {
+			since = item.Since.Unix()
+		}
 		_, err = tx.ExecContext(ctx, `UPDATE usage_events SET service_mode=?,service_tier=?,mode_source=?
-			WHERE session_id=? AND turn_id=? AND tu_home_key(codex_home)=? AND tu_mode_rank(mode_source)<?`,
-			m.ServiceMode, m.ServiceTier, m.ModeSource, item.SessionID, item.TurnID, key, below)
+			WHERE session_id=? AND turn_id=? AND tu_home_key(codex_home)=? AND tu_mode_rank(mode_source)<? AND usage_at>=?`,
+			m.ServiceMode, m.ServiceTier, m.ModeSource, item.SessionID, item.TurnID, key, below, since)
 		if err != nil {
 			return err
 		}

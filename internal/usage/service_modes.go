@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"tokenusage/internal/model"
 	"tokenusage/internal/store"
@@ -19,7 +20,7 @@ import (
 // had last. Each request keeps the tier in effect at its own record
 // (recordMode); the turn's tier reaches only requests read with none, and an
 // explicit turn_context tier outranks both.
-func (s *Scanner) applyThreadTier(ctx context.Context, home string, cursor *store.FileCursor, turn string) error {
+func (s *Scanner) applyThreadTier(ctx context.Context, home string, cursor *store.FileCursor, turn string, at time.Time) error {
 	if cursor.ServiceTier == "" || turn == "" || cursor.SessionID == "" {
 		return nil
 	}
@@ -28,7 +29,7 @@ func (s *Scanner) applyThreadTier(ctx context.Context, home string, cursor *stor
 		return nil
 	}
 	if err := s.Store.PutTurnModes(ctx, []store.TurnMode{{Home: home, SessionID: cursor.SessionID, TurnID: turn,
-		Mode: model.ModeFromTier(cursor.ServiceTier, "jsonl_thread_settings")}}); err != nil {
+		Mode: model.ModeFromTier(cursor.ServiceTier, "jsonl_thread_settings"), Since: at}}); err != nil {
 		return err
 	}
 	s.lastTurnMode = key
@@ -93,6 +94,9 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 	}
 	// turn follows the live scan's turn; contextTurn its last turn_context.
 	turn, contextTurn, last := "", "", ""
+	// at is the record's time: thread settings give a turn's requests read
+	// before then no tier.
+	var at time.Time
 	add := func(turn, tier, source string) {
 		if turn == "" {
 			return
@@ -102,7 +106,11 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 			return
 		}
 		last = turn + "\x00" + tier + "\x00" + source
-		items = append(items, store.TurnMode{Home: home, SessionID: cursor.SessionID, TurnID: turn, Mode: model.ModeFromTier(tier, source)})
+		item := store.TurnMode{Home: home, SessionID: cursor.SessionID, TurnID: turn, Mode: model.ModeFromTier(tier, source)}
+		if source == "jsonl_thread_settings" {
+			item.Since = at
+		}
+		items = append(items, item)
 	}
 	// request gives a request of the file the tier in effect at its record.
 	// Counter-based events carry no identity a record names; they take the
@@ -138,6 +146,7 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 		if json.Unmarshal(record, &env) != nil {
 			continue
 		}
+		at, _ = parseTimestamp(env.Timestamp)
 		switch env.Type {
 		case "turn_context":
 			var p turnContextPayload

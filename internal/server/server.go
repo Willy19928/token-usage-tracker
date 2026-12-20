@@ -50,7 +50,6 @@ type Server struct {
 	dimensionCache       store.DimensionValues
 	sessionRowsCache     boundedCache[sessionQueryKey, []store.SessionRow]
 	sessionEstimateCache boundedCache[sessionEstimateCacheKey, []sessionEstimateResponseItem]
-	pricingRevision      atomic.Uint64
 	scanning             atomic.Bool
 
 	// Ended limit windows' token and cost totals, per provider data revision.
@@ -533,7 +532,6 @@ func (s *Server) handleLedgerOverrides(w http.ResponseWriter, r *http.Request, p
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	s.pricingRevision.Add(1)
 	s.sessionEstimateCache.clear()
 	writeJSON(w, http.StatusOK, p.Pricing(r.Context()))
 }
@@ -584,7 +582,6 @@ func (s *Server) handlePricingOverrides(w http.ResponseWriter, r *http.Request) 
 		writeError(w, err)
 		return
 	}
-	s.pricingRevision.Add(1)
 	s.sessionEstimateCache.clear()
 	response, err := s.pricingResponse(r.Context(), normalized)
 	if err != nil {

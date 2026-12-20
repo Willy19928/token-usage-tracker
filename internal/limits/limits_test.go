@@ -287,6 +287,30 @@ func TestAdoptHistoryKeepsTheAccountsNewerLatestReading(t *testing.T) {
 		t.Fatalf("latest = %+v", latest)
 	}
 }
+
+// A subscription's review agent names no plan beside its plan's windows; its
+// snapshots join the unknown account of that window instead of splitting off
+// one named after no plan, whichever is read first.
+func TestHistoryAccountOfASnapshotWithoutPlan(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	reset := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
+	for _, order := range [][2]string{{"plus", ""}, {"", "plus"}} {
+		first, err := st.historyAccount(ctx, order[0], "codex:10080", reset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Observe(ctx, Observation{Provider: Codex, Account: first, Plan: order[0], Key: "codex:10080",
+			WindowMinutes: 10080, UsedPercent: 5, ResetsAt: reset, ObservedAt: reset.Add(-time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+		if second, err := st.historyAccount(ctx, order[1], "codex:10080", reset.Add(time.Second)); err != nil || second != first {
+			t.Fatalf("plan %q after %q = %q, %v; want %q", order[1], order[0], second, err, first)
+		}
+		reset = reset.Add(7 * 24 * time.Hour)
+	}
+}
+
 func TestWindowsEndAtEarlyResets(t *testing.T) {
 	st := openTestStore(t)
 	ctx := context.Background()
@@ -617,6 +641,54 @@ func TestClaudeCollectorRefreshesAfterUnauthorized(t *testing.T) {
 	}
 	if windows, _ := st.Windows(context.Background(), Claude, 10); len(windows) != 1 || windows[0].Account != "u1" {
 		t.Fatalf("windows = %+v", windows)
+	}
+}
+
+// A 401 after Claude Code refreshed the login in the background is cured by
+// reading the saved login again: its refresh token is not spent.
+func TestClaudeCollectorRereadsTheLoginAfterUnauthorized(t *testing.T) {
+	st := openTestStore(t)
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 8, 6, 0, 0, 0, time.UTC)
+	save := func(access string) {
+		t.Helper()
+		data, _ := json.Marshal(map[string]any{"claudeAiOauth": map[string]any{
+			"accessToken": access, "refreshToken": "r-" + access, "expiresAt": now.Add(6 * time.Hour).UnixMilli(),
+		}})
+		if err := os.WriteFile(filepath.Join(dir, ".credentials.json"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("old")
+	refreshes, profiles := 0, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			refreshes++
+			fmt.Fprint(w, `{"access_token":"ours","expires_in":3600}`)
+		case "/usage":
+			if r.Header.Get("Authorization") == "Bearer old" {
+				// Claude Code refreshes the login while this request runs.
+				save("theirs")
+				http.Error(w, "revoked", http.StatusUnauthorized)
+				return
+			}
+			fmt.Fprint(w, `{"five_hour":{"utilization":1,"resets_at":"2026-11-08T10:00:00Z"}}`)
+		case "/profile":
+			profiles++
+			fmt.Fprint(w, `{"account":{"uuid":"u1","has_claude_pro":true}}`)
+		}
+	}))
+	defer server.Close()
+	collector := &ClaudeCollector{Store: st, ConfigDir: dir, Now: func() time.Time { return now },
+		UsageURL: server.URL + "/usage", TokenURL: server.URL + "/token", Profile: server.URL + "/profile"}
+	for range 2 {
+		if err := collector.Collect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if refreshes != 0 || profiles != 1 {
+		t.Fatalf("refreshes=%d profiles=%d", refreshes, profiles)
 	}
 }
 

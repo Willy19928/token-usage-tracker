@@ -186,11 +186,16 @@ func (b *Builder) Report() Report {
 	}
 	sort.Strings(pointKeys)
 	points := make([]ReportPoint, 0, len(pointKeys))
+	loc := b.location
+	if loc == nil {
+		loc = time.Local
+	}
 	for _, key := range pointKeys {
 		item := b.points[key]
-		pointTime, _ := time.ParseInLocation("2006-01-02", key, time.UTC)
+		// A point starts at its local midnight, as the days without usage do.
+		pointTime, _ := time.ParseInLocation("2006-01-02", key, loc)
 		points = append(points, ReportPoint{
-			Date: key, Time: pointTime,
+			Date: key, Time: pointTime.UTC(),
 			Usage: item.usage, Modes: item.modes, Estimate: item.estimate(),
 		})
 	}

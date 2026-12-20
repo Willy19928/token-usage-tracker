@@ -111,7 +111,8 @@ func (f *compactedFields) feed(data []byte) {
 		case c == '{' || c == '[':
 			f.valueStarts(false)
 			f.depth++
-			if f.depth <= 2 {
+			// A damaged line may close more than it opened.
+			if f.depth >= 1 && f.depth <= 2 {
 				f.object[f.depth] = c == '{'
 				f.expectKey[f.depth] = c == '{'
 				f.pending[f.depth] = false
@@ -391,6 +392,7 @@ func (s *Scanner) observeTurnTime(ctx context.Context, payload eventPayload, cur
 		if known, ok := s.turnStarts[turn]; ok && started <= 0 {
 			started = known.Unix()
 		}
+		delete(s.turnStarts, turn)
 		at := payload.CompletedAt
 		if at <= 0 {
 			at = started

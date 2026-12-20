@@ -476,7 +476,7 @@ type claudeFingerprint struct {
 
 // claudeParserVersion must change whenever the same transcript would give
 // different records, so every transcript is read again once.
-const claudeParserVersion = 1
+const claudeParserVersion = 2
 
 // claudeFingerprintOf stats a transcript; ok is false when it could not be
 // checked.
@@ -488,21 +488,18 @@ func claudeFingerprintOf(file string) (claudeFingerprint, bool) {
 	return claudeFingerprint{Parser: claudeParserVersion, File: [2]int64{st.Size(), st.ModTime().UnixNano()}}, true
 }
 
-// readClaudeTranscript returns the records of a transcript's finished lines
-// and how many usage lines could not be read. ok is false when the file could
-// not be read.
-func readClaudeTranscript(file string) (records []ClaudeRecord, invalid int, ok bool) {
+// readClaudeTranscript returns the records of a transcript's lines and how
+// many usage lines could not be read. ok is false when the file could not be
+// read. A last line without a line end counts once it is whole JSON;
+// otherwise it may still be being written, and unfinished is set so the file
+// is read again even if it does not change.
+func readClaudeTranscript(file string) (records []ClaudeRecord, invalid int, ok, unfinished bool) {
 	data, err := os.ReadFile(file)
 	if err != nil {
-		return nil, 0, false
+		return nil, 0, false, false
 	}
-	if len(data) == 0 {
-		return nil, 0, true
-	}
-	// Freeze each source prefix; an unterminated last line is retried next scan.
 	lines := bytes.Split(data, []byte("\n"))
-	// The final element is either empty (terminated file) or an unfinished line.
-	lines = lines[:len(lines)-1]
+	last := len(lines) - 1
 	for index, text := range lines {
 		text = bytes.TrimSuffix(text, []byte("\r"))
 		if !bytes.Contains(text, []byte(`"usage"`)) {
@@ -510,7 +507,11 @@ func readClaudeTranscript(file string) (records []ClaudeRecord, invalid int, ok 
 		}
 		value, err := parseJS(text)
 		if err != nil {
-			invalid++
+			if index == last {
+				unfinished = true
+			} else {
+				invalid++
+			}
 			continue
 		}
 		parsed, err := parseClaudeEntry(value, file, int64(index+1))
@@ -520,7 +521,7 @@ func readClaudeTranscript(file string) (records []ClaudeRecord, invalid int, ok 
 		}
 		records = append(records, parsed...)
 	}
-	return records, invalid, true
+	return records, invalid, true, unfinished
 }
 
 // scanClaude imports the transcripts that changed since they were last read.
@@ -578,12 +579,12 @@ func scanClaude(ctx context.Context, db *ledgerDB, homes []string, interval time
 			unchanged[source] = true
 			continue
 		}
-		records, invalid, read := readClaudeTranscript(file)
+		records, invalid, read, unfinished := readClaudeTranscript(file)
 		if !read {
 			continue
 		}
 		processed++
-		if checked {
+		if checked && !unfinished {
 			nextFingerprints[source] = fingerprint
 		}
 		invalidLines += invalid
@@ -659,7 +660,11 @@ func scanClaude(ctx context.Context, db *ledgerDB, homes []string, interval time
 			if !merges {
 				issues = append(issues, conflict)
 			}
-			if !merges || kept.Totals == before.Totals {
+			// A copy in the main conversation shows the saved sidechain row
+			// is the conversation's own request, not a replay; a main row
+			// stays one.
+			kept.IsSidechain = kept.IsSidechain && before.IsSidechain
+			if !merges || (kept.Totals == before.Totals && kept.IsSidechain == before.IsSidechain) {
 				continue
 			}
 			r = kept

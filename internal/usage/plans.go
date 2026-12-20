@@ -12,23 +12,32 @@ import (
 )
 
 // planOf returns the ChatGPT plan named by a token_count's rate limits: the
-// plan, "" when the rate limits name none (an API request), and ok false when
-// the record carries no rate limits.
+// plan, "" when the rate limits name none and hold no windows or credits (an
+// API request), and ok false when the record carries no rate limits or names
+// no plan beside a plan's windows, as a subscription's review agent does.
 func planOf(raw json.RawMessage) (string, bool) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return "", false
 	}
 	var limits struct {
-		PlanType *string `json:"plan_type"`
+		PlanType  *string         `json:"plan_type"`
+		Primary   json.RawMessage `json:"primary"`
+		Secondary json.RawMessage `json:"secondary"`
+		Credits   json.RawMessage `json:"credits"`
 	}
 	if json.Unmarshal(raw, &limits) != nil {
 		return "", false
 	}
-	if limits.PlanType == nil {
-		return "", true
+	if limits.PlanType != nil {
+		return *limits.PlanType, true
 	}
-	return *limits.PlanType, true
+	for _, part := range []json.RawMessage{limits.Primary, limits.Secondary, limits.Credits} {
+		if part = bytes.TrimSpace(part); len(part) > 0 && !bytes.Equal(part, []byte("null")) {
+			return "", false
+		}
+	}
+	return "", true
 }
 
 func (s *Scanner) recordPlan(ctx context.Context, session, turn string, raw json.RawMessage) error {
@@ -78,7 +87,8 @@ func (s *Scanner) backfillPlans(ctx context.Context, path string, cursor store.F
 		defer f.Close()
 		reader := bufio.NewReaderSize(io.LimitReader(f, cursor.Offset-start), 64<<10)
 		plans := map[string]string{}
-		var order []string
+		var order, seen []string
+		counted := map[string]bool{}
 		turn := ""
 		for {
 			if err := ctx.Err(); err != nil {
@@ -110,15 +120,22 @@ func (s *Scanner) backfillPlans(ctx context.Context, path string, cursor store.F
 					continue
 				}
 				turn = firstNonEmpty(p.TurnID, turn)
-				plan, ok := planOf(p.RateLimits)
-				if !ok || turn == "" {
+				if turn == "" {
 					continue
 				}
-				old, seen := plans[turn]
-				if !seen {
+				if !counted[turn] {
+					counted[turn] = true
+					seen = append(seen, turn)
+				}
+				plan, ok := planOf(p.RateLimits)
+				if !ok {
+					continue
+				}
+				old, named := plans[turn]
+				if !named {
 					order = append(order, turn)
 				}
-				if !seen || old == "" {
+				if !named || old == "" {
 					plans[turn] = plan
 				}
 			}
@@ -127,7 +144,9 @@ func (s *Scanner) backfillPlans(ctx context.Context, path string, cursor store.F
 		for _, turn := range order {
 			items = append(items, store.TurnPlan{SessionID: cursor.SessionID, TurnID: turn, Plan: plans[turn]})
 		}
-		if err := s.Store.PutTurnPlans(ctx, items); err != nil {
+		// The file's turns are read again in full, so what they say replaces
+		// a "no plan" recorded for them by earlier rules.
+		if err := s.Store.ReplaceTurnPlans(ctx, cursor.SessionID, seen, items); err != nil {
 			return err
 		}
 	}

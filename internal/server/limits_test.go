@@ -134,6 +134,12 @@ func TestLimitsAPIFoldsSharedQuotasAndTogglesClaude(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"current":[]`) || !strings.Contains(w.Body.String(), `"unknown":true`) {
 		t.Fatalf("codex response = %s", w.Body.String())
 	}
+	// A provider with no readings lists no windows, not null.
+	w = httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1:43189/api/v1/limits?provider=claude", nil))
+	if !strings.Contains(w.Body.String(), `"windows":[]`) {
+		t.Fatalf("claude response = %s", w.Body.String())
+	}
 	w = httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1:43189/api/v1/limits/series?days=30", nil))
 	var series struct {
@@ -307,8 +313,9 @@ func TestLimitSeriesCustomRange(t *testing.T) {
 func TestLimitModelMatcherCountsTheLimitsModels(t *testing.T) {
 	models := []string{"claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "gpt-oss-120b", "gemini-3.8-flash", "gemini-4-argon"}
 	at := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
-	argonApart := []geminiFamilySpan{{family: "argon", start: at.Add(-time.Hour), end: at.Add(time.Hour)}}
-	argonBefore := []geminiFamilySpan{{family: "argon", start: at.Add(-2 * time.Hour), end: at.Add(-time.Hour)}}
+	argonApart := []geminiFamilySpan{{family: "argon", minutes: 300, start: at.Add(-time.Hour), end: at.Add(time.Hour)}}
+	argonBefore := []geminiFamilySpan{{family: "argon", minutes: 300, start: at.Add(-2 * time.Hour), end: at.Add(-time.Hour)}}
+	argonWeekly := []geminiFamilySpan{{family: "argon", minutes: 10080, start: at.Add(-time.Hour), end: at.Add(time.Hour)}}
 	for _, tc := range []struct {
 		provider string
 		keys     []string
@@ -326,6 +333,12 @@ func TestLimitModelMatcherCountsTheLimitsModels(t *testing.T) {
 		{limits.Antigravity, []string{"gemini-weekly"}, argonBefore, "gemini-3.8-flash,gemini-4-argon"},
 		{limits.Antigravity, []string{"gemini-weekly"}, nil, "gemini-3.8-flash,gemini-4-argon"},
 		{limits.Antigravity, []string{"gemini-argon-wtu-weekly"}, argonApart, "gemini-4-argon"},
+		// A family's own weekly bucket leaves it in the shared 5-hour one.
+		{limits.Antigravity, []string{"gemini-5h"}, argonWeekly, "gemini-3.8-flash,gemini-4-argon"},
+		{limits.Antigravity, []string{"gemini-weekly"}, argonWeekly, "gemini-3.8-flash"},
+		// A generation number is no family.
+		{limits.Antigravity, []string{"gemini-4-argon-weekly"}, nil, "gemini-4-argon"},
+		{limits.Antigravity, []string{"gemini-3.8-flash:300"}, nil, "gemini-3.8-flash"},
 		{limits.Antigravity, []string{"claude-opus-5-5:300", "gpt-oss-120b:300"}, nil, "claude-opus-5-5,gpt-oss-120b"},
 		{limits.Codex, []string{"codex:300"}, nil, "*"},
 	} {

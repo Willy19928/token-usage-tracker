@@ -90,7 +90,7 @@ func evaluateWithBasis(event model.UsageEvent, overrides map[string]Override, ba
 		out.reasons = append(out.reasons, UnpricedReason{Kind: "fast_multiplier_missing", Model: event.Model, Tokens: out.pricedTokens, Detail: "沒有已確認的 ChatGPT Codex Fast 額度倍率"})
 		out.unpricedTokens += out.pricedTokens
 		out.pricedTokens = 0
-		out.regularNano, out.cachedNano, out.cacheWriteNano, out.outputNano = 0, 0, 0, 0
+		out.regularNano, out.cachedNano, out.cacheWriteNano, out.outputNano, out.baseNano = 0, 0, 0, 0, 0
 		return out, nil
 	}
 	for _, cost := range []*int64{&out.regularNano, &out.cachedNano, &out.cacheWriteNano, &out.outputNano} {

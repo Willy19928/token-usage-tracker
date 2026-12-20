@@ -547,3 +547,45 @@ func TestTurnGoingOnInNextFileKeepsItsTier(t *testing.T) {
 	scanResponses(t, st, home)
 	check("read again")
 }
+
+// A turn that started with no tier applied and switched to Fast within keeps
+// no tier for the requests before the switch, also when read again after an
+// upgrade or rebuilt.
+func TestTierAppliedWithinTurnLeavesEarlierRequests(t *testing.T) {
+	ctx := context.Background()
+	st, home, path, dbPath := settingsFixture(t)
+	later := func(line string) string {
+		return strings.ReplaceAll(line, "2026-09-08T01:00:00Z", "2026-09-08T01:05:00Z")
+	}
+	appendAccounting(t, path, `{"type":"session_meta","payload":{"id":"`+settingsThread+`"}}`+"\n"+
+		startedLine("switched")+newerTurnContext("switched", "gpt-6.3-astra")+modelRecord("switched", "before", "", 10)+
+		later(settingsLine(settingsThread, "gpt-6.3-astra", `"priority"`))+later(modelRecordTotal("switched", "after", "", 20, 30)))
+	check := func(label string) {
+		t.Helper()
+		if a, b := requestMode(t, st, "before"), requestMode(t, st, "after"); a.ServiceMode != model.ModeUnknown || b.ServiceMode != model.ModeFast {
+			t.Fatalf("%s: before=%+v after=%+v", label, a, b)
+		}
+	}
+	scanResponses(t, st, home)
+	check("live")
+	st.Close()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`UPDATE meta SET value='4' WHERE key='mode_backfill_version'`)
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err = store.Open(dbPath); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	scanResponses(t, st, home)
+	check("read again")
+	if _, err := (&Scanner{Store: st}).Scan(ctx, []string{home}, true); err != nil {
+		t.Fatal(err)
+	}
+	check("rebuilt")
+}

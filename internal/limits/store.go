@@ -581,7 +581,7 @@ func (s *Store) historyAccount(ctx context.Context, plan, anchorKey string, rese
 	}
 	// A window still at 0% has no row in windows yet, but its minutes may
 	// already be recorded under the reset Codex reported then.
-	used, err := s.historyUsers(ctx, plan, reset.Unix())
+	used, err := s.historyUsers(ctx, cmp.Or(plan, "*"), reset.Unix())
 	if err != nil || len(used) > 0 {
 		return cmp.Or(used...), err
 	}
@@ -605,9 +605,13 @@ func (s *Store) windowAccount(ctx context.Context, plan, anchorKey string, reset
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
-	err = s.db.QueryRowContext(ctx, `SELECT account FROM windows WHERE provider=? AND account LIKE ? AND limit_key=?
-		AND resets_at BETWEEN ? AND ? ORDER BY ABS(resets_at-?) LIMIT 1`,
-		Codex, HistoryPrefix+plan+":%", anchorKey, r-tolerance, r+tolerance, r).Scan(&account)
+	// A snapshot that names no plan (a subscription's review agent) is in
+	// the window of any plan, and one that names a plan in the window of none.
+	err = s.db.QueryRowContext(ctx, `SELECT account FROM windows WHERE provider=? AND limit_key=? AND resets_at BETWEEN ? AND ?
+		AND (account LIKE ? OR account LIKE ? OR (?='' AND account LIKE ?))
+		ORDER BY account LIKE ? DESC, ABS(resets_at-?) LIMIT 1`,
+		Codex, anchorKey, r-tolerance, r+tolerance, HistoryPrefix+plan+":%", HistoryPrefix+":%", plan, HistoryPrefix+"%",
+		HistoryPrefix+plan+":%", r).Scan(&account)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -616,7 +620,7 @@ func (s *Store) windowAccount(ctx context.Context, plan, anchorKey string, reset
 
 // historyUsers returns the unknown accounts that used Codex in some minute
 // and are named after a reset within resetTolerance of r, closest first; plan
-// "*" matches any plan.
+// "*" matches any plan, and an account named after no plan matches every one.
 func (s *Store) historyUsers(ctx context.Context, plan string, r int64) ([]string, error) {
 	// A range rather than LIKE, so the account index is used.
 	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT account FROM codex_usage_accounts WHERE account>=? AND account<?`,
@@ -637,7 +641,7 @@ func (s *Store) historyUsers(ctx context.Context, plan string, r int64) ([]strin
 		}
 		rest := strings.TrimPrefix(id, HistoryPrefix)
 		cut := strings.LastIndexByte(rest, ':')
-		if cut < 0 || (plan != "*" && rest[:cut] != plan) {
+		if cut < 0 || (plan != "*" && rest[:cut] != plan && rest[:cut] != "") {
 			continue
 		}
 		reset, err := strconv.ParseInt(rest[cut+1:], 10, 64)

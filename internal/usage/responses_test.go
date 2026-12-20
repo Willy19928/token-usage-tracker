@@ -262,3 +262,42 @@ func TestRewrittenRequestRecordNeedsRebuild(t *testing.T) {
 		})
 	}
 }
+
+// A compaction carries the request record it was written with; rewriting that
+// record within the part already read needs a rebuild decision too.
+func TestRewrittenCompactionRecordNeedsRebuild(t *testing.T) {
+	compacted := func(n int64) string {
+		line := strings.Replace(responseN("scope-test", "one", "first", n, n),
+			`"type":"token_usage_record","payload":{`, `"type":"compacted","payload":{"window_number":1,"latest_token_usage_record":{`, 1)
+		return strings.TrimSuffix(line, "\n") + "}\n"
+	}
+	for _, rewriteRecord := range []bool{false, true} {
+		ctx := context.Background()
+		st, home, path := accountingFixture(t)
+		meta := `{"type":"session_meta","payload":{"id":"scope-test","model_provider":"openai"}}` + "\n"
+		appendAccounting(t, path, meta+accountingTurn("one")+compacted(10))
+		scanResponses(t, st, home)
+		accountingTotal(t, st, 10)
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := strings.Replace(string(content), `"openai"`, `"relay1"`, 1)
+		if rewriteRecord {
+			text = strings.Replace(text, compacted(10), compacted(11), 1)
+		}
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		later := time.Now().Add(time.Hour)
+		if err := os.Chtimes(path, later, later); err != nil {
+			t.Fatal(err)
+		}
+		_, err = (&Scanner{Store: st}).Scan(ctx, []string{home}, false)
+		var rebuild *RebuildRequiredError
+		if rewriteRecord != errors.As(err, &rebuild) {
+			t.Fatalf("record rewritten=%v: %v", rewriteRecord, err)
+		}
+		accountingTotal(t, st, 10)
+	}
+}

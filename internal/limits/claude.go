@@ -132,7 +132,7 @@ func (c *ClaudeCollector) localAccount() (Account, bool) {
 
 // Collect takes one reading of every reported window.
 func (c *ClaudeCollector) Collect(ctx context.Context) error {
-	token, err := c.accessToken(ctx, false)
+	token, err := c.accessToken(ctx, "")
 	if err != nil {
 		return err
 	}
@@ -142,7 +142,7 @@ func (c *ClaudeCollector) Collect(ctx context.Context) error {
 		account, err := c.fetchProfile(ctx, token)
 		if errors.Is(err, errClaudeUnauthorized) {
 			// Without a refreshed login the usage request fails the same way.
-			if token, err = c.accessToken(ctx, true); err != nil {
+			if token, err = c.accessToken(ctx, token); err != nil {
 				return err
 			}
 			account, err = c.fetchProfile(ctx, token)
@@ -169,8 +169,13 @@ func (c *ClaudeCollector) Collect(ctx context.Context) error {
 	err = c.get(ctx, cmp.Or(c.UsageURL, claudeUsageURL), token, &body)
 	if errors.Is(err, errClaudeUnauthorized) {
 		// The saved expiry can be wrong, for example after another program
-		// refreshed the login: refresh once and retry.
-		if token, err = c.accessToken(ctx, true); err == nil {
+		// refreshed the login: refresh once and retry. The login is the same,
+		// so the account read for the old token stays.
+		rejected := token
+		if token, err = c.accessToken(ctx, rejected); err == nil {
+			if c.profileFor == rejected {
+				c.profileFor = token
+			}
 			err = c.get(ctx, cmp.Or(c.UsageURL, claudeUsageURL), token, &body)
 		}
 	}
@@ -294,8 +299,11 @@ func claudeNamedLimits(body map[string]json.RawMessage) []Observation {
 }
 
 // accessToken returns a valid access token, refreshing and saving the login
-// first when it expires soon. Every field Claude Code keeps is preserved.
-func (c *ClaudeCollector) accessToken(ctx context.Context, force bool) (string, error) {
+// first when it expires soon or is rejected, the token a request was just
+// refused with. A rejected token is refreshed only while it is still the
+// saved one: Claude Code may have refreshed the login meanwhile, and a
+// refresh token works only once. Every field Claude Code keeps is preserved.
+func (c *ClaudeCollector) accessToken(ctx context.Context, rejected string) (string, error) {
 	path := c.credentialsPath()
 	_, oauth, _, err := loadClaudeLogin(path)
 	if err != nil {
@@ -307,7 +315,7 @@ func (c *ClaudeCollector) accessToken(ctx context.Context, force bool) (string, 
 	if access == "" {
 		return "", ErrClaudeSignedOut
 	}
-	if !force && (expires == 0 || c.now().Add(claudeRefreshMargin).Before(time.UnixMilli(int64(expires)))) {
+	if access != rejected && (expires == 0 || c.now().Add(claudeRefreshMargin).Before(time.UnixMilli(int64(expires)))) {
 		return access, nil
 	}
 	if refresh == "" {

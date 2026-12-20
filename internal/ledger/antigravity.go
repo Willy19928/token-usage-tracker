@@ -224,7 +224,7 @@ type agFingerprint struct {
 
 // antigravityParserVersion must change whenever the same files would give
 // different records, so every conversation is read again once.
-const antigravityParserVersion = 4
+const antigravityParserVersion = 5
 
 // fingerprint stats the conversation's files; ok is false when one could not
 // be checked.
@@ -617,7 +617,10 @@ func readConversationDB(ctx context.Context, path string) (conv agConversation, 
 		if at, ok := agStepTime(fields); ok {
 			conv.Times[idx] = at
 		}
-		if _, exists := steps[idx]; exists {
+		// The generation metadata may hold only the step's context size;
+		// its usage then comes from the step's own metadata.
+		turn, exists := steps[idx]
+		if exists && turn.Usage != nil {
 			continue
 		}
 		f9, present, err := messageField(fields, 9)
@@ -628,7 +631,8 @@ func readConversationDB(ctx context.Context, path string) (conv agConversation, 
 		if err != nil || usage == nil {
 			continue
 		}
-		steps[idx] = agTurn{Usage: usage, UsageSource: "steps-metadata"}
+		turn.Usage, turn.UsageSource = usage, "steps-metadata"
+		steps[idx] = turn
 	}
 	return conv, stepRows.Err() == nil
 }
@@ -637,7 +641,6 @@ func readConversationDB(ctx context.Context, path string) (conv agConversation, 
 
 var (
 	agSelectionChange = regexp.MustCompile("(?i)changed setting `Model Selection` from .*? to ([^`\\n]+?)\\.(?:\\s+|$)")
-	agModelSelection  = regexp.MustCompile("(?i)changed setting `Model Selection` from .*? to ([^`\\n]+?)(?:\\s*\\([^)]*\\))?\\.(?:\\s+|$)")
 	agParenthetical   = regexp.MustCompile(`\([^)]*\)`)
 	agEffortWords     = regexp.MustCompile(`(?i)\b(thinking|xhigh|high|medium|low|fast)\b`)
 	agNonSlug         = regexp.MustCompile(`[^a-z0-9.]+`)
@@ -692,10 +695,10 @@ func agServedBase(slug string) string {
 		return slug
 	}
 	base := slug
-	if m := agOrchestratorServed.FindStringSubmatch(base); m != nil {
-		base = "gemini-" + m[1]
-	}
 	for {
+		if m := agOrchestratorServed.FindStringSubmatch(base); m != nil {
+			base = "gemini-" + m[1]
+		}
 		if _, ok := agGeminiModel(base); ok {
 			return base
 		}
@@ -769,6 +772,24 @@ func agNextPlanner(planner, selected, reported string) string {
 		return planner
 	}
 	return agOrchestratorPlanner(selected)
+}
+
+// agNextModel returns the conversation's model after one step. The step's
+// choice wins over the model it reports. An Orchestrator worker step reports
+// its own label ("Gemini Flash") and leaves the conversation's model as it
+// was, so a later step that names no model is not priced as the worker's.
+func agNextModel(model, selected, reported string) string {
+	if agWorkerStep(reported) {
+		return model
+	}
+	name := selected
+	if name == "" {
+		name = reported
+	}
+	if normalized := normalizeAGModel(name); normalized != "" {
+		return normalized
+	}
+	return model
 }
 
 func agWorkerStep(reported string) bool {
@@ -917,13 +938,7 @@ func agDatabaseRecords(conv agConversation, session string) []AntigravityRecord 
 			continue
 		}
 		planner = agNextPlanner(planner, turn.SelectedLabel, turn.Model)
-		name := turn.SelectedLabel
-		if name == "" {
-			name = turn.Model
-		}
-		if normalized := normalizeAGModel(name); normalized != "" {
-			currentModel = normalized
-		}
+		currentModel = agNextModel(currentModel, turn.SelectedLabel, turn.Model)
 		at, hasTime := conv.Times[idx]
 		if turn.Usage == nil || !hasTime {
 			continue
@@ -1017,7 +1032,11 @@ func parseAntigravityTranscript(file string, conv agConversation, data []byte) (
 		}
 	}
 
-	currentModel, planner := "", ""
+	// selectedLabel is the latest choice, from the transcript or the database.
+	// A transcript choice applies once, on the line where it takes effect: a
+	// later choice made in the picker reaches only the database, and a step
+	// that names no choice (a checkpoint, a rewound response) keeps it.
+	currentModel, planner, selectedLabel, lastSelection := "", "", "", ""
 	var contextTokens, previousContext int64
 	lastPlannerModel, hasLastPlanner := "", false
 	for i := range lines {
@@ -1026,14 +1045,6 @@ func parseAntigravityTranscript(file string, conv agConversation, data []byte) (
 		}
 		event := events[i]
 		kind, _ := event.str("type")
-		if kind == "USER_INPUT" || kind == "USER_SETTINGS_CHANGE" {
-			content, _ := event.str("content")
-			if m := agModelSelection.FindStringSubmatch(content); m != nil {
-				if normalized := normalizeAGModel(m[1]); normalized != "" {
-					currentModel = normalized
-				}
-			}
-		}
 		eventContext := contextTokensOf(event)
 		var turn *agTurn
 		stepValue, hasStepValue := event.get("step_index")
@@ -1057,24 +1068,18 @@ func parseAntigravityTranscript(file string, conv agConversation, data []byte) (
 		if turn != nil && turn.ContextTokens > 0 {
 			dbContext = turn.ContextTokens
 		}
-		selectedName := selections[i]
-		if turn != nil && turn.SelectedLabel != "" {
-			selectedName = turn.SelectedLabel
-		}
 		reportedModel := ""
 		if turn != nil {
 			reportedModel = turn.Model
 		}
-		planner = agNextPlanner(planner, selectedName, reportedModel)
-		if selectedName != "" || (turn != nil && turn.Model != "") {
-			name := selectedName
-			if name == "" {
-				name = turn.Model
-			}
-			if normalized := normalizeAGModel(name); normalized != "" {
-				currentModel = normalized
-			}
+		if selections[i] != lastSelection {
+			selectedLabel, lastSelection = selections[i], selections[i]
 		}
+		if turn != nil && turn.SelectedLabel != "" && !agWorkerStep(reportedModel) {
+			selectedLabel = turn.SelectedLabel
+		}
+		planner = agNextPlanner(planner, selectedLabel, reportedModel)
+		currentModel = agNextModel(currentModel, selectedLabel, reportedModel)
 		timestampValue, hasTimestamp := event.get("created_at")
 		if !hasTimestamp || !timestampValue.truthy() {
 			contextTokens += eventContext
@@ -1156,8 +1161,8 @@ func parseAntigravityTranscript(file string, conv agConversation, data []byte) (
 				record.StepIndex = &n
 			}
 		}
-		if selectedName != "" {
-			record.SelectedModel = strPtr(selectedName)
+		if selectedLabel != "" {
+			record.SelectedModel = strPtr(selectedLabel)
 		}
 		if turn != nil {
 			record.setTurn(turn)
@@ -1588,8 +1593,9 @@ func loadAntigravity(ctx context.Context, db *ledgerDB) ([]Entry, error) {
 	// counts once, in the conversation that started first, or with the same
 	// start, the one recorded first. A response saved twice in one
 	// conversation counts once, at its first time. A step without a response
-	// ID is told by its time, model and counts, and counts only in the first
-	// conversation that has it.
+	// ID is told by its time, model and counts: it is the same response as a
+	// step with an ID and those counts, and otherwise counts once, in the
+	// first conversation that has it.
 	earlier := func(a, b string) bool {
 		if !first[a].Equal(first[b]) {
 			return first[a].Before(first[b])
@@ -1612,15 +1618,17 @@ func loadAntigravity(ctx context.Context, db *ledgerDB) ([]Entry, error) {
 		return *r.ResponseID
 	}
 	counted := map[string]int{}
-	owner := map[usageKey]string{}
+	withID := map[usageKey]bool{}
+	owner := map[usageKey]int{}
 	for i, l := range records {
-		if current, seen := owner[keyOf(l)]; !seen || earlier(l.r.Session, current) {
-			owner[keyOf(l)] = l.r.Session
-		}
 		id := responseID(l.r)
 		if id == "" {
+			if j, seen := owner[keyOf(l)]; !seen || earlier(l.r.Session, records[j].r.Session) {
+				owner[keyOf(l)] = i
+			}
 			continue
 		}
+		withID[keyOf(l)] = true
 		j, seen := counted[id]
 		if !seen || earlier(l.r.Session, records[j].r.Session) ||
 			(l.r.Session == records[j].r.Session && l.at.Before(records[j].at)) {
@@ -1630,7 +1638,7 @@ func loadAntigravity(ctx context.Context, db *ledgerDB) ([]Entry, error) {
 	out := make([]Entry, 0, len(records))
 	for i, l := range records {
 		r, at := l.r, l.at
-		if id := responseID(r); (id != "" && counted[id] != i) || (id == "" && owner[keyOf(l)] != r.Session) {
+		if id := responseID(r); (id != "" && counted[id] != i) || (id == "" && (withID[keyOf(l)] || owner[keyOf(l)] != i)) {
 			continue
 		}
 		t := r.Totals

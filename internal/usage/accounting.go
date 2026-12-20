@@ -3,7 +3,9 @@ package usage
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
+	"time"
 
 	"tokenusage/internal/model"
 	"tokenusage/internal/store"
@@ -14,11 +16,15 @@ type recordError struct{ error }
 func (s *Scanner) scanFile(ctx context.Context, home, path string, meta model.SessionInfo, info os.FileInfo) (fileScanResult, error) {
 	var result fileScanResult
 	var unreadable map[string]bool
+	var turnStarts map[string]time.Time
 	err := s.Store.Ingest(ctx, func(tx *store.Store) error {
+		// A turn's start can be read in one scan and its completion in a
+		// later one, so the starts outlive the file transaction.
 		worker := &Scanner{Store: tx, MaxRelevantRecord: s.MaxRelevantRecord, Now: s.Now,
-			rolloutHome: s.rolloutHome, rollouts: s.rollouts, pointsUnreadable: map[string]bool{}}
-		for session := range s.pointsUnreadable {
-			worker.pointsUnreadable[session] = true
+			rolloutHome: s.rolloutHome, rollouts: s.rollouts, pointsUnreadable: maps.Clone(s.pointsUnreadable),
+			turnStarts: maps.Clone(s.turnStarts)}
+		if worker.pointsUnreadable == nil {
+			worker.pointsUnreadable = map[string]bool{}
 		}
 		unreadable = worker.pointsUnreadable
 		var err error
@@ -27,13 +33,14 @@ func (s *Scanner) scanFile(ctx context.Context, home, path string, meta model.Se
 			return err
 		}
 		result, err = worker.scanFileTransaction(ctx, home, path, meta, info)
+		turnStarts = worker.turnStarts
 		return err
 	})
 	if err != nil {
 		return fileScanResult{}, err
 	}
 	// Kept only once the transaction that looked for the files commits.
-	s.pointsUnreadable = unreadable
+	s.pointsUnreadable, s.turnStarts = unreadable, turnStarts
 	return result, nil
 }
 

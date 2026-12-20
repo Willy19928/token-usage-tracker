@@ -49,7 +49,8 @@ type agTestStep struct {
 	genUsage     []byte // usage in the generation metadata
 	stepUsage    []byte // usage in the step's own metadata
 	noGenMeta    bool
-	checkpoint   bool // a checkpoint step instead of a planner response
+	checkpoint   bool   // a checkpoint step instead of a planner response
+	context      uint64 // context size in the generation metadata
 }
 
 // writeAntigravityDB writes a conversation database with one planner
@@ -90,6 +91,9 @@ func writeAntigravityDB(t *testing.T, path string, steps ...agTestStep) {
 		}
 		if step.genUsage != nil {
 			inner = append(inner, pbBytes(4, step.genUsage)...)
+		}
+		if step.context > 0 {
+			inner = append(inner, pbBytes(9, pbBytes(10, pbUint(1, step.context)))...)
 		}
 		if _, err := db.Exec(`INSERT INTO gen_metadata VALUES(?,?)`, i, pbBytes(1, inner)); err != nil {
 			t.Fatal(err)
@@ -365,6 +369,12 @@ func TestAntigravityCountsACopiedResponseOnce(t *testing.T) {
 	put("o3", "original", "", "2026-11-01T10:10:00Z", 4)
 	put("c4", "copy", "", "2026-11-01T10:10:00Z", 4)
 	put("c5", "copy", "", "2026-11-01T10:10:01Z", 4)
+	// Without its id in one conversation, a response is still the one that
+	// has the id; saved twice without an id, it counts once.
+	put("o4", "original", "", "2026-11-01T10:20:00Z", 7)
+	put("c6", "copy", "resp-6", "2026-11-01T10:20:00Z", 7)
+	put("o5", "original", "", "2026-11-01T10:30:00Z", 9)
+	put("o6", "original", "", "2026-11-01T10:30:00Z", 9)
 	// A later conversation's copy of an earlier one's response counts there.
 	put("e1", "earlier", "resp-4", "2026-10-31T09:00:00Z", 5000)
 	put("l1", "later", "resp-4", "2026-10-31T09:00:00Z", 5000)
@@ -376,7 +386,7 @@ func TestAntigravityCountsACopiedResponseOnce(t *testing.T) {
 	for _, e := range p.Entries() {
 		bySession[e.Session] += e.Usage.Total
 	}
-	if bySession["original"] != 304 || bySession["copy"] != 34 || bySession["earlier"] != 0 || bySession["later"] != 5001 {
+	if bySession["original"] != 313 || bySession["copy"] != 41 || bySession["earlier"] != 0 || bySession["later"] != 5001 {
 		t.Fatalf("totals by session = %v", bySession)
 	}
 }

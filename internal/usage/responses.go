@@ -47,7 +47,7 @@ func (s *Scanner) processResponse(ctx context.Context, env envelope, path, home 
 	// turn_context, so the record is the first sign of the new turn.
 	previousTurn := cursor.TurnID
 	cursor.TurnID = record.TurnID
-	if err := s.applyThreadTier(ctx, home, cursor, record.TurnID); err != nil {
+	if err := s.applyThreadTier(ctx, home, cursor, record.TurnID, at); err != nil {
 		return err
 	}
 	before, err := s.Store.TurnUsage(ctx, record.ThreadID, record.TurnID)

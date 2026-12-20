@@ -247,3 +247,63 @@ func TestClaudeFingerprintsFollowLiveTranscripts(t *testing.T) {
 		t.Fatalf("fingerprints = %v, entries = %d", keys, len(p.Entries()))
 	}
 }
+
+// A last line without a line end counts once it is whole: a transcript can
+// stop there for good. One still being written is read again next scan.
+func TestClaudeLastLineWithoutLineEnd(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "projects", "demo", "session-a.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	first := claudeLine("a", "req_a", "2026-10-01T00:00:00Z", "")
+	last := claudeLine("b", "req_b", "2026-10-01T00:01:00Z", "")
+	write := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(first + "\n" + last[:len(last)/2])
+	p := openClaudeHome(t, home)
+	scanOK(t, p)
+	if got := len(p.Entries()); got != 1 {
+		t.Fatalf("entries with a line being written = %d", got)
+	}
+	if scan := claudeScanState(t, p); scan.InvalidLines != 0 {
+		t.Fatalf("a line being written counted as invalid: %+v", scan)
+	}
+	write(first + "\n" + last)
+	scanOK(t, p)
+	if got := len(p.Entries()); got != 2 {
+		t.Fatalf("entries once the line is whole = %d", got)
+	}
+	write(first + "\n" + last + "\n")
+	scanOK(t, p)
+	if got := len(p.Entries()); got != 2 {
+		t.Fatalf("entries once the line ends = %d", got)
+	}
+}
+
+// A request first saved from a sidechain, then found in its main
+// conversation with the same counts, is saved as the main conversation's.
+func TestClaudeSidechainRowFoundInMainConversation(t *testing.T) {
+	home := t.TempDir()
+	writeLines(t, filepath.Join(home, "projects", "demo", "agent-a.jsonl"), claudeLine("a", "req_a", "2026-10-01T00:00:00Z", `,"isSidechain":true`))
+	p := openClaudeHome(t, home)
+	scanOK(t, p)
+	writeLines(t, filepath.Join(home, "projects", "demo", "session-a.jsonl"), claudeLine("a", "req_a", "2026-10-01T00:00:00Z", ""))
+	scanOK(t, p)
+	rows, err := p.ledger.records(context.Background())
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows = %+v, %v", rows, err)
+	}
+	var r ClaudeRecord
+	if err := jsonUnmarshal(rows[0].Payload, &r); err != nil || r.IsSidechain || r.Excluded != "" {
+		t.Fatalf("saved = %+v, %v", r, err)
+	}
+	scanOK(t, p)
+	if got := len(p.Entries()); got != 1 {
+		t.Fatalf("entries = %d", got)
+	}
+}

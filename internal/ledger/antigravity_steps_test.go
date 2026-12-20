@@ -118,6 +118,7 @@ func TestAntigravityGeminiModelNames(t *testing.T) {
 		"gemini-helium-tiered-xhigh":     "gemini-helium",
 		"gemini-3.8-flash-n":             "gemini-3.8-flash",
 		"gemini-pro-orchestrator-neon":   "gemini-4-neon",
+		"gemini-pro-orchestrator-neon-a": "gemini-4-neon",
 		"gemini-pro-orchestrator-g1-pro": "gemini-pro-orchestrator-g1-pro",
 		"gemini-3.5-flash-lite":          "gemini-3.5-flash-lite",
 		"gemini-3.8-flash-lite-tts":      "gemini-3.8-flash-lite-tts",
@@ -389,5 +390,69 @@ func TestAntigravityCheckpointWithoutUsageIsNoUseOfItsStep(t *testing.T) {
 	var rows int
 	if err := p.ledger.db.QueryRow(`SELECT count(*) FROM records`).Scan(&rows); err != nil || rows != 1 {
 		t.Fatalf("saved records = %d, %v", rows, err)
+	}
+}
+
+// A choice made in the picker reaches only the database. A later step that
+// names no choice, a checkpoint or a response the database no longer holds,
+// keeps that choice, not the older one the transcript names.
+func TestAntigravityPickerChoiceOutlivesTranscriptChoice(t *testing.T) {
+	home := t.TempDir()
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	writeAntigravityDB(t, filepath.Join(home, "antigravity", "conversations", "conv-1.db"),
+		agTestStep{idx: 1, at: at, model: "claude-opus-5-5", genUsage: agTestUsageID(100, 0, 0, 10, "resp-1")},
+		agTestStep{idx: 2, at: at.Add(time.Minute), model: "gemini-4-neon", label: "Gemini 4 Neon (XHigh)", genUsage: agTestUsageID(200, 0, 0, 20, "resp-2")},
+		agTestStep{idx: 3, at: at.Add(2 * time.Minute), noGenMeta: true, checkpoint: true, stepUsage: agTestUsageID(3000, 0, 0, 100, "resp-3")},
+	)
+	writeLines(t, agTranscriptPath(home, "conv-1"),
+		"{\"type\":\"USER_SETTINGS_CHANGE\",\"content\":\"The user changed setting `Model Selection` from A to Claude Opus 5.5 (Thinking).\",\"created_at\":\"2026-12-01T00:00:00Z\"}",
+		`{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-01T00:00:00Z","content":"a"}`,
+		`{"type":"USER_INPUT","created_at":"2026-12-01T00:00:30Z","content":"next"}`,
+		`{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-12-01T00:01:00Z","content":"b"}`,
+		`{"type":"CHECKPOINT","step_index":3,"created_at":"2026-12-01T00:02:00Z","content":"summary"}`,
+		`{"type":"TOOL_RESULT","created_at":"2026-12-01T00:02:30Z","content":"done"}`,
+		`{"type":"PLANNER_RESPONSE","step_index":4,"created_at":"2026-12-01T00:03:00Z","input_tokens":400,"cache_read_tokens":0,"output_tokens":40}`,
+	)
+	entries := antigravityEntries(t, openAntigravityHome(t, home))
+	if len(entries) != 4 || entries["1"].Model != "claude-opus-5-5" {
+		t.Fatalf("entries = %+v", entries)
+	}
+	for _, step := range []string{"2", "3", "4"} {
+		if entries[step].Model != "gemini-4-neon" {
+			t.Errorf("step %s = %+v", step, entries[step])
+		}
+	}
+}
+
+// An Orchestrator worker step names its own label; a later step that names
+// none is the planner's again, not the worker's.
+func TestAntigravityWorkerStepKeepsConversationModel(t *testing.T) {
+	home := t.TempDir()
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	writeAntigravityDB(t, filepath.Join(home, "antigravity", "conversations", "conv-1.db"),
+		agTestStep{idx: 1, at: at, model: "gemini-pro-orchestrator-neon-a", label: "Orchestrator (Neon)", genUsage: agTestUsageID(100, 0, 0, 10, "resp-1")},
+		agTestStep{idx: 2, at: at.Add(time.Minute), model: "gemini-hydrogen-worker", label: "Gemini Flash", genUsage: agTestUsageID(200, 0, 0, 20, "resp-2")},
+		agTestStep{idx: 3, at: at.Add(2 * time.Minute), noGenMeta: true, checkpoint: true, stepUsage: agTestUsageID(3000, 0, 0, 100, "resp-3")},
+	)
+	entries := antigravityEntries(t, openAntigravityHome(t, home))
+	want := map[string]string{"1": "gemini-4-neon", "2": "gemini-4-hydrogen", "3": "gemini-4-neon"}
+	for step, model := range want {
+		if entries[step].Model != model {
+			t.Errorf("step %s = %+v, want %s", step, entries[step], model)
+		}
+	}
+}
+
+// Generation metadata that holds only a step's context size leaves its usage
+// to the step's own metadata.
+func TestAntigravityStepUsageBesideContextSize(t *testing.T) {
+	home := t.TempDir()
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	writeAntigravityDB(t, filepath.Join(home, "antigravity", "conversations", "conv-1.db"),
+		agTestStep{idx: 1, at: at, model: "gemini-4-neon", label: "Gemini 4 Neon (XHigh)", context: 900, stepUsage: agTestUsageID(500, 0, 0, 50, "resp-1")},
+	)
+	e := antigravityEntries(t, openAntigravityHome(t, home))["1"]
+	if e.Model != "gemini-4-neon" || e.TokenSource != "steps-metadata" || e.Usage.Total != 550 {
+		t.Fatalf("step = %+v", e)
 	}
 }

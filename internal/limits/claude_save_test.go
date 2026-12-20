@@ -201,12 +201,12 @@ func TestClaudeRefreshErrorNamesOnlyTheCode(t *testing.T) {
 	writeClaudeLogin(t, dir, "refresh-0", now.Add(time.Minute))
 	collector := &ClaudeCollector{Store: openTestStore(t), ConfigDir: dir, Now: func() time.Time { return now },
 		UsageURL: server.URL + "/usage", TokenURL: server.URL + "/token", Profile: server.URL + "/profile"}
-	if _, err := collector.accessToken(context.Background(), true); err != nil {
+	if _, err := collector.accessToken(context.Background(), ""); err != nil {
 		t.Fatal(err)
 	}
 	// Put the used-up token back, as a lost save would have left it.
 	writeClaudeLogin(t, dir, "refresh-0", now.Add(time.Minute))
-	_, err := collector.accessToken(context.Background(), true)
+	_, err := collector.accessToken(context.Background(), "")
 	if err == nil || err.Error() != "claude token refresh: HTTP 400 (invalid_grant)" {
 		t.Fatalf("error = %v", err)
 	}

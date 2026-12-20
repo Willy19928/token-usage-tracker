@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -124,6 +125,9 @@ func (s *Server) handleLimits(w http.ResponseWriter, r *http.Request) {
 	}
 	if out.Current == nil {
 		out.Current = []limitWindow{}
+	}
+	if out.Windows == nil {
+		out.Windows = []limitWindow{}
 	}
 	if provider == limits.Claude && s.ClaudeUsageAPI != nil {
 		enabled := s.ClaudeUsageAPI()
@@ -404,32 +408,61 @@ func minTime(a, b time.Time) time.Time {
 }
 
 // geminiFamilySpan is a time a Gemini model family had an Antigravity bucket
-// of its own, apart from the shared Gemini one.
+// of its own, of one window length, apart from the shared Gemini one.
 type geminiFamilySpan struct {
 	family     string
+	minutes    int
 	start, end time.Time
 }
 
 // geminiFamily names the model family of an Antigravity bucket kept apart
-// from the shared Gemini buckets ("gemini-argon-wtu-weekly" is "argon").
-func geminiFamily(key string) string {
+// from the shared Gemini buckets, and its window length
+// ("gemini-argon-wtu-weekly" is "argon", weekly). A generation number
+// ("gemini-4-argon-weekly") is not a family.
+func geminiFamily(key string) (family string, minutes int) {
 	bucket, _, _ := strings.Cut(strings.ToLower(key), ":")
 	rest, ok := strings.CutPrefix(bucket, "gemini-")
 	if !ok {
-		return ""
+		return "", 0
 	}
-	family, _, _ := strings.Cut(rest, "-")
-	if family == "weekly" || family == "5h" {
-		return ""
+	if trimmed, ok := strings.CutSuffix(rest, "-weekly"); ok {
+		rest, minutes = trimmed, 10080
+	} else if trimmed, ok := strings.CutSuffix(rest, "-5h"); ok {
+		rest, minutes = trimmed, 300
+	} else {
+		return "", 0
 	}
-	return family
+	for _, part := range strings.Split(rest, "-") {
+		if part != "" && strings.Trim(part, "0123456789.") != "" {
+			return part, minutes
+		}
+	}
+	return "", 0
+}
+
+// sharedGeminiMinutes is the window length of a shared Gemini bucket, or 0
+// for any other bucket.
+func sharedGeminiMinutes(bucket string) int {
+	switch {
+	case strings.HasPrefix(bucket, "gemini-weekly"):
+		return 10080
+	case strings.HasPrefix(bucket, "gemini-5h"):
+		return 300
+	}
+	return 0
+}
+
+// inGeminiFamily says whether a model is of a Gemini family: the family is a
+// whole part of its name, so "argon" is not found in other words.
+func inGeminiFamily(model, family string) bool {
+	return strings.Contains(model, "gemini") && slices.Contains(strings.Split(model, "-"), family)
 }
 
 // geminiFamilySpans lists, per account, when each family had its own bucket.
 func geminiFamilySpans(windows []limits.Window) map[string][]geminiFamilySpan {
 	out := map[string][]geminiFamilySpan{}
 	for _, w := range windows {
-		family := geminiFamily(w.Key)
+		family, minutes := geminiFamily(w.Key)
 		if w.Provider != limits.Antigravity || family == "" {
 			continue
 		}
@@ -440,7 +473,7 @@ func geminiFamilySpans(windows []limits.Window) map[string][]geminiFamilySpan {
 		if !w.EndedAt.IsZero() {
 			end = minTime(end, w.EndedAt)
 		}
-		out[w.Account] = append(out[w.Account], geminiFamilySpan{family: family, start: start, end: end})
+		out[w.Account] = append(out[w.Account], geminiFamilySpan{family: family, minutes: minutes, start: start, end: end})
 	}
 	return out
 }
@@ -477,16 +510,20 @@ func limitModelMatcher(provider string, keys []string, apart []geminiFamilySpan)
 			}
 		case limits.Antigravity:
 			bucket, _, _ := strings.Cut(key, ":")
+			family, _ := geminiFamily(bucket)
+			shared := sharedGeminiMinutes(bucket)
 			switch {
-			case geminiFamily(bucket) != "":
-				parts = append(parts, modelOnly(containsAny(geminiFamily(bucket))))
-			case strings.HasPrefix(bucket, "gemini-weekly") || strings.HasPrefix(bucket, "gemini-5h"):
+			case family != "":
+				parts = append(parts, modelOnly(func(model string) bool { return inGeminiFamily(model, family) }))
+			case shared > 0:
+				// A family's own weekly bucket leaves its models in the
+				// shared 5-hour one, and the other way round.
 				parts = append(parts, func(model string, at time.Time) bool {
 					if !strings.Contains(model, "gemini") {
 						return false
 					}
 					for _, span := range apart {
-						if strings.Contains(model, span.family) && !at.Before(span.start) && at.Before(span.end) {
+						if span.minutes == shared && inGeminiFamily(model, span.family) && !at.Before(span.start) && at.Before(span.end) {
 							return false
 						}
 					}

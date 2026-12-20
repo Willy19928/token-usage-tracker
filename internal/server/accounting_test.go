@@ -120,3 +120,45 @@ func TestMeasurementDayUsesDSTAndFractionalOffsets(t *testing.T) {
 		}
 	}
 }
+
+// With every source shown, a node kept only for its filtered child prices to
+// zero, as it does with Codex alone.
+func TestSessionTreeContextNodeReadsZeroForEverySource(t *testing.T) {
+	ctx := context.Background()
+	srv, _ := ledgerTestServer(t)
+	at := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+	for id, when := range map[string]time.Time{"root": at.AddDate(0, 0, -10), "child": at} {
+		if err := srv.Store.UpsertSession(ctx, model.SessionInfo{SessionID: id}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := srv.Store.InsertEvent(ctx, model.UsageEvent{ID: id + "-1", SessionID: id, Model: "gpt-5.4", Timestamp: when,
+			Usage: model.TokenUsage{Input: 10, Total: 10}, Provenance: model.ProvenanceSessionJSONL, Confidence: model.ConfidenceExact}, "fixture"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := srv.Store.PutRelationship(ctx, "child", "root", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, provider := range []string{"codex", "all"} {
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1/api/v1/session-tree?provider="+provider+"&since=2026-11-01&until=2026-11-05", nil))
+		var body struct {
+			Items []taskNode `json:"items"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != 200 {
+			t.Fatalf("%s: %d %s", provider, w.Code, w.Body.String())
+		}
+		found := false
+		for _, item := range body.Items {
+			if item.SessionID == "root" {
+				found = true
+				if !item.ContextOnly || item.Estimate.USD != "0.000000000" {
+					t.Errorf("%s: root = %+v", provider, item)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("%s: no root in %s", provider, w.Body.String())
+		}
+	}
+}

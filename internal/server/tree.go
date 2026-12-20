@@ -187,8 +187,18 @@ func (s *Server) handleSessionTree(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
+		// A node shown only for context used nothing in the filter: it reads
+		// zero, as in the Codex tree, rather than nothing.
+		none, err := pricing.NewBuilderForBasis(nil, filter.CostBasis, data.Location())
+		if err != nil {
+			return err
+		}
 		for index := range items {
-			items[index].Estimate = estimates[items[index].SessionID]
+			estimate, ok := estimates[items[index].SessionID]
+			if !ok {
+				estimate = none.Report().Summary
+			}
+			items[index].Estimate = estimate
 		}
 		return nil
 	})

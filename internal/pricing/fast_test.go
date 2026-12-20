@@ -88,7 +88,7 @@ func TestFastAliasOverridesAndOverflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := custom.Report().Summary
-	if r.USD != "0.000000000" || r.StandardBaseUSD != "1.000000000" || r.UnpricedTokens != 1000000 || len(r.Reasons) != 1 || r.Reasons[0].Kind != "fast_multiplier_missing" {
+	if r.USD != "0.000000000" || r.StandardBaseUSD != "0.000000000" || r.UnpricedTokens != 1000000 || len(r.Reasons) != 1 || r.Reasons[0].Kind != "fast_multiplier_missing" {
 		t.Fatalf("custom price invented a Fast multiplier: %+v", r)
 	}
 	// A custom price for a name that auto-matches a built-in model is still

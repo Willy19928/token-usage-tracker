@@ -90,6 +90,8 @@ func (s *Scanner) Scan(ctx context.Context, homes []string, rebuild bool) (ScanR
 		if err := s.Store.ResetHistorical(ctx); err != nil {
 			return ScanResult{}, err
 		}
+		// Everything is read again from the start.
+		s.pointsUnreadable, s.turnStarts = nil, nil
 	} else if reason, required, err := s.Store.HistoricalRebuildReason(ctx); err != nil {
 		return ScanResult{}, err
 	} else if required {
@@ -705,7 +707,8 @@ func (s *Scanner) processRecord(
 				}
 			}
 		}
-		return s.applyThreadTier(ctx, home, cursor, payload.TurnID)
+		at, _ := parseTimestamp(env.Timestamp)
+		return s.applyThreadTier(ctx, home, cursor, payload.TurnID, at)
 	case "token_usage_record":
 		closeOpening(cursor)
 		return s.processResponse(ctx, env, path, home, meta, cursor, result)
@@ -719,7 +722,8 @@ func (s *Scanner) processRecord(
 		switch payload.Type {
 		case "task_started", "task_complete":
 			if payload.Type == "task_started" {
-				if err := s.applyThreadTier(ctx, home, cursor, payload.TurnID); err != nil {
+				at, _ := parseTimestamp(env.Timestamp)
+				if err := s.applyThreadTier(ctx, home, cursor, payload.TurnID, at); err != nil {
 					return err
 				}
 			}
@@ -756,7 +760,8 @@ func (s *Scanner) processRecord(
 		trimmed, trimmedID := cursor.Rewrite.Trimmed, cursor.Rewrite.TrimmedID
 		cursor.Rewrite.Trimmed, cursor.Rewrite.TrimmedID = nil, ""
 		cursor.TurnID = firstNonEmpty(payload.TurnID, cursor.TurnID)
-		if err := s.applyThreadTier(ctx, home, cursor, cursor.TurnID); err != nil {
+		at, _ := parseTimestamp(env.Timestamp)
+		if err := s.applyThreadTier(ctx, home, cursor, cursor.TurnID, at); err != nil {
 			return err
 		}
 		if err := s.recordPlan(ctx, cursor.SessionID, cursor.TurnID, payload.RateLimits); err != nil {
@@ -1303,35 +1308,68 @@ func (s *Scanner) countersUnchanged(ctx context.Context, path string, cursor sto
 	}
 	defer file.Close()
 	reader := bufio.NewReaderSize(io.LimitReader(file, cursor.Offset), 64<<10)
+	maxRecord := s.MaxRelevantRecord
+	if maxRecord <= 0 {
+		maxRecord = defaultMaxRelevantRecord
+	}
 	var last model.TokenUsage
 	var read int64
-	first := true
+	first, endsLine := true, false
 	for {
-		line, readErr := reader.ReadBytes('\n')
-		read += int64(len(line))
-		if first && len(line) > 0 {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		line, n, complete, large, readErr := readSelectiveRecord(reader, maxRecord)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return false, readErr
+		}
+		if n == 0 {
+			break
+		}
+		read += n
+		endsLine = readErr == nil
+		if large {
+			// A record too large to read cannot be compared.
+			return false, nil
+		}
+		if !complete || len(line) == 0 {
 			first = false
-			var env envelope
+			continue
+		}
+		var env envelope
+		if json.Unmarshal(line, &env) != nil {
+			first = false
+			continue
+		}
+		if first {
+			first = false
 			var meta struct {
 				ID string `json:"id"`
 			}
-			if json.Unmarshal(line, &env) == nil && env.Type == "session_meta" &&
-				json.Unmarshal(env.Payload, &meta) == nil && cursor.SessionID != "" && meta.ID != cursor.SessionID {
+			if env.Type == "session_meta" && json.Unmarshal(env.Payload, &meta) == nil && cursor.SessionID != "" && meta.ID != cursor.SessionID {
 				return false, nil
 			}
 		}
-		if bytes.Contains(line, []byte(`"token_usage_record"`)) {
-			same, err := s.responseUnchanged(ctx, line, cursor.SessionID)
-			if err != nil || !same {
-				return false, err
+		switch env.Type {
+		case "token_usage_record":
+			var record responseUsageRecord
+			if json.Unmarshal(env.Payload, &record) == nil {
+				if same, err := s.responseUnchanged(ctx, &record, cursor.SessionID); err != nil || !same {
+					return false, err
+				}
 			}
-		}
-		if bytes.Contains(line, []byte(`"token_count"`)) {
-			var env envelope
+		case "compacted":
+			// A compaction carries the request record it was written with.
+			var payload compactedPayload
+			if json.Unmarshal(env.Payload, &payload) == nil && payload.Record != nil {
+				if same, err := s.responseUnchanged(ctx, payload.Record, cursor.SessionID); err != nil || !same {
+					return false, err
+				}
+			}
+		case "event_msg":
 			var event eventPayload
 			var info tokenInfo
-			if json.Unmarshal(line, &env) == nil && env.Type == "event_msg" &&
-				json.Unmarshal(env.Payload, &event) == nil && event.Type == "token_count" &&
+			if json.Unmarshal(env.Payload, &event) == nil && event.Type == "token_count" &&
 				len(event.Info) > 0 && string(event.Info) != "null" && json.Unmarshal(event.Info, &info) == nil &&
 				info.Total.Total != nil && !info.Total.usage().IsZero() {
 				last = info.Total.withMissingSubsets(last)
@@ -1340,12 +1378,9 @@ func (s *Scanner) countersUnchanged(ctx context.Context, path string, cursor sto
 		if errors.Is(readErr, io.EOF) {
 			break
 		}
-		if readErr != nil {
-			return false, readErr
-		}
 	}
 	// The recorded offset must still end a line of the rewritten file.
-	if read != cursor.Offset || (read > 0 && !endsLine(path, read)) {
+	if read != cursor.Offset || (read > 0 && !endsLine) {
 		return false, nil
 	}
 	if cursor.InheritedBaseline {
@@ -1356,34 +1391,16 @@ func (s *Scanner) countersUnchanged(ctx context.Context, path string, cursor sto
 	return last.Equal(cursor.Cumulative), nil
 }
 
-// responseUnchanged reports whether a line holding a request record of the
-// file's owner still names what the ledger recorded for that request. A record
-// the scan refused left nothing recorded to compare.
-func (s *Scanner) responseUnchanged(ctx context.Context, line []byte, sessionID string) (bool, error) {
-	var env envelope
-	var record responseUsageRecord
-	if json.Unmarshal(line, &env) != nil || env.Type != "token_usage_record" ||
-		json.Unmarshal(env.Payload, &record) != nil || record.ThreadID == "" || record.ThreadID != sessionID ||
-		record.ResponseID == "" {
+// responseUnchanged reports whether a request record of the file's owner
+// still names what the ledger recorded for that request. A record the scan
+// refused left nothing recorded to compare.
+func (s *Scanner) responseUnchanged(ctx context.Context, record *responseUsageRecord, sessionID string) (bool, error) {
+	if record.ThreadID == "" || record.ThreadID != sessionID || record.ResponseID == "" {
 		return true, nil
 	}
 	recorded, same, err := s.Store.ResponseMatches(ctx, record.ThreadID, record.TurnID, record.ResponseID,
 		record.Usage.usage(), record.TurnUsage.usage())
 	return !recorded || same, err
-}
-
-func endsLine(path string, offset int64) bool {
-	file, err := openRollout(path)
-	if err != nil {
-		return false
-	}
-	defer file.Close()
-	if _, err := io.CopyN(io.Discard, file, offset-1); err != nil {
-		return false
-	}
-	var b [1]byte
-	_, err = io.ReadFull(file, b[:])
-	return err == nil && b[0] == '\n'
 }
 
 func hashFilePrefix(path string, length int64) (string, error) {
