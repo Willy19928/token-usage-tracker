@@ -71,7 +71,7 @@ func (r *switchRig) collect(at time.Time) {
 // windows indexes the recorded windows by account, key and reset.
 func (r *switchRig) windows() map[string]Window {
 	r.t.Helper()
-	list, err := r.st.Windows(context.Background(), Codex, 100)
+	list, err := r.st.Windows(context.Background(), Codex)
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -252,10 +252,11 @@ func TestRecordAccountChangeKeepsTheSwitchWithinTheLog(t *testing.T) {
 	}
 	at := func(when time.Time) string {
 		t.Helper()
-		account, err := st.AccountAt(ctx, Codex, "home", when)
+		entries, err := st.accountLogEntries(ctx, Codex, "home")
 		if err != nil {
 			t.Fatal(err)
 		}
+		account, _ := signInLog{entries: entries}.at(when)
 		return account
 	}
 	record("a", start, start.Add(-time.Hour))
@@ -273,8 +274,8 @@ func TestRecordAccountChangeKeepsTheSwitchWithinTheLog(t *testing.T) {
 	}
 	// The same account again changes nothing.
 	record("a", start.Add(40*time.Minute), start.Add(35*time.Minute))
-	if switches, _ := st.accountSwitches(ctx, Codex, "home", start.Add(30*time.Minute), start.Add(time.Hour)); len(switches) != 0 {
-		t.Fatalf("switches = %v", switches)
+	if entries, _ := st.accountLogEntries(ctx, Codex, "home"); len(entries) != 4 {
+		t.Fatalf("log = %v", entries)
 	}
 }
 
@@ -326,7 +327,7 @@ func TestWindowsIgnoreOverlapsThatContradictTheReadings(t *testing.T) {
 	misread := start.Add(11*time.Hour + 40*time.Minute)
 	fiveHour(misread, start.Add(12*time.Hour), 2)
 
-	windows, err := st.Windows(ctx, Codex, 20)
+	windows, err := st.Windows(ctx, Codex)
 	if err != nil {
 		t.Fatal(err)
 	}

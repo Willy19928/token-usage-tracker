@@ -437,11 +437,11 @@ func TestPricingOverrideValidationAndBodyLimit(t *testing.T) {
 
 func TestParseSince(t *testing.T) {
 	for _, value := range []string{"today", "7d", "2w", "12h", "2026-07-30", "2026-07-30T01:02:03Z"} {
-		if _, err := parseSinceIn(value, time.Local); err != nil {
+		if _, err := ParseSince(value, time.Local); err != nil {
 			t.Fatalf("%s: %v", value, err)
 		}
 	}
-	if _, err := parseSinceIn("banana", time.Local); err == nil {
+	if _, err := ParseSince("banana", time.Local); err == nil {
 		t.Fatal("expected invalid since error")
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -20,10 +19,14 @@ func StartUpdateHelper(executable, job, stateDir string, managed bool) error {
 	// A detached child remains in the original unit's cgroup. A transient unit
 	// keeps the helper alive when token-usage.service is stopped.
 	args := []string{"--user", "--collect", "--unit", fmt.Sprintf("token-usage-update-%d", time.Now().UnixNano()), "--setenv=TOKEN_USAGE_HOME=" + stateDir}
-	for _, name := range []string{"CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"} {
+	settings := serviceEnvironment()
+	for _, name := range []string{"XDG_CONFIG_HOME", "XDG_DATA_HOME"} {
 		if value := os.Getenv(name); value != "" {
-			args = append(args, "--setenv="+name+"="+value)
+			settings = append(settings, name+"="+value)
 		}
+	}
+	for _, setting := range settings {
+		args = append(args, "--setenv="+setting)
 	}
 	args = append(args, "--", executable, "_apply-update", job)
 	output, err := exec.Command("systemd-run", args...).CombinedOutput()
@@ -39,31 +42,14 @@ func StopForUpdate(executable, stateDir string, managed bool) error {
 			return fmt.Errorf("停止服務: %w: %s", err, output)
 		}
 	}
-	if pid <= 0 || pid == os.Getpid() {
+	running, live := runningExecutable(pid)
+	if !live || pid == os.Getpid() {
 		return nil
 	}
-	procPath := fmt.Sprintf("/proc/%d/exe", pid)
-	actual, err := os.Readlink(procPath)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if actual != executable {
+	if !runs(running, executable) {
 		return fmt.Errorf("服務處理程序與安裝的程式不符")
 	}
-	if err = syscall.Kill(pid, syscall.SIGTERM); err != nil && err != syscall.ESRCH {
-		return err
-	}
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err = os.Readlink(procPath); os.IsNotExist(err) {
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return fmt.Errorf("服務沒有停止，已取消更新")
+	return stopProcess(pid, running)
 }
 func StartAfterUpdate(executable string, managed bool) error {
 	if !managed {

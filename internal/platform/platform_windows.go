@@ -14,6 +14,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"tokenusage/internal/fspath"
 )
 
 const (
@@ -22,20 +24,15 @@ const (
 	showWindowHide        = 0
 )
 
+// launcherPath is the script that starts the service at login.
+func launcherPath(stateDir string) string { return filepath.Join(stateDir, "token-usage-start.vbs") }
+
 func InstallService(executable, stateDir string) (ServiceResult, error) {
 	if strings.ContainsAny(executable+stateDir, "\x00\r\n") {
 		return ServiceResult{}, fmt.Errorf("服務路徑包含不安全的控制字元")
 	}
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		return ServiceResult{}, err
-	}
-	launcher := filepath.Join(stateDir, "token-usage-start.vbs")
-	vbsPath := strings.ReplaceAll(executable, `"`, `""`)
-	vbsState := strings.ReplaceAll(stateDir, `"`, `""`)
-	vbs := `Set shell = CreateObject("WScript.Shell")` + "\r\n" +
-		`shell.Environment("Process")("TOKEN_USAGE_HOME") = "` + vbsState + `"` + "\r\n" +
-		`shell.Run Chr(34) & "` + vbsPath + `" & Chr(34) & " daemon", 0, False` + "\r\n"
-	if err := os.WriteFile(launcher, []byte(vbs), 0o600); err != nil {
+	launcher := launcherPath(stateDir)
+	if err := fspath.WriteFile(launcher, vbsLauncher(executable, stateDir), 0o600); err != nil {
 		return ServiceResult{}, err
 	}
 	command := `"` + system32("wscript.exe") + `" //B //Nologo "` + launcher + `"`
@@ -92,7 +89,7 @@ func UninstallService(executable, stateDir string) error {
 	if err := removeUninstallEntry(); err != nil {
 		return err
 	}
-	for _, path := range []string{pidPath, filepath.Join(stateDir, "token-usage-start.vbs")} {
+	for _, path := range []string{pidPath, launcherPath(stateDir)} {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -232,29 +229,27 @@ func RemoveInstalledExecutable(executable, stateDir string, purge bool) error {
 			return err
 		}
 	}
-	if strings.ContainsAny(exeAbs+stateAbs, "\"\r\n") {
-		return fmt.Errorf("拒絕包含批處理控制字元的路徑")
-	}
-	exeBatch := strings.ReplaceAll(exeAbs, "%", "%%")
-	stateBatch := strings.ReplaceAll(stateAbs, "%", "%%")
-	helper := filepath.Join(os.TempDir(), fmt.Sprintf("token-usage-uninstall-%d.cmd", time.Now().UnixNano()))
+	// The paths reach the script as variables: cmd reads the script itself in
+	// the system code page, which cannot spell every path.
 	lines := []string{
 		"@echo off",
 		"ping 127.0.0.1 -n 3 > nul",
-		`del /f /q "` + exeBatch + `"`,
+		`del /f /q "%TOKEN_USAGE_PROGRAM%"`,
 	}
 	if strings.EqualFold(filepath.Base(filepath.Dir(exeAbs)), "token-usage") {
-		parentBatch := strings.ReplaceAll(filepath.Dir(exeAbs), "%", "%%")
-		lines = append(lines, `rmdir "`+parentBatch+`" 2>nul`)
+		lines = append(lines, `rmdir "%TOKEN_USAGE_PROGRAM_DIR%" 2>nul`)
 	}
 	if purge {
-		lines = append(lines, `rmdir /s /q "`+stateBatch+`"`)
+		lines = append(lines, `rmdir /s /q "%TOKEN_USAGE_STATE%"`)
 	}
 	lines = append(lines, `del /f /q "%~f0"`)
+	helper := filepath.Join(os.TempDir(), fmt.Sprintf("token-usage-uninstall-%d.cmd", time.Now().UnixNano()))
 	if err := os.WriteFile(helper, []byte(strings.Join(lines, "\r\n")+"\r\n"), 0o600); err != nil {
 		return err
 	}
 	command := exec.Command(system32("cmd.exe"), "/c", helper)
+	command.Env = append(os.Environ(), "TOKEN_USAGE_PROGRAM="+exeAbs,
+		"TOKEN_USAGE_PROGRAM_DIR="+filepath.Dir(exeAbs), "TOKEN_USAGE_STATE="+stateAbs)
 	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: detachedProcess}
 	return command.Start()
 }
@@ -262,9 +257,9 @@ func RemoveInstalledExecutable(executable, stateDir string, purge bool) error {
 // ServiceExecutable returns the executable the login launcher in stateDir
 // starts as the background service.
 func ServiceExecutable(stateDir string) (string, bool) {
-	data, err := os.ReadFile(filepath.Join(stateDir, "token-usage-start.vbs"))
+	data, err := os.ReadFile(launcherPath(stateDir))
 	if err != nil {
 		return "", false
 	}
-	return launcherExecutableVBS(string(data))
+	return launcherExecutableVBS(data)
 }

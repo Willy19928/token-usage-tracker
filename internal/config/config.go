@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"tokenusage/internal/fspath"
 	"tokenusage/internal/pricing"
 )
 
@@ -142,17 +143,11 @@ func validateDedicatedStateDir(path string) error {
 		return err
 	}
 	clean := filepath.Clean(absolute)
-	root := filepath.Clean(filepath.VolumeName(clean) + string(os.PathSeparator))
-	equalPath := func(a, b string) bool {
-		if runtime.GOOS == "windows" {
-			return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
-		}
-		return filepath.Clean(a) == filepath.Clean(b)
-	}
-	if equalPath(clean, root) {
+	root := filepath.VolumeName(clean) + string(os.PathSeparator)
+	if fspath.Same(clean, root) {
 		return fmt.Errorf("TOKEN_USAGE_HOME 不能是檔案系統根目錄")
 	}
-	if home, homeErr := os.UserHomeDir(); homeErr == nil && equalPath(clean, home) {
+	if home, homeErr := os.UserHomeDir(); homeErr == nil && fspath.Same(clean, home) {
 		return fmt.Errorf("TOKEN_USAGE_HOME 不能是使用者主目錄")
 	}
 	entries, readErr := os.ReadDir(clean)
@@ -239,7 +234,7 @@ func Save(paths Paths, cfg Config) error {
 		return err
 	}
 	data = append(data, '\n')
-	if err := atomicWrite(paths.ConfigPath, data, 0o600); err != nil {
+	if err := fspath.WriteFile(paths.ConfigPath, data, 0o600); err != nil {
 		return err
 	}
 	return EnsureStateMarker(paths)
@@ -249,7 +244,7 @@ func EnsureStateMarker(paths Paths) error {
 	if err := EnsurePrivateDir(paths.StateDir); err != nil {
 		return err
 	}
-	return atomicWrite(filepath.Join(paths.StateDir, ".token-usage-state"),
+	return fspath.WriteFile(filepath.Join(paths.StateDir, ".token-usage-state"),
 		[]byte("token-usage-state-v1\n"), 0o600)
 }
 
@@ -306,59 +301,13 @@ func cleanHomes(values []string) []string {
 		if err != nil {
 			continue
 		}
-		key := filepath.Clean(abs)
-		if runtime.GOOS == "windows" {
-			key = strings.ToLower(key)
-		}
+		key := fspath.Key(abs)
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		out = append(out, filepath.Clean(abs))
+		out = append(out, abs)
 	}
 	sort.Strings(out)
 	return out
-}
-
-func atomicWrite(path string, data []byte, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".token-usage-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := tmp.Chmod(mode); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if runtime.GOOS == "windows" {
-		if _, err := os.Stat(path); err == nil {
-			swap := path + ".token-usage-swap"
-			_ = os.Remove(swap)
-			if err := os.Rename(path, swap); err != nil {
-				return err
-			}
-			if err := os.Rename(tmpName, path); err != nil {
-				_ = os.Rename(swap, path)
-				return err
-			}
-			_ = os.Remove(swap)
-			return nil
-		}
-	}
-	return os.Rename(tmpName, path)
 }

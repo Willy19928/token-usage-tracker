@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"tokenusage/internal/model"
 )
@@ -180,5 +181,44 @@ func migrateAccounting(ctx context.Context, tx *sql.Tx, version int) error {
 			}
 		}
 	}
-	return nil
+	return migrateUsageHours(ctx, tx)
+}
+
+// migrateUsageHours counts the changes to each hour's usage, so a total of an
+// earlier time stays known to be right while new usage is written. The
+// triggers add a missing hour without a conflict clause: the one of the
+// statement that fired the trigger would replace it.
+func migrateUsageHours(ctx context.Context, tx *sql.Tx) error {
+	statements := []string{`CREATE TABLE IF NOT EXISTS usage_hours(hour INTEGER PRIMARY KEY, revision INTEGER NOT NULL)`}
+	trigger := func(name, event, hours string) {
+		statements = append(statements, `CREATE TRIGGER IF NOT EXISTS hours_`+name+` AFTER `+event+` BEGIN
+			INSERT INTO usage_hours SELECT DISTINCT hour,0 FROM (`+hours+`) WHERE hour NOT IN (SELECT hour FROM usage_hours);
+			UPDATE usage_hours SET revision=revision+1 WHERE hour IN (`+hours+`); END`)
+	}
+	trigger("event_insert", `INSERT ON usage_events`, `SELECT NEW.usage_at/3600 AS hour`)
+	trigger("event_delete", `DELETE ON usage_events`, `SELECT OLD.usage_at/3600 AS hour`)
+	trigger("event_update", `UPDATE ON usage_events`, `SELECT OLD.usage_at/3600 AS hour UNION SELECT NEW.usage_at/3600`)
+	// Billing depends on the turn's plan and the session's provider.
+	turn := func(row string) string {
+		return `SELECT usage_at/3600 AS hour FROM usage_events WHERE session_id=` + row + `.session_id AND turn_id=` + row + `.turn_id`
+	}
+	trigger("plan_insert", `INSERT ON turn_plans`, turn("NEW"))
+	trigger("plan_delete", `DELETE ON turn_plans`, turn("OLD"))
+	trigger("plan_update", `UPDATE OF plan ON turn_plans`, turn("NEW"))
+	provider := func(row string) string {
+		return `SELECT usage_at/3600 AS hour FROM usage_events WHERE session_id=` + row + `.session_id`
+	}
+	trigger("session_insert", `INSERT ON sessions WHEN lower(NEW.model_provider) NOT IN ('','openai')`, provider("NEW"))
+	trigger("session_delete", `DELETE ON sessions WHEN lower(OLD.model_provider) NOT IN ('','openai')`, provider("OLD"))
+	trigger("session_update", `UPDATE OF model_provider ON sessions WHEN NEW.model_provider<>OLD.model_provider`, provider("NEW"))
+	return execMigration(ctx, tx, statements...)
+}
+
+// UsageRevision changes whenever the usage recorded in the hours of
+// [since, until) does.
+func (s *Store) UsageRevision(ctx context.Context, since, until time.Time) (uint64, error) {
+	var revision uint64
+	err := s.reader().QueryRowContext(ctx, `SELECT COALESCE(SUM(revision),0) FROM usage_hours WHERE hour BETWEEN ? AND ?`,
+		since.Unix()/3600, until.Unix()/3600).Scan(&revision)
+	return revision, err
 }

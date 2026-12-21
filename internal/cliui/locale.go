@@ -39,6 +39,7 @@ var messages = map[Locale]map[string]string{
   「電腦」是執行這些用戶端和 token-usage 的主機；不是 shell/tool 實際執行的遠端環境。
   統計用量時不讀取帳號憑證，不儲存回覆、reasoning 或工具輸出（Codex 對話標題與專案路徑除外）；成本是按本機 Token 與內建價格估算的 API 等價成本，並非帳單。
   額度頁會讀取各工具回報的用量額度與帳號身分（不含權杖），細節見 README。`,
+		"serve.already":             "Token Usage 已在 %s 執行",
 		"serve.running":             "Token Usage 正在 %s 執行；按 Ctrl+C 停止。\n",
 		"open.start":                "啟動本機服務: %w",
 		"open.notReady":             "本機服務未在 12 秒內就緒；請執行 token-usage doctor",
@@ -54,9 +55,7 @@ var messages = map[Locale]map[string]string{
 		"summary.title":             "Token Usage · Codex · 目前電腦 · %s\n",
 		"summary.cached":            "  Cached Input    %s  (Input 的子集)\n",
 		"summary.reasoning":         "  Reasoning       %s  (Output 的子集)\n",
-		"summary.unattributed":      "歷史未歸屬        %s  (只屬於累計，不屬於所選日期)\n",
 		"scan.complete":             "掃描完成：%d 個 Home，%d 個檔案，新增 %d 個事件，忽略 %d 個重複，%d 則提示，耗時 %.2fs\n",
-		"scan.unattributed":         "有 %d 個 session 的差額僅計入「歷史未歸屬」，未偽造每日分佈。\n",
 		"install.stopCurrent":       "停止現有背景服務: %w",
 		"install.permissions":       "警告：無法進一步限縮服務資料夾權限:",
 		"install.installed":         "已安裝:",
@@ -127,6 +126,7 @@ Boundary:
   Usage accounting never reads account credentials and never stores replies, reasoning or tool output (Codex
   conversation titles and project paths excepted); cost is an API-equivalent estimate of local token usage, not a bill.
   The Limits page reads each tool's reported usage limits and account identity (no tokens); see the README.`,
+		"serve.already":             "Token Usage is already running at %s",
 		"serve.running":             "Token Usage is running at %s; press Ctrl+C to stop.\n",
 		"open.start":                "start local service: %w",
 		"open.notReady":             "the local service was not ready within 12 seconds; run token-usage doctor",
@@ -142,9 +142,7 @@ Boundary:
 		"summary.title":             "Token Usage · Codex · this machine · %s\n",
 		"summary.cached":            "  Cached Input    %s  (subset of Input)\n",
 		"summary.reasoning":         "  Reasoning       %s  (subset of Output)\n",
-		"summary.unattributed":      "Historical only   %s  (part of all-time totals, not the selected dates)\n",
 		"scan.complete":             "Scan complete: %d Homes, %d files, %d events added, %d duplicates ignored, %d notices, %.2fs\n",
-		"scan.unattributed":         "%d sessions have deltas counted only as historical unattributed usage; no daily distribution was invented.\n",
 		"install.stopCurrent":       "stop the current background service: %w",
 		"install.permissions":       "Warning: could not further restrict the service folder:",
 		"install.installed":         "Installed:",

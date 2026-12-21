@@ -294,7 +294,7 @@ func TestScannerStateFallbackAndSchemaChange(t *testing.T) {
 		t.Fatalf("canonical state path not used: %+v", result)
 	}
 	summary, _ := st.Summary(context.Background(), model.Filter{})
-	if summary.Usage.Total != 100 || summary.Unattributed.Total != 0 || summary.GrandTotal != 100 {
+	if summary.Usage.Total != 100 || summary.GrandTotal != 100 {
 		t.Fatalf("state tokens_used affected JSONL-only totals: %+v", summary)
 	}
 	sessions, err := st.Sessions(context.Background(), model.Filter{}, 10, 0)

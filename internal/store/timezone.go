@@ -50,6 +50,10 @@ func (s *Store) initTimezone(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Earlier versions gave events without a time an hour far in the past.
+	if _, err := tx.ExecContext(ctx, `UPDATE usage_events SET hour_start=0 WHERE usage_at=0 AND hour_start<>0`); err != nil {
+		return err
+	}
 	// Add UTC hour identities without rewriting historical token amounts or the
 	// original recorded date labels. Runs only for rows predating this column.
 	rows, err := tx.QueryContext(ctx, `SELECT id,usage_at FROM usage_events WHERE usage_at>0 AND hour_start=0`)

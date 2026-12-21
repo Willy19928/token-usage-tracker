@@ -20,6 +20,8 @@ import (
 type claudeTokenServer struct {
 	*httptest.Server
 	refreshes int
+	// onRefresh, when set, runs before a refresh is answered.
+	onRefresh func()
 }
 
 func newClaudeTokenServer(t *testing.T) *claudeTokenServer {
@@ -39,6 +41,9 @@ func newClaudeTokenServer(t *testing.T) *claudeTokenServer {
 			}
 			used[body["refresh_token"]] = true
 			s.refreshes++
+			if s.onRefresh != nil {
+				s.onRefresh()
+			}
 			fmt.Fprintf(w, `{"access_token":"access-%d","refresh_token":"refresh-%d","expires_in":28800}`, s.refreshes, s.refreshes)
 		case "/usage":
 			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer access-") {
@@ -84,19 +89,18 @@ func savedClaudeRefresh(t *testing.T, dir string) string {
 func failCredentialWrites(t *testing.T, inPlace bool) (restore func()) {
 	t.Helper()
 	busy := errors.New("Access is denied.")
-	previousRename, previousOverwrite, previousDelay := renameFile, overwriteFile, credentialRetryDelay
-	renameFile = func(from, to string) error {
-		if filepath.Base(to) == ".credentials.json" {
-			return &os.LinkError{Op: "rename", Old: from, New: to, Err: busy}
+	previousReplace, previousOverwrite := replaceFile, overwriteFile
+	replaceFile = func(path string, data []byte, mode os.FileMode) error {
+		if filepath.Base(path) == ".credentials.json" {
+			return busy
 		}
-		return os.Rename(from, to)
+		return previousReplace(path, data, mode)
 	}
 	if inPlace {
 		overwriteFile = func(string, []byte) error { return busy }
 	}
-	credentialRetryDelay = 0
 	restore = func() {
-		renameFile, overwriteFile, credentialRetryDelay = previousRename, previousOverwrite, previousDelay
+		replaceFile, overwriteFile = previousReplace, previousOverwrite
 	}
 	t.Cleanup(restore)
 	return restore
@@ -171,6 +175,45 @@ func TestClaudeRefreshSurvivesABusyCredentialsFile(t *testing.T) {
 		}
 	})
 
+	// The kept login expires in turn, with the file still busy or freed while
+	// the second refresh runs. Either way the second refresh is the login.
+	for _, freed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refreshed again, freed meanwhile %v", freed), func(t *testing.T) {
+			dir, server := t.TempDir(), newClaudeTokenServer(t)
+			writeClaudeLogin(t, dir, "refresh-0", now.Add(time.Minute))
+			restore := failCredentialWrites(t, true)
+			collector := newCollector(t, dir, server)
+			at := now
+			collector.Now = func() time.Time { return at }
+			if token, err := collector.accessToken(context.Background(), ""); err != nil || token != "access-1" {
+				t.Fatalf("first refresh = %q, %v", token, err)
+			}
+			if freed {
+				server.onRefresh = restore
+			}
+			at = at.Add(8 * time.Hour)
+			if token, err := collector.accessToken(context.Background(), ""); err != nil || token != "access-2" {
+				t.Fatalf("second refresh = %q, %v", token, err)
+			}
+			if !freed {
+				if left := leftoverFiles(t, dir); len(left) != 1 || left[0] != claudePendingName {
+					t.Fatalf("files beside the credentials: %v", left)
+				}
+				restore()
+			}
+			at = at.Add(time.Hour)
+			if token, err := collector.accessToken(context.Background(), ""); err != nil || token != "access-2" {
+				t.Fatalf("saved login = %q, %v", token, err)
+			}
+			if got := savedClaudeRefresh(t, dir); got != "refresh-2" || server.refreshes != 2 {
+				t.Fatalf("saved refresh token = %q after %d refreshes", got, server.refreshes)
+			}
+			if left := leftoverFiles(t, dir); len(left) != 0 {
+				t.Fatalf("files left beside the credentials: %v", left)
+			}
+		})
+	}
+
 	t.Run("a newer login wins over the kept one", func(t *testing.T) {
 		dir, server := t.TempDir(), newClaudeTokenServer(t)
 		writeClaudeLogin(t, dir, "refresh-0", now.Add(time.Minute))
@@ -217,6 +260,29 @@ func TestClaudeRefreshErrorNamesOnlyTheCode(t *testing.T) {
 	} {
 		if got := oauthErrorCode([]byte(body)); got != want {
 			t.Errorf("oauthErrorCode(%s) = %q, want %q", body, got, want)
+		}
+	}
+}
+
+// The account read for one login does not stand for it after another login's
+// account came from the state file.
+func TestClaudeFallbackAccountForgetsTheProfile(t *testing.T) {
+	dir := t.TempDir()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer first" {
+			http.Error(w, "busy", http.StatusTooManyRequests)
+			return
+		}
+		fmt.Fprint(w, `{"account":{"uuid":"u1"}}`)
+	}))
+	defer server.Close()
+	if err := os.WriteFile(filepath.Join(dir, ".claude.json"), []byte(`{"oauthAccount":{"accountUuid":"u2"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	collector := &ClaudeCollector{Store: openTestStore(t), ConfigDir: dir, Profile: server.URL}
+	for _, step := range []struct{ token, account string }{{"first", "u1"}, {"second", "u2"}, {"first", "u1"}} {
+		if _, err := collector.readAccount(context.Background(), step.token); err != nil || collector.account.ID != step.account {
+			t.Fatalf("%s: account = %q, %v", step.token, collector.account.ID, err)
 		}
 	}
 }

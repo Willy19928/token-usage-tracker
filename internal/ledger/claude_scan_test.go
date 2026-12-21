@@ -206,6 +206,37 @@ func TestClaudeCopyInChangedTranscriptMergesWithSavedRow(t *testing.T) {
 	}
 }
 
+// A conversation continued in another transcript repeats the requests before
+// it. They stay the first conversation's however often the other one grows,
+// also when its copy tells more about them.
+func TestClaudeRepeatedRequestStaysInItsConversation(t *testing.T) {
+	home := t.TempDir()
+	poor := claudeUsageLine("a", "2026-10-01T00:00:00Z", `{"input_tokens":10,"output_tokens":50}`)
+	rich := claudeUsageLine("a", "2026-10-01T00:00:00Z", `{"input_tokens":10,"output_tokens":50,"output_tokens_details":{"thinking_tokens":20}}`)
+	inOther := func(line string) string { return strings.Replace(line, `"sessionId":"s1"`, `"sessionId":"s2"`, 1) }
+	writeLines(t, filepath.Join(home, "projects", "demo", "first.jsonl"), poor)
+	p := openClaudeHome(t, home)
+	scanOK(t, p)
+	first := p.Entries()[0].Session
+	for i, copied := range []string{poor, rich} {
+		lines := []string{inOther(copied)}
+		for n := range i + 1 {
+			lines = append(lines, inOther(claudeUsageLine(string(rune('b'+n)), "2026-10-01T01:00:00Z", `{"input_tokens":1,"output_tokens":1}`)))
+		}
+		writeLines(t, filepath.Join(home, "projects", "demo", "second.jsonl"), lines...)
+		scanOK(t, p)
+		entries := p.Entries()
+		if len(entries) != len(lines) {
+			t.Fatalf("entries = %+v", entries)
+		}
+		for _, e := range entries {
+			if own := e.Usage.Total == 60; own != (e.Session == first) || (own && i == 1 && e.Usage.ReasoningOutput != 20) {
+				t.Errorf("pass %d: %+v", i, e)
+			}
+		}
+	}
+}
+
 // The scan reports its next run from the provider's scan interval.
 func TestClaudeNextScanUsesScanInterval(t *testing.T) {
 	home := t.TempDir()
@@ -313,5 +344,65 @@ func TestClaudeSidechainRowFoundInMainConversation(t *testing.T) {
 				t.Fatalf("entries = %d", got)
 			}
 		})
+	}
+}
+
+// Two copies of a request with the same counts keep what either tells about
+// them, and the earlier time, whichever is read first.
+func TestClaudeEqualCopiesKeepTheRicherOne(t *testing.T) {
+	rich := claudeUsageLine("a", "2026-10-01T00:00:05Z", `{"input_tokens":10,"output_tokens":100,"output_tokens_details":{"thinking_tokens":60},`+
+		`"cache_creation_input_tokens":100,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":100}}`)
+	poor := claudeUsageLine("a", "2026-10-01T00:00:00Z", `{"input_tokens":10,"output_tokens":100,"cache_creation_input_tokens":100}`)
+	first, second := filepath.Join("projects", "demo", "a.jsonl"), filepath.Join("projects", "demo", "b.jsonl")
+	for name, lines := range map[string][2]string{"richer first": {rich, poor}, "richer last": {poor, rich}} {
+		for _, apart := range []bool{false, true} {
+			home := t.TempDir()
+			p := openClaudeHome(t, home)
+			writeLines(t, filepath.Join(home, first), lines[0])
+			if apart {
+				scanOK(t, p)
+			}
+			writeLines(t, filepath.Join(home, second), lines[1])
+			scanOK(t, p)
+			entries := p.Entries()
+			if len(entries) != 1 || entries[0].Usage.ReasoningOutput != 60 || !entries[0].Price.Priced ||
+				!entries[0].Timestamp.Equal(time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)) {
+				t.Errorf("%s, read apart %v: %+v", name, apart, entries)
+			}
+		}
+	}
+}
+
+// A copy in the main conversation shows a saved sidechain row is that
+// conversation's own request, even when the copy's counts are lower or cannot
+// be compared: the row keeps its counts and stops being a sidechain's.
+func TestClaudeSidechainRowKeepsItsCountsWhenFoundInMain(t *testing.T) {
+	sidechain := strings.Replace(claudeUsageLine("a", "2026-10-01T00:00:00Z", `{"input_tokens":10,"output_tokens":100}`), `{"type"`, `{"isSidechain":true,"type"`, 1)
+	for name, main := range map[string]string{
+		"lower":       claudeUsageLine("a", "2026-10-01T00:00:00Z", `{"input_tokens":10,"output_tokens":40}`),
+		"conflicting": claudeUsageLine("a", "2026-10-01T00:00:00Z", `{"input_tokens":30,"output_tokens":40}`),
+	} {
+		for _, moved := range []bool{false, true} {
+			home := t.TempDir()
+			p := openClaudeHome(t, home)
+			side := filepath.Join(home, "projects", "demo", "agent-a.jsonl")
+			writeLines(t, side, sidechain)
+			scanOK(t, p)
+			if moved {
+				if err := os.Remove(side); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeLines(t, filepath.Join(home, "projects", "demo", "main.jsonl"), main)
+			scanOK(t, p)
+			rows, err := p.ledger.records(context.Background())
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("rows = %+v, %v", rows, err)
+			}
+			var r ClaudeRecord
+			if err := jsonUnmarshal(rows[0].Payload, &r); err != nil || r.IsSidechain || r.Excluded != "" || r.Totals.Total != 110 {
+				t.Errorf("%s, sidechain file removed %v: %+v, %v", name, moved, r, err)
+			}
+		}
 	}
 }

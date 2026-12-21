@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -52,7 +53,8 @@ type Server struct {
 	sessionEstimateCache boundedCache[sessionEstimateCacheKey, []sessionEstimateResponseItem]
 	scanning             atomic.Bool
 
-	// Ended limit windows' token and cost totals, per provider data revision.
+	// Ended limit windows' token and cost totals by provider, each under a key
+	// naming the usage and prices it was counted from.
 	limitUsageCache boundedCache[string, map[string]limitUsageTotal]
 }
 
@@ -115,18 +117,21 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
-func (s *Server) Run(ctx context.Context) error {
+// Listen takes the service's port. Only the process that holds it is the
+// service, so nothing else is started or recorded before.
+func (s *Server) Listen() (net.Listener, error) {
 	host := s.Address
 	if host == "" || host == "localhost" {
 		host = "127.0.0.1"
 	}
 	if host != "127.0.0.1" {
-		return fmt.Errorf("拒絕綁定非 loopback 位址 %q", host)
+		return nil, fmt.Errorf("拒絕綁定非 loopback 位址 %q", host)
 	}
-	listener, err := net.Listen("tcp4", net.JoinHostPort(host, strconv.Itoa(s.Port)))
-	if err != nil {
-		return err
-	}
+	return net.Listen("tcp4", net.JoinHostPort(host, strconv.Itoa(s.Port)))
+}
+
+// Run answers requests on listener until ctx ends.
+func (s *Server) Run(ctx context.Context, listener net.Listener) error {
 	httpServer := &http.Server{
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -153,6 +158,12 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 }
 
+// allowLongResponse lifts the time limit on an answer that takes as long as
+// the data it goes through.
+func allowLongResponse(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+}
+
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		methodNotAllowed(w, http.MethodGet)
@@ -170,6 +181,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	encoded, _ := json.Marshal(overrides)
 	homes, _ := s.Homes()
+	if homes == nil {
+		homes = []string{}
+	}
 	// Clients refresh on any revision change, including ledger imports.
 	combined, err := s.combinedRevision(r.Context(), selection{codex: true, ledgers: s.Ledgers})
 	if err != nil {
@@ -293,7 +307,7 @@ func (s *Server) handleBreakdown(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit := parseInt(r.URL.Query().Get("limit"), 25)
-	var items []model.BreakdownItem
+	items := []model.BreakdownItem{}
 	if sel.codex {
 		if items, err = s.Store.Breakdown(r.Context(), filter, dimension, 500); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -660,6 +674,7 @@ func (s *Server) handleRescan(w http.ResponseWriter, r *http.Request) {
 	}
 	s.scanning.Store(true)
 	defer s.scanning.Store(false)
+	allowLongResponse(w)
 	var payload struct {
 		Rebuild bool `json:"rebuild"`
 	}
@@ -740,6 +755,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		format = "json"
 	}
 	stamp := time.Now().Format("20060102-150405")
+	allowLongResponse(w)
 	switch format {
 	case "csv":
 		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
@@ -786,14 +802,18 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 			first = false
 			return encoder.Encode(event)
 		})
-		w.Write([]byte("]\n"))
+		if err == nil {
+			_, err = w.Write([]byte("]\n"))
+		}
 	default:
 		http.Error(w, "format 只能是 json 或 csv", http.StatusBadRequest)
 		return
 	}
 	if err != nil {
-		// Headers may already be committed; close the stream by returning.
-		return
+		// Part of the file may be sent already. Breaking the connection is what
+		// tells the browser that the download is not complete.
+		log.Printf("export: %v", err)
+		panic(http.ErrAbortHandler)
 	}
 }
 
@@ -823,7 +843,7 @@ func parseFilterIn(query url.Values, loc *time.Location) (model.Filter, error) {
 	var filter model.Filter
 	var err error
 	if value := query.Get("since"); value != "" && value != "all" {
-		filter.Since, err = parseSinceIn(value, loc)
+		filter.Since, err = ParseSince(value, loc)
 		if err != nil {
 			return filter, fmt.Errorf("since: %w", err)
 		}
@@ -907,11 +927,7 @@ func isDateOnly(value string) bool {
 	return err == nil
 }
 
-func ParseSinceInLocation(value string, loc *time.Location) (time.Time, error) {
-	return parseSinceIn(value, loc)
-}
-
-func parseSinceIn(value string, loc *time.Location) (time.Time, error) {
+func ParseSince(value string, loc *time.Location) (time.Time, error) {
 	now := time.Now().In(loc)
 	switch strings.ToLower(value) {
 	case "today":

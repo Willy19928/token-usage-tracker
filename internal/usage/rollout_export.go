@@ -1,6 +1,7 @@
 package usage
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -26,6 +27,15 @@ func OpenRolloutAt(path string, offset int64) (io.ReadCloser, error) {
 // RolloutBoundary identifies the bytes of a rollout that end at offset, so a
 // reader resuming there can tell whether what it read is still in place.
 func RolloutBoundary(path string, offset int64) (string, error) { return hashBoundary(path, offset) }
+
+// ReadRecord reads the next line of a rollout and returns it when the scanner
+// uses its kind of record: a turn's start, settings or end, a request, a token
+// count, or a compaction, of which only the small fields are kept. complete is
+// false for a last line still being written.
+func ReadRecord(reader *bufio.Reader) (line []byte, consumed int64, complete bool, err error) {
+	line, consumed, complete, _, err = readSelectiveRecord(reader, defaultMaxRelevantRecord)
+	return line, consumed, complete, err
+}
 
 // RolloutOpenedAt is the outer timestamp of a rollout's session_meta line.
 // Codex repeats it on every record of a rollout it rewrote from a later
@@ -57,22 +67,14 @@ func RolloutOpenedAt(path string) (time.Time, bool) {
 // session_meta time.
 type TurnClock struct {
 	turn      string
+	opened    map[string]bool
 	started   map[string]int64
 	completed map[string]int64
 }
 
-// TurnLine reports whether a line's start marks a turn or its times.
-func TurnLine(head []byte) bool {
-	if len(head) > compactedHeadSize {
-		head = head[:compactedHeadSize]
-	}
-	return bytes.Contains(head, []byte(`"type":"turn_context"`)) ||
-		bytes.Contains(head, []byte(`"type":"task_started"`)) ||
-		bytes.Contains(head, []byte(`"type":"task_complete"`))
-}
-
-// Observe reads the turn a record belongs to and the times a turn reports.
-func (c *TurnClock) Observe(line []byte) {
+// Observe reads the turn a record belongs to and the times a turn reports. It
+// returns the turn a record ends, if it ends one.
+func (c *TurnClock) Observe(line []byte) (ended string) {
 	var record struct {
 		Type    string `json:"type"`
 		Payload struct {
@@ -83,19 +85,25 @@ func (c *TurnClock) Observe(line []byte) {
 		} `json:"payload"`
 	}
 	if json.Unmarshal(line, &record) != nil || record.Payload.TurnID == "" {
-		return
+		return ""
 	}
 	turn := record.Payload.TurnID
 	switch {
-	case record.Type == "turn_context", record.Payload.Type == "token_count":
+	case record.Type == "turn_context", record.Type == "token_usage_record", record.Payload.Type == "token_count":
 		c.turn = turn
 	case record.Payload.Type == "task_started":
 		c.turn = turn
+		if c.opened == nil {
+			c.opened = map[string]bool{}
+		}
+		c.opened[turn] = true
 		c.remember(&c.started, turn, record.Payload.StartedAt)
 	case record.Payload.Type == "task_complete":
 		c.remember(&c.started, turn, record.Payload.StartedAt)
 		c.remember(&c.completed, turn, record.Payload.CompletedAt)
+		return turn
 	}
+	return ""
 }
 
 func (c *TurnClock) remember(times *map[string]int64, turn string, at int64) {
@@ -107,6 +115,9 @@ func (c *TurnClock) remember(times *map[string]int64, turn string, at int64) {
 	}
 	(*times)[turn] = at
 }
+
+// Started reports whether the turn's start was among the records read.
+func (c *TurnClock) Started(turn string) bool { return c.opened[turn] }
 
 // Turn is the turn of the records read last.
 func (c *TurnClock) Turn() string { return c.turn }

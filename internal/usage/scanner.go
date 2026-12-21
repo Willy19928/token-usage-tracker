@@ -57,7 +57,6 @@ type ScanResult struct {
 	Corrections    int64    `json:"classification_corrections"`
 	Duplicates     int64    `json:"duplicates"`
 	Warnings       int64    `json:"warnings"`
-	Unattributed   int64    `json:"unattributed_sessions"`
 	StateDatabases []string `json:"state_databases,omitempty"`
 	ElapsedMillis  int64    `json:"elapsed_ms"`
 }
@@ -686,7 +685,7 @@ func (s *Scanner) processRecord(
 		if err := json.Unmarshal(env.Payload, &payload); err != nil {
 			return &recordError{err}
 		}
-		cursor.TurnID = firstNonEmpty(payload.TurnID, cursor.TurnID)
+		enterTurn(cursor, payload.TurnID)
 		cursor.Model = firstNonEmpty(payload.Model, cursor.Model, meta.Model)
 		if payload.TurnID != "" && payload.Model != "" {
 			cursor.ContextTurn = payload.TurnID
@@ -725,6 +724,7 @@ func (s *Scanner) processRecord(
 			if err := s.observeTurnTime(ctx, payload, cursor, result); err != nil || payload.Type != "task_started" {
 				return err
 			}
+			enterTurn(cursor, payload.TurnID)
 			at, _ := parseTimestamp(env.Timestamp)
 			return s.applyThreadTier(ctx, home, cursor, payload.TurnID, s.recordTime(cursor, payload.TurnID, at))
 		case "thread_settings_applied":
@@ -749,7 +749,7 @@ func (s *Scanner) processRecord(
 		closeOpening(cursor)
 		trimmed, trimmedID := cursor.Rewrite.Trimmed, cursor.Rewrite.TrimmedID
 		cursor.Rewrite.Trimmed, cursor.Rewrite.TrimmedID = nil, ""
-		cursor.TurnID = firstNonEmpty(payload.TurnID, cursor.TurnID)
+		enterTurn(cursor, payload.TurnID)
 		at, _ := parseTimestamp(env.Timestamp)
 		if err := s.applyThreadTier(ctx, home, cursor, cursor.TurnID, s.recordTime(cursor, cursor.TurnID, at)); err != nil {
 			return err
@@ -869,7 +869,7 @@ func (s *Scanner) processRecord(
 				// A snapshot already counted, as when a file is read again
 				// from an earlier point, keeps the segment it was counted in
 				// and is no gap.
-				counted, err := s.countedInSegment(ctx, cursor, firstNonEmpty(cursor.SessionID, meta.SessionID, "unknown-"+shortHash(path)), current, rawCurrent, last)
+				counted, err := s.countedInSegment(ctx, cursor, sessionOf(cursor, meta, path), current, rawCurrent, last)
 				if err != nil {
 					return err
 				}
@@ -902,64 +902,22 @@ func (s *Scanner) processRecord(
 			cursor.Cumulative = current
 			return nil
 		}
-		if !delta.NonNegative() {
-			return &recordError{fmt.Errorf("計算出負 Token 增量: %s", delta)}
-		}
-		timestamp, parseErr := parseTimestamp(env.Timestamp)
-		if parseErr == nil {
-			timestamp = s.recordTime(cursor, cursor.TurnID, timestamp)
-		} else {
-			confidence = model.ConfidenceGapFallback
-			if err := s.Store.AddWarning(ctx, "timestamp", path,
-				fmt.Sprintf("offset=%d: %v；事件保留為未歸屬時間", offset, parseErr)); err != nil {
-				return err
-			}
-			result.Warnings++
-		}
-		sessionID := firstNonEmpty(cursor.SessionID, meta.SessionID, "unknown-"+shortHash(path))
-		event := model.UsageEvent{
-			ID:          scopedEventID(sessionID, cursor, current),
-			Timestamp:   timestamp,
-			Segment:     cursor.Segment,
-			ObservedAt:  s.Now(),
-			MachineID:   s.Store.Machine().ID,
-			SessionID:   sessionID,
-			TurnID:      cursor.TurnID,
-			Model:       firstNonEmpty(cursor.Model, meta.Model),
-			Source:      firstNonEmpty(cursor.Source, meta.Source, meta.ThreadSource),
-			AgentType:   firstNonEmpty(cursor.AgentType, meta.AgentType, "main"),
-			ProjectPath: firstNonEmpty(cursor.ProjectPath, meta.ProjectPath),
-			ThreadTitle: meta.Title,
-			Usage:       delta,
-			Provenance:  model.ProvenanceSessionJSONL,
-			Confidence:  confidence,
-			CodexHome:   home,
-			ServiceMode: recordMode(cursor),
-		}
-		inserted, err := s.Store.InsertEvent(ctx, event, path)
+		sessionID := sessionOf(cursor, meta, path)
+		event, err := s.insertCount(ctx, env, offset, path, home, meta, cursor, result, scopedEventID(sessionID, cursor, current), delta, confidence)
 		if err != nil {
 			return err
-		}
-		if inserted {
-			result.EventsInserted++
-		} else {
-			result.Duplicates++
 		}
 		if previous.IsZero() && trimmed != nil {
 			if err := s.bookTrimmedWindow(ctx, event, *trimmed, trimmedID, rawCurrent, path, result); err != nil {
 				return err
 			}
 		}
-		cursor.LastEventID = event.ID
 		cursor.Cumulative = current
 		cursor.InheritedBaseline = false
 		if err := s.recordCounted(ctx, cursor, previous, rawCurrent, last); err != nil {
 			return err
 		}
-		if err := s.Store.PutSessionProgress(ctx, sessionID, cursor.Segment, current, cursor.Accounting); err != nil {
-			return err
-		}
-		return nil
+		return s.Store.PutSessionProgress(ctx, sessionID, cursor.Segment, current, cursor.Accounting)
 	default:
 		return nil
 	}

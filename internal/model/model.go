@@ -172,7 +172,6 @@ type Filter struct {
 type Summary struct {
 	Modes              ModeUsage  `json:"modes"`
 	Usage              TokenUsage `json:"usage"`
-	Unattributed       TokenUsage `json:"unattributed"`
 	GrandTotal         int64      `json:"grand_total"`
 	EventCount         int64      `json:"event_count"`
 	SessionCount       int64      `json:"session_count"`

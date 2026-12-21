@@ -411,6 +411,30 @@ func TestAntigravityGemini4NeonPricedFromLaunch(t *testing.T) {
 	}
 }
 
+// Opus 5.6 and Sonnet 5.6 cost what 5.5 does; only Opus has a fast mode.
+func TestClaude56Priced(t *testing.T) {
+	line := func(id, name, speed string) string {
+		return `{"type":"assistant","sessionId":"s1","uuid":"u` + id + `","requestId":"req_` + id + `","timestamp":"2026-12-22T00:00:00Z",` +
+			`"message":{"id":"msg_` + id + `","model":"` + name + `","usage":{"input_tokens":1000000,"cache_read_input_tokens":1000000,"output_tokens":1000000,` +
+			`"cache_creation_input_tokens":0,"speed":"` + speed + `","inference_geo":"global"}}}`
+	}
+	p := openClaudeFixture(t, line("a", "claude-opus-5-6", "standard"), line("b", "claude-opus-5.6", "fast"),
+		line("c", "claude-sonnet-5-6", "standard"), line("d", "claude-sonnet-5-6", "fast"))
+	want := map[string]float64{"claude-opus-5-6 standard": 24.2, "claude-opus-5-6 fast": 48.4, "claude-sonnet-5-6 standard": 12.1, "claude-sonnet-5-6 fast": 0}
+	entries := p.Entries()
+	if len(entries) != len(want) {
+		t.Fatalf("entries = %+v", entries)
+	}
+	for _, e := range entries {
+		price := e.Price
+		total := price.RegularNano + price.CachedNano + price.OutputNano
+		name := e.Model + " " + e.Mode
+		if cost := want[name]; price.Priced != (cost > 0) || total != usdNano(1000000, cost) {
+			t.Errorf("%s: %+v, want $%v", name, price, cost)
+		}
+	}
+}
+
 // Sonnet 5.5 launched on 2026-09-28, before Haiku 5.5.
 func TestClaudeSonnet55PricedFromLaunch(t *testing.T) {
 	launch, before := mustDate("2026-09-28T00:00:00Z"), mustDate("2026-09-27T00:00:00Z")

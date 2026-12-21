@@ -1,7 +1,6 @@
 package limits
 
 import (
-	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -65,7 +64,7 @@ func TestObserveFoldsReadingsOfOneWindow(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	windows, err := st.Windows(ctx, Codex, 10)
+	windows, err := st.Windows(ctx, Codex)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +146,7 @@ func TestCodexCollectorAttributesAccountsFromTrackingStart(t *testing.T) {
 	if err := collector.Collect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	windows, err := st.Windows(context.Background(), Codex, 10)
+	windows, err := st.Windows(context.Background(), Codex)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +246,7 @@ func TestCodexRereadKeepsWindowsOfKnownAccounts(t *testing.T) {
 	if err := collector.Collect(ctx); err != nil {
 		t.Fatal(err)
 	}
-	windows, err := st.Windows(ctx, Codex, 10)
+	windows, err := st.Windows(ctx, Codex)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +280,7 @@ func TestAdoptHistoryKeepsTheAccountsNewerLatestReading(t *testing.T) {
 	}
 	observe(HistoryPrefix+"plus:1", now.Add(-24*time.Hour), 50, now.Add(-48*time.Hour))
 	observe("acct/user", now.Add(72*time.Hour), 96, now)
-	if err := st.adoptHistory(ctx, "acct/user", "codex:10080", now.Add(-24*time.Hour)); err != nil {
+	if err := st.adoptHistory(ctx, "acct/user", "", "codex:10080", now.Add(-24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if latest, _ := st.Latest(ctx, Codex, now); len(latest) != 1 || latest[0].LastPercent != 96 {
@@ -331,7 +330,7 @@ func TestWindowsEndAtEarlyResets(t *testing.T) {
 	// A natural rollover right at the reset is not an early reset.
 	observe(Codex, "codex:300", 300, start.Add(5*time.Hour), start.Add(time.Hour), 30)
 	observe(Codex, "codex:300", 300, start.Add(10*time.Hour), start.Add(6*time.Hour), 10)
-	windows, _ := st.Windows(ctx, Codex, 10)
+	windows, _ := st.Windows(ctx, Codex)
 	ended := map[string]time.Time{}
 	for _, w := range windows {
 		ended[w.Key+"|"+w.ResetsAt.Format(time.RFC3339)] = w.EndedAt
@@ -368,7 +367,7 @@ func TestWindowsEndAtEarlyResets(t *testing.T) {
 	if latest, _ := st.Latest(ctx, Codex, start.Add(5*time.Hour)); len(latest) == 0 || !latest[0].StartedAt.IsZero() {
 		t.Fatalf("codex latest = %+v", latest)
 	}
-	windows, _ = st.Windows(ctx, Claude, 10)
+	windows, _ = st.Windows(ctx, Claude)
 	if len(windows) != 2 {
 		t.Fatalf("claude windows = %+v", windows)
 	}
@@ -541,7 +540,7 @@ func TestClaudeCollectorRefreshesAndPreservesLogin(t *testing.T) {
 		int64(oauth["expiresAt"].(float64)) != now.Add(8*time.Hour).UnixMilli() || saved["otherTool"] == nil {
 		t.Fatalf("saved login = %s", data)
 	}
-	windows, _ := st.Windows(context.Background(), Claude, 10)
+	windows, _ := st.Windows(context.Background(), Claude)
 	if len(windows) != 2 || windows[0].Key != "five_hour" || windows[0].LastPercent != 35 || windows[0].Account != "u1/o1" || windows[0].Plan != "Pro" {
 		t.Fatalf("windows = %+v", windows)
 	}
@@ -640,7 +639,7 @@ func TestClaudeCollectorRefreshesAfterUnauthorized(t *testing.T) {
 	if refreshes != 1 || saved["claudeAiOauth"]["accessToken"] != "fresh" || saved["claudeAiOauth"]["refreshToken"] != "r1" {
 		t.Fatalf("refreshes=%d saved=%s", refreshes, data)
 	}
-	if windows, _ := st.Windows(context.Background(), Claude, 10); len(windows) != 1 || windows[0].Account != "u1" {
+	if windows, _ := st.Windows(context.Background(), Claude); len(windows) != 1 || windows[0].Account != "u1" {
 		t.Fatalf("windows = %+v", windows)
 	}
 }
@@ -693,7 +692,7 @@ func TestClaudeCollectorRereadsTheLoginAfterUnauthorized(t *testing.T) {
 	if refreshes != 0 || profiles != 2 {
 		t.Fatalf("refreshes=%d profiles=%d", refreshes, profiles)
 	}
-	windows, err := st.Windows(context.Background(), Claude, 10)
+	windows, err := st.Windows(context.Background(), Claude)
 	if err != nil || len(windows) != 1 || windows[0].Account != "u2" {
 		t.Fatalf("windows = %+v %v; want the reading under the account now signed in", windows, err)
 	}
@@ -764,7 +763,7 @@ func TestClaudeCollectorKeepsReadingsUnderTheirAccount(t *testing.T) {
 		UsageURL: server.URL + "/usage", TokenURL: server.URL + "/token", Profile: server.URL + "/profile"}
 	window := func() (string, string) {
 		t.Helper()
-		windows, _ := st.Windows(context.Background(), Claude, 10)
+		windows, _ := st.Windows(context.Background(), Claude)
 		if len(windows) != 1 {
 			t.Fatalf("windows = %+v", windows)
 		}
@@ -774,7 +773,7 @@ func TestClaudeCollectorKeepsReadingsUnderTheirAccount(t *testing.T) {
 	if err := collector.Collect(context.Background()); err == nil {
 		t.Fatal("collect without any account succeeded")
 	}
-	if windows, _ := st.Windows(context.Background(), Claude, 10); len(windows) != 0 || usageCalls != 0 {
+	if windows, _ := st.Windows(context.Background(), Claude); len(windows) != 0 || usageCalls != 0 {
 		t.Fatalf("windows = %+v, usage calls = %d", windows, usageCalls)
 	}
 	// The state file names the signed-in account.
@@ -880,7 +879,7 @@ func TestAntigravityCollectorReadsDiscoveryAndGroupsVariants(t *testing.T) {
 	if err := collector.Collect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	windows, _ := st.Windows(context.Background(), Antigravity, 10)
+	windows, _ := st.Windows(context.Background(), Antigravity)
 	got := map[string]Window{}
 	for _, w := range windows {
 		got[w.Key] = w
@@ -978,7 +977,7 @@ func TestAntigravityCollectorRetiresRegroupedBuckets(t *testing.T) {
 	if len(latest) != 1 || latest[0].Key != "gemini-weekly" || latest[0].LastPercent != 1 {
 		t.Fatalf("latest = %+v", latest)
 	}
-	windows, _ := st.Windows(context.Background(), Antigravity, 10)
+	windows, _ := st.Windows(context.Background(), Antigravity)
 	ended := map[string]time.Time{}
 	for _, w := range windows {
 		if w.Key == "gemini-argon-wtu-weekly" {
@@ -1099,7 +1098,7 @@ func TestAntigravityDisabledBucketWithoutResetStays(t *testing.T) {
 	if w, ok := got["3p-5h"]; !ok || w.LastPercent != 60 || !w.ResetsAt.Equal(reset) {
 		t.Fatalf("latest = %+v; want the 5-hour bucket kept at 60", latest)
 	}
-	windows, _ := st.Windows(context.Background(), Antigravity, 10)
+	windows, _ := st.Windows(context.Background(), Antigravity)
 	for _, w := range windows {
 		if w.Key == "3p-5h" && !w.EndedAt.IsZero() {
 			t.Fatalf("5-hour window ended at %v, want still open", w.EndedAt)
@@ -1266,24 +1265,6 @@ func TestOpenReopensWindowsOfBucketsStillReported(t *testing.T) {
 	}
 }
 
-// A turn record longer than the read buffer, such as a turn_context carrying
-// long instructions, still marks its turn: its later fragments do not undo
-// what its start said.
-func TestReadRecordKeepsLongTurnLines(t *testing.T) {
-	turn := `{"timestamp":"2026-11-08T06:00:00Z","type":"turn_context","payload":{"turn_id":"t1","instructions":"` +
-		strings.Repeat("x", 600<<10) + `"}}` + "\n"
-	other := `{"timestamp":"2026-11-08T06:00:01Z","type":"response_item","payload":{}}` + "\n"
-	reader := bufio.NewReaderSize(strings.NewReader(turn+other), 256<<10)
-	line, consumed, complete, err := readRecord(reader)
-	if err != nil || !complete || string(line) != turn || consumed != int64(len(turn)) {
-		t.Fatalf("turn line: %d bytes kept, consumed %d, complete %v, %v", len(line), consumed, complete, err)
-	}
-	line, consumed, complete, err = readRecord(reader)
-	if err != nil || !complete || line != nil || consumed != int64(len(other)) {
-		t.Fatalf("other line: %q, consumed %d, complete %v, %v", line, consumed, complete, err)
-	}
-}
-
 // timeRanges drops the homes of ranges.
 func timeRanges(ranges []HomeRange) []TimeRange {
 	out := make([]TimeRange, len(ranges))
@@ -1374,10 +1355,10 @@ func TestAdoptedHistoryMergesEveryCopy(t *testing.T) {
 	if err != nil || len(unknown) != 2 || unknown[0].Plan != "plus" || unknown[1].Plan != "plus" {
 		t.Fatalf("unknown = %+v %v", unknown, err)
 	}
-	if err := st.adoptHistory(ctx, "acct", "codex:10080", time.Unix(reset, 0)); err != nil {
+	if err := st.adoptHistory(ctx, "acct", "plus", "codex:10080", time.Unix(reset, 0)); err != nil {
 		t.Fatal(err)
 	}
-	windows, err := st.Windows(ctx, Codex, 10)
+	windows, err := st.Windows(ctx, Codex)
 	if err != nil || len(windows) != 1 {
 		t.Fatalf("windows = %+v %v", windows, err)
 	}
@@ -1409,7 +1390,7 @@ func TestAntigravityCollectorKeepsNothingSignedOut(t *testing.T) {
 	if err := collector.Collect(context.Background()); !errors.Is(err, ErrAntigravitySignedOut) {
 		t.Fatalf("error = %v", err)
 	}
-	windows, _ := st.Windows(context.Background(), Antigravity, 10)
+	windows, _ := st.Windows(context.Background(), Antigravity)
 	accounts, _ := st.Accounts(context.Background(), Antigravity)
 	if len(windows) != 0 || len(accounts) != 0 {
 		t.Fatalf("windows = %+v, accounts = %+v", windows, accounts)

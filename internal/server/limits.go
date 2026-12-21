@@ -37,10 +37,9 @@ type limitWindow struct {
 	MaxPercent    float64   `json:"max_percent"`
 	LastPercent   float64   `json:"last_percent"`
 	Active        bool      `json:"active"`
-	// startedEarly says StartsAt is an early reset the provider reported,
-	// not a full window before ResetsAt.
-	startedEarly bool
-	Tokens       *int64 `json:"tokens,omitempty"`
+	// members are the limits' own windows, one per key.
+	members []limits.Window
+	Tokens  *int64 `json:"tokens,omitempty"`
 	// The API-equivalent cost of the same usage, priced like the dashboard.
 	Estimate *pricing.Estimate `json:"estimate,omitempty"`
 }
@@ -53,8 +52,6 @@ type limitsResponse struct {
 	Current       []limitWindow    `json:"current"`
 	Windows       []limitWindow    `json:"windows"`
 }
-
-const maxLimitWindows = 300
 
 func (s *Server) handleLimits(w http.ResponseWriter, r *http.Request) {
 	if s.Limits == nil {
@@ -84,7 +81,7 @@ func (s *Server) handleLimits(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	windows, err := s.Limits.Store.Windows(ctx, provider, maxLimitWindows)
+	windows, err := s.Limits.Store.Windows(ctx, provider)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -122,7 +119,12 @@ func (s *Server) handleLimits(w http.ResponseWriter, r *http.Request) {
 		accounts[i].Hidden = hidden[accounts[i].ID]
 	}
 	out := limitsResponse{Provider: provider, Status: s.Limits.Status(provider), Accounts: append(accounts, unknown...),
-		Current: foldLimitWindows(latest, now), Windows: foldLimitWindows(windows, now)}
+		Current: foldLimitWindows(latest, now)}
+	// The overview shows only what is running now, not the history.
+	currentOnly := r.URL.Query().Get("current_only") == "1"
+	if !currentOnly {
+		out.Windows = foldLimitWindows(windows, now)
+	}
 	if out.Accounts == nil {
 		out.Accounts = []limits.Account{}
 	}
@@ -143,48 +145,25 @@ func (s *Server) handleLimits(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	// Ended windows only change when the usage data or the prices do, so
-	// their totals are kept for that revision.
-	revision, cacheable := s.limitUsageRevision(ctx, provider, overrides)
-	cached, _ := s.limitUsageCache.get(revision)
-	totals := map[string]limitUsageTotal{}
-	index := indexWindows(windows)
-	apart := index.geminiFamilySpans()
+	usage, err := s.newLimitUsage(ctx, provider, overrides, windows, now)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	for n, list := range [][]limitWindow{out.Current, out.Windows} {
 		for i := range list {
-			window := &list[i]
 			// A current limit past its reset has no window in progress yet.
-			if window.StartsAt.IsZero() || (n == 0 && !window.Active) {
+			if list[i].StartsAt.IsZero() || (n == 0 && !list[i].Active) {
 				continue
 			}
-			spans := apart[window.Account]
-			match, ok := limitModelMatcher(provider, window.Keys, spans)
-			if !ok {
-				continue
-			}
-			end := window.ResetsAt
-			if !window.EndedAt.IsZero() {
-				end = minTime(end, window.EndedAt)
-			}
-			until := minTime(end, now)
-			since := index.usageStart(provider, window.Account, window.Keys, window.StartsAt, window.startedEarly)
-			key := fmt.Sprintf("%s|%s|%d|%d|%v", window.Account, strings.Join(window.Keys, ","), since.Unix(), until.Unix(), spans)
-			ended := cacheable && !end.After(now)
-			if usage, ok := cached[key]; ok && ended {
-				totals[key] = usage
-				window.Tokens, window.Estimate = &usage.tokens, &usage.estimate
-				continue
-			}
-			if tokens, estimate, ok := s.limitUsage(ctx, provider, window.Account, since, until, match, overrides); ok {
-				window.Tokens, window.Estimate = &tokens, &estimate
-				if ended {
-					totals[key] = limitUsageTotal{tokens: tokens, estimate: estimate}
-				}
+			if err := usage.fill(ctx, &list[i]); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
 			}
 		}
 	}
-	if cacheable {
-		s.limitUsageCache.put(revision, totals)
+	if !currentOnly {
+		s.limitUsageCache.put(provider, usage.ended)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -275,7 +254,7 @@ func (s *Server) limitSeriesRange(query url.Values) (time.Time, time.Time, error
 	if s.Store != nil {
 		loc = s.location()
 	}
-	since, err := parseSinceIn(query.Get("since"), loc)
+	since, err := ParseSince(query.Get("since"), loc)
 	if err != nil {
 		return time.Time{}, time.Time{}, fmt.Errorf("since: %w", err)
 	}
@@ -367,6 +346,7 @@ func foldLimitWindows(windows []limits.Window, now time.Time) []limitWindow {
 			if perModelQuota(window) && perModelQuota(limits.Window{Provider: window.Provider, Key: out[i].Keys[0]}) && same(out[i], window) {
 				out[i].Keys = append(out[i].Keys, window.Key)
 				out[i].Labels = append(out[i].Labels, window.Label)
+				out[i].members = append(out[i].members, window)
 				folded = true
 				break
 			}
@@ -380,7 +360,7 @@ func foldLimitWindows(windows []limits.Window, now time.Time) []limitWindow {
 			LastSeen: window.LastSeen, MaxPercent: window.MaxPercent, LastPercent: window.LastPercent,
 			EndedAt: window.EndedAt, Active: window.ResetsAt.After(now) && (window.EndedAt.IsZero() || window.EndedAt.After(now)),
 		}
-		entry.StartsAt, entry.startedEarly = windowStart(window), !window.StartedAt.IsZero()
+		entry.StartsAt, entry.members = windowStart(window), []limits.Window{window}
 		out = append(out, entry)
 	}
 	for i := range out {
@@ -435,43 +415,101 @@ func windowEnd(w limits.Window) time.Time {
 // it was sent (Codex also drops the milliseconds).
 const windowLead = 90 * time.Second
 
-// windowIndex holds a provider's windows by account and limit.
-type windowIndex map[string][]limits.Window
-
-func indexWindows(windows []limits.Window) windowIndex {
-	out := windowIndex{}
-	for _, w := range windows {
-		key := w.Account + "\x00" + w.Key
-		out[key] = append(out[key], w)
-	}
-	return out
+// usageWindow is a window with the span of usage that counts toward it.
+type usageWindow struct {
+	limits.Window
+	since, until time.Time
 }
 
-// usageStart is when usage starts counting toward a window that began at
-// start. A Codex or Antigravity window takes in the requests written up to
-// windowLead before it, back to where the same limit's previous window ended;
-// one that follows straight on from the previous window, or began at an early
-// reset, starts exactly at start, so no request counts twice.
-func (ix windowIndex) usageStart(provider, account string, keys []string, start time.Time, startedEarly bool) time.Time {
-	if startedEarly || start.IsZero() || (provider != limits.Codex && provider != limits.Antigravity) {
-		return start
+// windowIndex holds a provider's windows by account and limit.
+type windowIndex map[string][]usageWindow
+
+func windowKey(w limits.Window) string { return w.Account + "\x00" + w.Key }
+
+func indexWindows(windows []limits.Window) windowIndex {
+	ix := windowIndex{}
+	for _, w := range windows {
+		key := windowKey(w)
+		ix[key] = append(ix[key], usageWindow{Window: w})
 	}
-	since := start.Add(-windowLead)
-	for _, key := range keys {
-		for _, w := range ix[account+"\x00"+key] {
-			if !windowStart(w).Before(start) {
-				continue
-			}
-			end := windowEnd(w)
-			if !end.Before(start) {
-				return start
-			}
-			if end.After(since) {
-				since = end
+	for _, list := range ix {
+		for i := range list {
+			list[i].since, list[i].until = ix.usageSince(list[i].Window), windowEnd(list[i].Window)
+		}
+		// A window's last seconds belong to the one its reset led into, from
+		// where that one starts counting.
+		for i := range list {
+			w, end := &list[i], windowEnd(list[i].Window)
+			for _, next := range list {
+				if nearby(end, windowStart(next.Window)) && next.since.After(w.since) && next.since.Before(w.until) {
+					w.until = next.since
+				}
 			}
 		}
 	}
+	ix.retireFamilies()
+	return ix
+}
+
+// nearby says whether two times are one reset, reported seconds apart.
+func nearby(a, b time.Time) bool { return a.Sub(b).Abs() <= 2*time.Minute }
+
+// sameWindow says whether two readings of a limit are of one window: its reset
+// is rounded differently from reading to reading.
+func sameWindow(a, b limits.Window) bool {
+	return nearby(a.ResetsAt, b.ResetsAt) && a.StartedAt.Equal(b.StartedAt)
+}
+
+// usageSince is when usage starts counting toward a window. A Codex or
+// Antigravity window takes in the requests written up to windowLead before its
+// start, back to where the same limit's previous window ended. One that ended
+// in an early reset did so with the request that started this window, so it
+// keeps what was written until it last grew. A window that starts within
+// another one, or at an early reset Claude reported, counts exactly from its
+// start, so no request counts twice.
+func (ix windowIndex) usageSince(w limits.Window) time.Time {
+	start := windowStart(w)
+	if !w.StartedAt.IsZero() || start.IsZero() || (w.Provider != limits.Codex && w.Provider != limits.Antigravity) {
+		return start
+	}
+	since := start.Add(-windowLead)
+	for _, p := range ix[windowKey(w)] {
+		if sameWindow(p.Window, w) || !windowStart(p.Window).Before(start) {
+			continue
+		}
+		end := windowEnd(p.Window)
+		if end.Before(p.ResetsAt) && nearby(end, start) {
+			// GrewAt is the second of a reading that counts whole.
+			end = minTime(p.GrewAt.Add(time.Second), start)
+		}
+		if !end.Before(start) {
+			return start
+		}
+		if end.After(since) {
+			since = end
+		}
+	}
 	return since
+}
+
+// span is the usage that counts toward a window on the page: that of its
+// limits' own windows, or, for one with no usage recorded yet, from its start.
+func (ix windowIndex) span(window *limitWindow) (since, until time.Time) {
+	for i, w := range window.members {
+		start, end := ix.usageSince(w), windowEnd(w)
+		for _, known := range ix[windowKey(w)] {
+			if known.ResetsAt.Equal(w.ResetsAt) && known.StartedAt.Equal(w.StartedAt) {
+				start, end = known.since, known.until
+			}
+		}
+		if i == 0 || start.After(since) {
+			since = start
+		}
+		if i == 0 || end.Before(until) {
+			until = end
+		}
+	}
+	return since, until
 }
 
 // geminiFamilySpan is a time a Gemini model family had an Antigravity bucket
@@ -514,39 +552,66 @@ func inGeminiFamily(model, family string) bool {
 	return strings.Contains(model, "gemini") && slices.Contains(strings.Split(model, "-"), family)
 }
 
+// retireFamilies ends the buckets of families taken back into the shared ones.
+// When Antigravity regroups a family, the shared buckets start new windows,
+// while a language server can report the family's bucket for minutes more: that
+// bucket stopped counting when the first of those windows began. Such a window
+// outlives the bucket, and the bucket no longer grew once it was read. It was
+// read only after the bucket, or, when another language server reported it
+// first, cut the shared limit's previous window short.
+func (ix windowIndex) retireFamilies() {
+	for _, list := range ix {
+		for i := range list {
+			w := &list[i]
+			if w.Provider != limits.Antigravity || geminiFamily(w.Key) == "" || w.EndedAt.IsZero() || resetEarly(list, w.Window) {
+				continue
+			}
+			for key, shared := range ix {
+				account, bucket, _ := strings.Cut(key, "\x00")
+				if account != w.Account || !sharedGemini(strings.ToLower(bucket)) {
+					continue
+				}
+				for _, s := range shared {
+					start := windowStart(s.Window)
+					regrouped := !s.FirstSeen.Before(w.LastSeen) || slices.ContainsFunc(shared, func(p usageWindow) bool {
+						return !p.EndedAt.IsZero() && nearby(p.EndedAt, start) && !sameWindow(p.Window, s.Window)
+					})
+					if regrouped && start.After(windowStart(w.Window)) && windowEnd(s.Window).After(w.EndedAt) &&
+						!w.GrewAt.After(s.FirstSeen) && s.since.After(w.since) && s.since.Before(w.until) {
+						w.until = s.since
+					}
+				}
+			}
+		}
+	}
+}
+
+// resetEarly says whether another of the limit's windows began when w ended:
+// an early reset, which leaves the limit in place.
+func resetEarly(list []usageWindow, w limits.Window) bool {
+	return slices.ContainsFunc(list, func(next usageWindow) bool {
+		return nearby(windowStart(next.Window), w.EndedAt) && !sameWindow(next.Window, w)
+	})
+}
+
 // geminiFamilySpans lists, per account, when each family had its own bucket.
-// While it does, its models use neither shared bucket. When Antigravity
-// regroups a family back into the shared buckets, they start new windows,
-// while the language server can report the family's bucket for minutes more:
-// the family's own bucket ended when the first of those windows began.
+// While it does, its models use neither shared bucket.
 func (ix windowIndex) geminiFamilySpans() map[string][]geminiFamilySpan {
 	out := map[string][]geminiFamilySpan{}
 	for _, list := range ix {
 		for _, w := range list {
-			family := geminiFamily(w.Key)
-			if w.Provider != limits.Antigravity || family == "" {
-				continue
+			if family := geminiFamily(w.Key); w.Provider == limits.Antigravity && family != "" {
+				out[w.Account] = append(out[w.Account], geminiFamilySpan{family: family, start: w.since, end: w.until})
 			}
-			start, end := windowStart(w), windowEnd(w)
-			if !w.EndedAt.IsZero() {
-				for key, shared := range ix {
-					account, bucket, _ := strings.Cut(key, "\x00")
-					if account != w.Account || !sharedGemini(strings.ToLower(bucket)) {
-						continue
-					}
-					for _, s := range shared {
-						since := ix.usageStart(limits.Antigravity, s.Account, []string{s.Key}, windowStart(s), !s.StartedAt.IsZero())
-						if !s.FirstSeen.Before(w.LastSeen) && since.After(start) && since.Before(end) {
-							end = since
-						}
-					}
-				}
-			}
-			out[w.Account] = append(out[w.Account], geminiFamilySpan{family: family, start: start, end: end})
 		}
 	}
 	for _, spans := range out {
-		sort.Slice(spans, func(i, j int) bool { return spans[i].start.Before(spans[j].start) })
+		sort.Slice(spans, func(i, j int) bool {
+			if !spans[i].start.Equal(spans[j].start) {
+				return spans[i].start.Before(spans[j].start)
+			}
+			return spans[i].family < spans[j].family
+		})
 	}
 	return out
 }
@@ -639,106 +704,144 @@ type limitUsageTotal struct {
 	estimate pricing.Estimate
 }
 
-// limitUsageRevision names the state of a provider's usage data, of the price
-// overrides and of which account used it when; a cached window total is valid
-// only for the same one. Window bounds are part of each
-// cached total's key.
-func (s *Server) limitUsageRevision(ctx context.Context, provider string, overrides map[string]pricing.Override) (string, bool) {
-	if s.Store == nil {
-		return "", false
-	}
-	sel := selection{codex: provider == limits.Codex}
-	for _, p := range s.Ledgers {
-		if p.Name == provider {
-			sel.ledgers = append(sel.ledgers, p)
-		}
-	}
-	revision, err := s.combinedRevision(ctx, sel)
-	if err != nil {
-		return "", false
-	}
-	prices, err := json.Marshal(overrides)
-	if err != nil {
-		return "", false
-	}
-	var accounts uint64
-	if s.Limits != nil && s.Limits.Store != nil {
-		switch provider {
-		case limits.Codex:
-			accounts = s.Limits.Store.UsageAccountsRevision()
-		case limits.Claude, limits.Antigravity:
-			accounts = s.Limits.Store.AccountLogRevision()
-		}
-	}
-	return fmt.Sprintf("%s:%s:%d:%x", provider, revision, accounts, sha256.Sum256(prices)), true
+// limitUsage totals the usage of one provider's windows for one response.
+type limitUsage struct {
+	server    *Server
+	provider  string
+	overrides map[string]pricing.Override
+	prices    string // names the prices in each total's key
+	index     windowIndex
+	apart     map[string][]geminiFamilySpan
+	now       time.Time
+	ledger    *ledger.Provider // nil for Codex
+	// cached holds the totals of ended windows from earlier responses, and
+	// ended those of this one; running holds those of windows still running.
+	// Each is kept under a key naming everything it was counted from.
+	cached, ended, running map[string]limitUsageTotal
 }
 
-// limitUsage totals the provider's usage within a window, only while the
-// window's own account was the one in use,
-// counting only the models match accepts when it is set, and prices it the
-// way the dashboard's cost views do. Only subscription requests count:
-// requests billed through an API never use a subscription's limits.
-func (s *Server) limitUsage(ctx context.Context, provider, account string, since, until time.Time, match func(string, time.Time) bool,
-	overrides map[string]pricing.Override) (int64, pricing.Estimate, bool) {
-	if s.Store == nil {
-		return 0, pricing.Estimate{}, false
-	}
-	// The dashboard's cost views all count Fast mode at its credit multiplier.
-	builder, err := pricing.NewBuilderForBasis(overrides, pricing.FastWeightedBasis, s.location())
+func (s *Server) newLimitUsage(ctx context.Context, provider string, overrides map[string]pricing.Override,
+	windows []limits.Window, now time.Time) (*limitUsage, error) {
+	prices, err := json.Marshal(overrides)
 	if err != nil {
-		return 0, pricing.Estimate{}, false
+		return nil, err
 	}
-	if !until.After(since) {
-		return 0, builder.Report().Summary, true
-	}
-	if provider == limits.Codex {
-		// Each Codex token count is written with the snapshot that names its
-		// account, so a window counts only the time its own account was in use.
-		ranges, err := s.Limits.Store.CodexUsageRanges(ctx, account, since, until)
-		if err != nil {
-			return 0, pricing.Estimate{}, false
-		}
-		var total int64
-		for _, span := range ranges {
-			filter := model.Filter{Since: span.Since, Until: span.Until, Billing: "subscription", CodexHome: span.Home}
-			summary, err := s.Store.Summary(ctx, filter)
-			if err != nil || s.Store.WalkPricingAggregates(ctx, filter, builder.Add) != nil {
-				return 0, pricing.Estimate{}, false
-			}
-			total += summary.GrandTotal
-		}
-		return total, builder.Report().Summary, true
-	}
-	ranges := []limits.TimeRange{{Since: since, Until: until}}
-	if (provider == limits.Claude || provider == limits.Antigravity) && s.Limits != nil && s.Limits.Store != nil {
-		// Claude Code and Antigravity are signed in to one account at a time,
-		// so a window counts only the time its own account was signed in.
-		spans, ok, err := s.Limits.Store.AccountRanges(ctx, provider, "", account, since, until)
-		if err != nil {
-			return 0, pricing.Estimate{}, false
-		}
-		if ok {
-			ranges = spans
-		}
-	}
+	u := &limitUsage{server: s, provider: provider, overrides: overrides, prices: fmt.Sprintf("%x", sha256.Sum256(prices)),
+		index: indexWindows(windows), now: now, ended: map[string]limitUsageTotal{}, running: map[string]limitUsageTotal{}}
+	u.apart = u.index.geminiFamilySpans()
+	u.cached, _ = s.limitUsageCache.get(provider)
 	for _, p := range s.Ledgers {
 		if p.Name == provider {
-			var total int64
-			var entries []ledger.Entry
-			for _, span := range ranges {
-				filter := model.Filter{Since: span.Since, Until: span.Until, Billing: "subscription"}
-				for _, entry := range p.Select(filter, s.location()) {
-					if match == nil || match(entry.Model, entry.Timestamp) {
-						total += entry.Usage.Total
-						entries = append(entries, entry)
-					}
-				}
-			}
-			if s.ledgerPrice(builder, p, entries) != nil {
-				return 0, pricing.Estimate{}, false
-			}
-			return total, builder.Report().Summary, true
+			u.ledger = p
 		}
 	}
-	return 0, pricing.Estimate{}, false
+	return u, nil
+}
+
+// fill sets a window's tokens and their API-equivalent cost, when the
+// provider's usage is recorded and tells what counts toward the limit.
+func (u *limitUsage) fill(ctx context.Context, window *limitWindow) error {
+	spans := u.apart[window.Account]
+	match, ok := limitModelMatcher(u.provider, window.Keys, spans)
+	if !ok || u.server.Store == nil || (u.ledger == nil && u.provider != limits.Codex) {
+		return nil
+	}
+	since, end := u.index.span(window)
+	until := minTime(end, u.now)
+	ranges, state, err := u.ranges(ctx, window.Account, since, until)
+	if err != nil {
+		return err
+	}
+	keys := slices.Sorted(slices.Values(window.Keys))
+	key := fmt.Sprint(u.prices, window.Account, keys, state, spans, ranges)
+	total, ok := u.cached[key]
+	if !ok {
+		total, ok = u.running[key]
+	}
+	if !ok {
+		if total, err = u.sum(ctx, ranges, match); err != nil {
+			return err
+		}
+	}
+	if end.After(u.now) {
+		u.running[key] = total
+	} else {
+		u.ended[key] = total
+	}
+	window.Tokens, window.Estimate = &total.tokens, &total.estimate
+	return nil
+}
+
+// ranges are the times within [since, until) the window's own account was the
+// one in use, with the state of the usage recorded there: a total counted from
+// the same ranges and state is still right.
+func (u *limitUsage) ranges(ctx context.Context, account string, since, until time.Time) ([]limits.HomeRange, uint64, error) {
+	if !until.After(since) {
+		return nil, 0, nil
+	}
+	if u.provider == limits.Codex {
+		// Each Codex token count is written with the snapshot that names its
+		// account, in the home it was used in.
+		state, err := u.server.Store.UsageRevision(ctx, since, until)
+		if err != nil {
+			return nil, 0, err
+		}
+		ranges, err := u.server.Limits.Store.CodexUsageRanges(ctx, account, since, until)
+		return ranges, state, err
+	}
+	// Claude Code and Antigravity are signed in to one account at a time.
+	state := u.ledger.Revision()
+	spans, ok, err := u.server.Limits.Store.AccountRanges(ctx, u.provider, "", account, since, until)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !ok {
+		spans = []limits.TimeRange{{Since: since, Until: until}}
+	}
+	ranges := make([]limits.HomeRange, len(spans))
+	for i, span := range spans {
+		ranges[i].TimeRange = span
+	}
+	return ranges, state, nil
+}
+
+// sum totals the usage within the ranges, counting only the models match
+// accepts when it is set, and prices it the way the dashboard's cost views do.
+// Only subscription requests count: requests billed through an API never use a
+// subscription's limits.
+func (u *limitUsage) sum(ctx context.Context, ranges []limits.HomeRange, match func(string, time.Time) bool) (limitUsageTotal, error) {
+	s := u.server
+	// The dashboard's cost views all count Fast mode at its credit multiplier.
+	builder, err := pricing.NewBuilderForBasis(u.overrides, pricing.FastWeightedBasis, s.location())
+	if err != nil {
+		return limitUsageTotal{}, err
+	}
+	var tokens int64
+	var entries []ledger.Entry
+	for _, span := range ranges {
+		filter := model.Filter{Since: span.Since, Until: span.Until, Billing: "subscription", CodexHome: span.Home}
+		if u.ledger == nil {
+			summary, err := s.Store.Summary(ctx, filter)
+			if err != nil {
+				return limitUsageTotal{}, err
+			}
+			if err := s.Store.WalkPricingAggregates(ctx, filter, builder.Add); err != nil {
+				return limitUsageTotal{}, err
+			}
+			tokens += summary.GrandTotal
+			continue
+		}
+		for _, entry := range u.ledger.Select(filter, s.location()) {
+			if match == nil || match(entry.Model, entry.Timestamp) {
+				tokens += entry.Usage.Total
+				entries = append(entries, entry)
+			}
+		}
+	}
+	if u.ledger != nil {
+		if err := s.ledgerPrice(builder, u.ledger, entries); err != nil {
+			return limitUsageTotal{}, err
+		}
+	}
+	return limitUsageTotal{tokens: tokens, estimate: builder.Report().Summary}, nil
 }

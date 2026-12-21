@@ -35,11 +35,10 @@ func Handler() http.Handler {
 			w.Header().Set("Cache-Control", "no-store")
 			http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(index))
 			return
-		} else {
-			// The index points at content-derived URLs, so a binary upgrade always
-			// receives matching scripts, styles and icons even when Edge caches assets.
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		}
+		// The index points at content-derived URLs, so a binary upgrade always
+		// receives matching scripts, styles and icons even when Edge caches assets.
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		r2 := r.Clone(r.Context())
 		r2.URL.Path = "/" + path
 		files.ServeHTTP(w, r2)

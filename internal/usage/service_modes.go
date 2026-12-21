@@ -92,11 +92,11 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 		}
 		return tier
 	}
-	// turn follows the live scan's turn; contextTurn its last turn_context.
-	turn, contextTurn, last := "", "", ""
-	// at is the record's time, by its turn in a rollout Codex rewrote with
-	// one time on every record: thread settings give a turn's requests up to
-	// then no tier.
+	// state follows the live scan's turn and its last turn_context.
+	var state store.FileCursor
+	last := ""
+	// at is the record's time. A rollout Codex rewrote has one time on every
+	// record; there a tier is timed by its turn.
 	var at time.Time
 	var clock TurnClock
 	flat, flatErr := parseTimestamp(cursor.Rewrite.MetaAt)
@@ -114,23 +114,32 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 		last = turn + "\x00" + tier + "\x00" + source
 		item := store.TurnMode{Home: home, SessionID: cursor.SessionID, TurnID: turn, Mode: model.ModeFromTier(tier, source)}
 		if source == "jsonl_thread_settings" {
-			item.Since = at
+			item.Since = clock.TimeOf(turn, at, flat)
 		}
 		items = append(items, item)
 	}
-	// request gives a request of the file the tier in effect at its record.
-	// Counter-based events carry no identity a record names; they take the
-	// turn's tier.
-	requests := map[string]bool{}
-	request := func(r *responseUsageRecord) {
-		if r == nil || r.ThreadID != cursor.SessionID || r.ResponseID == "" || requests[r.ResponseID] {
+	// counted gives an event the tier in effect where the file first counts
+	// it, or none: the turn's own tier is only for events no record names.
+	known := map[string]bool{}
+	counted := func(id, turn string) {
+		if known[id] {
 			return
 		}
-		requests[r.ResponseID] = true
-		if t := inEffect(r.TurnID); t != "" {
-			events = append(events, store.EventMode{ID: responseEventID(r.ThreadID, r.ResponseID), Mode: model.ModeFromTier(t, "jsonl_thread_settings")})
+		known[id] = true
+		event := store.EventMode{ID: id}
+		if t := inEffect(turn); t != "" {
+			event.Mode = model.ModeFromTier(t, "jsonl_thread_settings")
+		}
+		events = append(events, event)
+	}
+	request := func(r *responseUsageRecord) {
+		if r != nil && r.ThreadID == cursor.SessionID && r.ResponseID != "" {
+			counted(responseEventID(r.ThreadID, r.ResponseID), r.TurnID)
 		}
 	}
+	// counter is the last token count, whose categories a later one that
+	// leaves some out keeps.
+	var counter model.TokenUsage
 	opening := start == 0
 	var inherited *model.TokenUsage
 	copies := map[string]model.TokenUsage{}
@@ -154,19 +163,18 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 		}
 		clock.Observe(record)
 		at, _ = parseTimestamp(env.Timestamp)
-		at = clock.TimeOf(firstNonEmpty(clock.Turn(), turn), at, flat)
 		switch env.Type {
 		case "turn_context":
 			var p turnContextPayload
 			if json.Unmarshal(env.Payload, &p) != nil {
 				continue
 			}
-			turn = firstNonEmpty(p.TurnID, turn)
+			enterTurn(&state, p.TurnID)
 			if p.TurnID == "" {
 				continue
 			}
 			if p.Model != "" {
-				contextTurn = p.TurnID
+				state.ContextTurn = p.TurnID
 			}
 			var explicit string
 			if len(p.ServiceTier) > 0 && string(p.ServiceTier) != "null" && json.Unmarshal(p.ServiceTier, &explicit) == nil {
@@ -189,12 +197,11 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 		case "token_usage_record":
 			opening = false
 			var r responseUsageRecord
-			if json.Unmarshal(env.Payload, &r) != nil || r.TurnID == "" ||
-				(r.ThreadID != "" && r.ThreadID != cursor.SessionID) {
+			if json.Unmarshal(env.Payload, &r) != nil || r.TurnID == "" || r.ThreadID != cursor.SessionID {
 				continue
 			}
-			turn = r.TurnID
-			add(turn, inEffect(turn), "jsonl_thread_settings")
+			enterTurn(&state, r.TurnID)
+			add(r.TurnID, inEffect(r.TurnID), "jsonl_thread_settings")
 			request(&r)
 		case "event_msg":
 			var e eventPayload
@@ -208,18 +215,25 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 					settingsModel = firstNonEmpty(e.ThreadSettings.Model, settingsModel)
 				}
 			case "task_started":
+				enterTurn(&state, e.TurnID)
 				add(e.TurnID, inEffect(e.TurnID), "jsonl_thread_settings")
 			case "token_count":
 				// As in the live scan, a count without usage belongs to no turn.
-				total, ok := countedTotal(e.Info)
-				if !ok {
+				info, ok, err := countedInfo(e.Info)
+				if err != nil || !ok {
 					continue
 				}
 				opening = false
-				turn = firstNonEmpty(e.TurnID, turn)
-				add(turn, inEffect(turn), "jsonl_thread_settings")
+				enterTurn(&state, e.TurnID)
+				add(state.TurnID, inEffect(state.TurnID), "jsonl_thread_settings")
+				total := info.Total.usage()
+				counter = info.Total.withMissingSubsets(counter)
+				if state.TurnID != "" {
+					counted(scopedEventID(cursor.SessionID, &state, total), state.TurnID)
+					counted(scopedEventID(cursor.SessionID, &state, counter), state.TurnID)
+				}
 				if inherited != nil && total.Equal(*inherited) {
-					copies[scopedEventID(cursor.SessionID, &store.FileCursor{TurnID: turn}, total)] = total
+					copies[scopedEventID(cursor.SessionID, &state, total)] = total
 				}
 				inherited = nil
 			}
@@ -234,18 +248,8 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, cur
 			return false, err
 		}
 	}
-	cursor.ServiceTier, cursor.SettingsModel, cursor.ContextTurn = tier, settingsModel, contextTurn
+	cursor.ServiceTier, cursor.SettingsModel, cursor.ContextTurn = tier, settingsModel, state.ContextTurn
 	return true, s.Store.MarkModeFileChecked(ctx, path)
-}
-
-// countedTotal is a token_count's cumulative usage when it reports any.
-func countedTotal(raw json.RawMessage) (model.TokenUsage, bool) {
-	var info *tokenInfo
-	if json.Unmarshal(raw, &info) != nil || info == nil {
-		return model.TokenUsage{}, false
-	}
-	total := info.Total.usage()
-	return total, !total.IsZero() && total.NonNegative()
 }
 
 type debugToken struct {

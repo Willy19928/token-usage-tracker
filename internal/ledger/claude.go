@@ -40,17 +40,41 @@ func (t claudeTotals) monotonicFrom(o claudeTotals) bool {
 	return t.Input >= o.Input && t.Cached >= o.Cached && t.CacheCreation >= o.CacheCreation && t.Output+t.Reasoning >= o.Output+o.Reasoning
 }
 
-// mergeClaudeCopies keeps the later of two observations of one request, with
-// the earlier timestamp. ok is false when neither can follow the other; the
-// prior copy is then kept.
+// mergeClaudeCopies keeps the later of two observations of one request, or of
+// two with the same counts the one that tells more about them, at the earlier
+// time. ok is false when neither can follow the other; the prior copy is then
+// kept. A copy in the main conversation shows the request is that
+// conversation's own, not a sidechain's replay.
 func mergeClaudeCopies(prior, r ClaudeRecord) (kept ClaudeRecord, ok bool) {
-	if r.Totals.monotonicFrom(prior.Totals) {
-		if prior.Timestamp < r.Timestamp {
-			r.Timestamp = prior.Timestamp
-		}
-		return r, true
+	follows, precedes := r.Totals.monotonicFrom(prior.Totals), prior.Totals.monotonicFrom(r.Totals)
+	kept = prior
+	if follows && (!precedes || r.detail() >= prior.detail()) {
+		kept = r
 	}
-	return prior, prior.Totals.monotonicFrom(r.Totals)
+	if follows || precedes {
+		kept.Timestamp = min(prior.Timestamp, r.Timestamp)
+	}
+	kept.IsSidechain = prior.IsSidechain && r.IsSidechain
+	return kept, follows || precedes
+}
+
+// readWith returns the record as read where other was: in its conversation, at
+// its place.
+func (r ClaudeRecord) readWith(other ClaudeRecord) ClaudeRecord {
+	r.Session, r.MessageKey, r.Source, r.SourceLine = other.Session, other.MessageKey, other.Source, other.SourceLine
+	return r
+}
+
+// detail counts what a copy tells beyond its totals: the thinking split and
+// how long its cache writes last.
+func (r ClaudeRecord) detail() (n int) {
+	if r.OutputSplit == "split" {
+		n++
+	}
+	if r.CacheDurationKnown {
+		n++
+	}
+	return n
 }
 
 type ClaudeRecord struct {
@@ -98,6 +122,8 @@ var claudeRateCards = []rateRow{
 	{Model: "claude-fable-5-1", ValidFrom: claudeLaunchRate, Input: 10, Output: 50, CacheRead: .25, CacheWrite: 12.5, Write1h: 20},
 	{Model: "claude-fable-5", ValidFrom: claudeLaunchRate, Input: 10, Output: 50, CacheRead: 1, CacheWrite: 12.5, Write1h: 20},
 	{Model: "claude-mythos-5", ValidFrom: claudeLaunchRate, Input: 10, Output: 50, CacheRead: 1, CacheWrite: 12.5, Write1h: 20},
+	{Model: "claude-opus-5-6", ValidFrom: claudeLaunchRate, Input: 4, Output: 20, CacheRead: .2, CacheWrite: 5, Write1h: 8},
+	{Model: "claude-sonnet-5-6", ValidFrom: claudeLaunchRate, Input: 2, Output: 10, CacheRead: .1, CacheWrite: 2.5, Write1h: 4},
 	{Model: "claude-opus-5", ValidFrom: claudeLaunchRate, Input: 5, Output: 25, CacheRead: .5, CacheWrite: 6.25, Write1h: 10},
 	{Model: "claude-opus-4-8", ValidFrom: claudeLaunchRate, Input: 5, Output: 25, CacheRead: .5, CacheWrite: 6.25, Write1h: 10},
 	{Model: "claude-opus-4-7", ValidFrom: claudeLaunchRate, Input: 5, Output: 25, CacheRead: .5, CacheWrite: 6.25, Write1h: 10},
@@ -114,7 +140,7 @@ var claudeRateCards = []rateRow{
 var claudeLaunchRate = mustDate("2025-01-01T00:00:00Z")
 
 // Fast mode is priced at 2× standard on these models only.
-var claudeFastModels = map[string]bool{"claude-fable-5-2": true, "claude-mythos-5-2": true, "claude-opus-5-5": true, "claude-opus-5": true, "claude-opus-4-8": true}
+var claudeFastModels = map[string]bool{"claude-fable-5-2": true, "claude-mythos-5-2": true, "claude-opus-5-6": true, "claude-opus-5-5": true, "claude-opus-5": true, "claude-opus-4-8": true}
 
 // claudeSyntheticModel marks messages Claude Code writes locally (such as
 // usage-limit notices) without calling the API; they carry no tokens.
@@ -660,24 +686,29 @@ func scanClaude(ctx context.Context, db *ledgerDB, homes []string, interval time
 			if !merges {
 				issues = append(issues, conflict)
 			}
-			// A copy in the main conversation shows the saved sidechain row
-			// is the conversation's own request, not a replay; a main row
-			// stays one.
-			kept.IsSidechain = r.IsSidechain && before.IsSidechain
-			if !merges || (kept.Totals == before.Totals && kept.IsSidechain == before.IsSidechain) {
+			// A conversation continued in another transcript repeats the
+			// requests before it, which stay the first conversation's.
+			if kept.Totals.Total == before.Totals.Total && kept.IsSidechain == before.IsSidechain {
+				kept = kept.readWith(before)
+			}
+			if kept == before {
 				continue
 			}
 			r = kept
+		}
+		if ok && before.Totals.Total > r.Totals.Total {
+			issues = append(issues, "來源請求計數小於已儲存值，保留帳本待核對")
+			if !before.IsSidechain || r.IsSidechain {
+				continue
+			}
+			r = before
+			r.IsSidechain, r.Excluded = false, ""
 		}
 		next, err := marshalJS(r)
 		if err != nil {
 			return claudeScan{}, err
 		}
 		if ok {
-			if before.Totals.Total > r.Totals.Total {
-				issues = append(issues, "來源請求計數小於已儲存值，保留帳本待核對")
-				continue
-			}
 			if before.Totals != r.Totals {
 				old, _ := marshalJS(before)
 				if _, err := tx.ExecContext(ctx, `INSERT INTO revisions VALUES(?,?,?,?)`, id, old, next, stamp); err != nil {

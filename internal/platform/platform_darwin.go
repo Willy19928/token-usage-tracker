@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -41,10 +42,9 @@ func launchPlist(label, executable, stateDir string, args []string, keepAlive bo
 		// Marks the daemon launchd keeps alive; a one-off job must not inherit it.
 		b.WriteString("<key>TOKEN_USAGE_LAUNCHD</key>" + plistString("1"))
 	}
-	for _, name := range []string{"CODEX_HOME", "TOKEN_USAGE_TIMEZONE", "TZ"} {
-		if value := os.Getenv(name); value != "" {
-			b.WriteString("<key>" + name + "</key>" + plistString(value))
-		}
+	for _, setting := range serviceEnvironment() {
+		name, value, _ := strings.Cut(setting, "=")
+		b.WriteString("<key>" + name + "</key>" + plistString(value))
 	}
 	b.WriteString("</dict><key>RunAtLoad</key><true/>")
 	if keepAlive {
@@ -164,6 +164,15 @@ func darwinProcessIdentity(pid int, executable string) (matches, live bool, err 
 	actual := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(output)), fields[0]))
 	expected, _ := filepath.EvalSymlinks(executable)
 	return actual == executable || (expected != "" && actual == expected), true, nil
+}
+
+// ProcessRunsExecutable reports whether process pid is alive and runs one of
+// the given executables.
+func ProcessRunsExecutable(pid int, executables ...string) bool {
+	return pid > 0 && slices.ContainsFunc(executables, func(executable string) bool {
+		matches, _, err := darwinProcessIdentity(pid, executable)
+		return err == nil && matches
+	})
 }
 
 // Call only after the matching process was signalled or its launchd job was

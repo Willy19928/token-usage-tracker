@@ -69,7 +69,9 @@
       if (endpoint === "preferences" && Object.hasOwn(body, "download_dir")) { directoryDirty = false; toast(t("update.directorySaved")); }
     } catch (error) {
       if (endpoint === "preferences") status.auto_check = previousAutoCheck;
-      if (endpoint === "install") status.phase = "installing";
+      // Installing stops the service, which can cut the answer off; an answer
+      // that refuses starts nothing.
+      if (endpoint === "install" && !error.status) status.phase = "installing";
       toast(error.message, true);
     } finally { pending = false; render(); schedule(); }
   }

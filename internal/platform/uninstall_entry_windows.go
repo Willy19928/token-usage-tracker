@@ -3,6 +3,7 @@
 package platform
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,6 +13,8 @@ import (
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
+
+	"tokenusage/internal/fspath"
 )
 
 // uninstallKey is the per-user entry that lists the program under Settings >
@@ -54,10 +57,33 @@ func RegisterUninstallEntry(executable, version string) error {
 	return nil
 }
 
-// SyncUninstallEntry keeps the entry's version current after an in-place
+// SyncInstallation brings what an earlier version installed for this program
+// up to date: its login launcher and its entry under Installed apps.
+func SyncInstallation(executable, stateDir, version string) error {
+	return errors.Join(syncLauncher(executable, stateDir), syncUninstallEntry(executable, stateDir, version))
+}
+
+// syncLauncher writes the login launcher anew when it starts this program but
+// is not written as this version writes it.
+func syncLauncher(executable, stateDir string) error {
+	data, err := os.ReadFile(launcherPath(stateDir))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	started, ok := launcherExecutableVBS(data)
+	if !ok || !fspath.Same(started, executable) || bytes.Equal(data, vbsLauncher(started, stateDir)) {
+		return nil
+	}
+	return fspath.WriteFile(launcherPath(stateDir), vbsLauncher(started, stateDir), 0o600)
+}
+
+// syncUninstallEntry keeps the entry's version current after an in-place
 // update, and adds the entry for installs made before it existed: those are
 // recognised by the login start that points at this service folder.
-func SyncUninstallEntry(executable, stateDir, version string) error {
+func syncUninstallEntry(executable, stateDir, version string) error {
 	executable, err := filepath.Abs(executable)
 	if err != nil {
 		return err
@@ -81,7 +107,7 @@ func SyncUninstallEntry(executable, stateDir, version string) error {
 	}
 	defer run.Close()
 	command, _, err := run.GetStringValue("TokenUsage")
-	if err != nil || !strings.Contains(strings.ToLower(command), strings.ToLower(filepath.Join(stateDir, "token-usage-start.vbs"))) {
+	if err != nil || !strings.Contains(strings.ToLower(command), strings.ToLower(launcherPath(stateDir))) {
 		return nil
 	}
 	return RegisterUninstallEntry(executable, version)
@@ -106,7 +132,7 @@ func fileSizeKB(path string) uint32 {
 // ConfirmDialog asks a yes/no question in a Windows message box.
 func ConfirmDialog(title, text string) bool {
 	const yesNo, question, defaultSecond, idYes = 0x4, 0x20, 0x100, 6
-	answer, _ := windows.MessageBox(0, utf16(text), utf16(title), yesNo|question|defaultSecond)
+	answer, _ := windows.MessageBox(0, dialogText(text), dialogText(title), yesNo|question|defaultSecond)
 	return answer == idYes
 }
 
@@ -116,10 +142,10 @@ func NoticeDialog(title, text string, isError bool) {
 	if isError {
 		icon = 0x10
 	}
-	_, _ = windows.MessageBox(0, utf16(text), utf16(title), icon)
+	_, _ = windows.MessageBox(0, dialogText(text), dialogText(title), icon)
 }
 
-func utf16(text string) *uint16 {
+func dialogText(text string) *uint16 {
 	pointer, err := windows.UTF16PtrFromString(strings.ReplaceAll(text, "\x00", ""))
 	if err != nil {
 		return nil

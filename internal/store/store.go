@@ -598,8 +598,11 @@ func (s *Store) InsertEvent(ctx context.Context, event model.UsageEvent, originP
 		event.ServiceMode = turn
 	}
 	event.Usage = event.Usage.Compatible()
+	// An event without a time has no hour either.
+	var hour int64
 	if !event.Timestamp.IsZero() {
 		local := event.Timestamp.In(s.Location())
+		hour = unixOrZero(HourStart(local))
 		if event.LocalDate == "" {
 			event.LocalDate = local.Format("2006-01-02")
 		}
@@ -617,7 +620,7 @@ func (s *Store) InsertEvent(ctx context.Context, event model.UsageEvent, originP
 		event.SessionID, event.TurnID, event.Model, event.Source, defaultAgent(event.AgentType),
 		event.ProjectPath, event.ThreadTitle, event.Usage.Input, event.Usage.CachedInput,
 		event.Usage.CacheWriteInput, event.Usage.Output, event.Usage.ReasoningOutput,
-		event.Usage.Total, event.Provenance, event.Confidence, event.CodexHome, originPath, event.ServiceMode.ServiceMode, event.ServiceTier, event.ModeSource, unixOrZero(HourStart(event.Timestamp.In(s.Location()))))
+		event.Usage.Total, event.Provenance, event.Confidence, event.CodexHome, originPath, event.ServiceMode.ServiceMode, event.ServiceTier, event.ModeSource, hour)
 	if err != nil {
 		return false, err
 	}
@@ -1589,6 +1592,7 @@ func (s *Store) Status(ctx context.Context) (Status, error) {
 		return out, err
 	}
 	defer rows.Close()
+	out.CodexHomes = []HomeStatus{}
 	for rows.Next() {
 		var item HomeStatus
 		var last int64
@@ -1625,8 +1629,13 @@ func canonicalWhere(filter model.Filter) (string, []any) {
 		parts = append(parts, alias+".local_date<?")
 		args = append(args, filter.UntilDate)
 	} else if !filter.Until.IsZero() {
+		// Times are kept to the second: one that began before until counts.
+		until := filter.Until.Unix()
+		if filter.Until.Nanosecond() > 0 {
+			until++
+		}
 		parts = append(parts, alias+".usage_at<?")
-		args = append(args, filter.Until.Unix())
+		args = append(args, until)
 	}
 	for column, value := range map[string]string{
 		"model": filter.Model, "source": filter.Source, "agent_type": filter.AgentType,

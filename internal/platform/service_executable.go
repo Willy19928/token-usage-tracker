@@ -1,8 +1,11 @@
 package platform
 
 import (
+	"bytes"
+	"encoding/binary"
 	"regexp"
 	"strings"
+	"unicode/utf16"
 )
 
 // The background service is started by a launcher written at install time
@@ -12,13 +15,60 @@ import (
 
 var vbsExecutable = regexp.MustCompile(`Chr\(34\) & "((?:[^"]|"")*)" & Chr\(34\) & " daemon"`)
 
+// vbsLauncher is the token-usage-start.vbs that runs executable for stateDir.
+// It is UTF-16 because Windows reads any other script in the system's own
+// code page, which garbles a path outside it.
+func vbsLauncher(executable, stateDir string) []byte {
+	quoted := func(text string) string { return strings.ReplaceAll(text, `"`, `""`) }
+	script := `Set shell = CreateObject("WScript.Shell")` + "\r\n" +
+		`shell.Environment("Process")("TOKEN_USAGE_HOME") = "` + quoted(stateDir) + `"` + "\r\n" +
+		`shell.Run Chr(34) & "` + quoted(executable) + `" & Chr(34) & " daemon", 0, False` + "\r\n"
+	out := []byte{0xFF, 0xFE}
+	for _, unit := range utf16.Encode([]rune(script)) {
+		out = binary.LittleEndian.AppendUint16(out, unit)
+	}
+	return out
+}
+
 // launcherExecutableVBS returns the executable a token-usage-start.vbs runs.
-func launcherExecutableVBS(content string) (string, bool) {
-	match := vbsExecutable.FindStringSubmatch(content)
+// Versions before 1.1.25 wrote it in UTF-8.
+func launcherExecutableVBS(data []byte) (string, bool) {
+	if content, ok := bytes.CutPrefix(data, []byte{0xFF, 0xFE}); ok {
+		units := make([]uint16, len(content)/2)
+		for index := range units {
+			units[index] = binary.LittleEndian.Uint16(content[2*index:])
+		}
+		data = []byte(string(utf16.Decode(units)))
+	}
+	match := vbsExecutable.FindStringSubmatch(string(data))
 	if match == nil || match[1] == "" {
 		return "", false
 	}
 	return strings.ReplaceAll(match[1], `""`, `"`), true
+}
+
+// systemdUnit is the token-usage.service unit that runs executable for
+// stateDir with the given extra settings.
+func systemdUnit(executable, stateDir string, environment []string) string {
+	var settings strings.Builder
+	for _, setting := range append([]string{"TOKEN_USAGE_HOME=" + stateDir}, environment...) {
+		settings.WriteString("Environment=" + systemdQuote(setting) + "\n")
+	}
+	return `[Unit]
+Description=Token Usage local analytics service
+After=default.target
+
+[Service]
+Type=simple
+` + settings.String() + `ExecStart=` + systemdQuote(executable) + ` daemon
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
+`
 }
 
 // launcherExecutableSystemd returns the executable of a token-usage.service

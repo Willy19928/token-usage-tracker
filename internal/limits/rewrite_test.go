@@ -48,7 +48,7 @@ func TestCodexRewrittenRolloutReadingsTakeTurnTimes(t *testing.T) {
 	if err := collector.Collect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	windows, err := st.Windows(context.Background(), Codex, 10)
+	windows, err := st.Windows(context.Background(), Codex)
 	if err != nil || len(windows) != 1 {
 		t.Fatalf("%+v %v", windows, err)
 	}
@@ -105,7 +105,7 @@ func TestCodexRewrittenRolloutGrowingInATurnKeepsItsTime(t *testing.T) {
 	if err := collector.Collect(ctx); err != nil {
 		t.Fatal(err)
 	}
-	windows, err := st.Windows(ctx, Codex, 10)
+	windows, err := st.Windows(ctx, Codex)
 	if err != nil || len(windows) != 1 || windows[0].LastPercent != 13 || !windows[0].LastSeen.Equal(flat.Add(7200*time.Second)) {
 		t.Fatalf("windows = %+v %v", windows, err)
 	}

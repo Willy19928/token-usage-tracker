@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.1.24"
+    [string]$Version = "1.1.25"
 )
 
 $ErrorActionPreference = "Stop"
@@ -60,5 +60,6 @@ $ChecksumLines = $Artifacts |
         "$Hash  $(Split-Path -Leaf $_)"
     }
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-[System.IO.File]::WriteAllLines((Join-Path $Dist "SHA256SUMS"), [string[]]$ChecksumLines, $Utf8NoBom)
+# sha256sum -c takes a carriage return as part of the file name.
+[System.IO.File]::WriteAllText((Join-Path $Dist "SHA256SUMS"), ($ChecksumLines -join "`n") + "`n", $Utf8NoBom)
 Write-Host "Built artifacts in $Dist"

@@ -45,8 +45,7 @@ func (s *Scanner) processResponse(ctx context.Context, env envelope, path, home 
 	// The record names the turn it belongs to. A turn that opens with a
 	// compaction writes this record and its token_count before its own
 	// turn_context, so the record is the first sign of the new turn.
-	previousTurn := cursor.TurnID
-	cursor.TurnID = record.TurnID
+	enterTurn(cursor, record.TurnID)
 	if err := s.applyThreadTier(ctx, home, cursor, record.TurnID, at); err != nil {
 		return err
 	}
@@ -109,22 +108,11 @@ func (s *Scanner) processResponse(ctx context.Context, env envelope, path, home 
 			return err
 		}
 	}
-	event := model.UsageEvent{
-		ID:        responseEventID(record.ThreadID, record.ResponseID),
-		SessionID: record.ThreadID, TurnID: record.TurnID, Timestamp: at, ObservedAt: s.Now(),
-		Model: requestModel(record, cursor, meta, previousTurn), Source: firstNonEmpty(cursor.Source, meta.Source, meta.ThreadSource),
-		AgentType: firstNonEmpty(cursor.AgentType, meta.AgentType, "main"), ProjectPath: firstNonEmpty(cursor.ProjectPath, meta.ProjectPath),
-		ThreadTitle: meta.Title, Usage: delta, Provenance: model.ProvenanceSessionJSONL, Confidence: confidence, CodexHome: home,
-		ServiceMode: recordMode(cursor),
-	}
-	if inserted, err := s.Store.InsertEvent(ctx, event, path); err != nil {
-		return err
-	} else if inserted {
-		result.EventsInserted++
-	} else {
-		result.Duplicates++
-	}
-	return nil
+	event := s.fileEvent(cursor, meta, path, home)
+	event.ID, event.SessionID, event.TurnID = responseEventID(record.ThreadID, record.ResponseID), record.ThreadID, record.TurnID
+	event.Timestamp, event.Model = at, firstNonEmpty(record.Model, event.Model)
+	event.Usage, event.Confidence = delta, confidence
+	return s.insertEvent(ctx, event, path, result)
 }
 
 // responseEventID is the ledger identity of a request's usage record.
@@ -132,16 +120,22 @@ func responseEventID(thread, response string) string {
 	return fmt.Sprintf("jsonl-response:%x", sha256.Sum256([]byte(thread+"\x00"+response)))
 }
 
-// requestModel is the model that served a request: the one it names, else its
-// turn's, else for a turn whose turn_context is not written yet (a compaction
-// opening it) the model last applied to the thread. A request of the turn
-// already running keeps that turn's model even if the thread switched since.
-func requestModel(record responseUsageRecord, cursor *store.FileCursor, meta model.SessionInfo, previousTurn string) string {
-	if record.Model != "" {
-		return record.Model
+// enterTurn moves the file to the turn a record names, if it names one. A
+// turn can start, and a compaction opening it can write requests, before its
+// own turn_context: until then the file's model is still the earlier turn's.
+func enterTurn(cursor *store.FileCursor, turn string) {
+	if turn == "" || turn == cursor.TurnID {
+		return
 	}
-	contextTurn := firstNonEmpty(cursor.ContextTurn, previousTurn)
-	if contextTurn != "" && contextTurn != record.TurnID {
+	cursor.ContextTurn = firstNonEmpty(cursor.ContextTurn, cursor.TurnID)
+	cursor.TurnID = turn
+}
+
+// turnModel is the model serving the file's turn: its turn_context's, or for a
+// turn that has none yet, the model last applied to the thread. A turn already
+// running keeps its model even if the thread switched since.
+func turnModel(cursor *store.FileCursor, meta model.SessionInfo) string {
+	if cursor.ContextTurn != "" && cursor.ContextTurn != cursor.TurnID {
 		return firstNonEmpty(cursor.SettingsModel, cursor.Model, meta.Model)
 	}
 	return firstNonEmpty(cursor.Model, meta.Model)

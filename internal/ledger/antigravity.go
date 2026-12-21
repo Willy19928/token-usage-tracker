@@ -225,7 +225,7 @@ type agFingerprint struct {
 
 // antigravityParserVersion must change whenever the same files would give
 // different records, so every conversation is read again once.
-const antigravityParserVersion = 6
+const antigravityParserVersion = 7
 
 // fingerprint stats the conversation's files; ok is false when one could not
 // be checked.
@@ -751,6 +751,10 @@ func agOrchestratorPlanner(label string) string {
 	return ""
 }
 
+// agRoutingModel is what Antigravity reports for a step it routed to the Pro
+// model picked, without naming the model.
+const agRoutingModel = "gemini-pro-default"
+
 // agStepModel returns the model of one step while Orchestrator is selected.
 func agStepModel(model, planner, reported string) string {
 	if planner == "" {
@@ -862,7 +866,7 @@ func selectionChoices(events []jsValue, parsed []bool) []string {
 			if active {
 				pending = change
 			} else {
-				out[i] = change
+				out[i], pending = change, ""
 			}
 		case kind == "TASK_COMPLETED" || kind == "TURN_END" || kind == "CANCELLED":
 			active = false
@@ -924,9 +928,8 @@ func parseAntigravityConversation(ctx context.Context, source agSource) (records
 	return records, invalid, readFully && !unfinished
 }
 
-// agStepLabel is the choice a step's record shows: the step's own label, which
-// for an Orchestrator worker is the worker's, else the conversation's latest
-// choice.
+// agStepLabel is the step's own label, which for an Orchestrator worker is the
+// worker's, else selected.
 func agStepLabel(turn *agTurn, selected string) string {
 	if turn != nil && turn.SelectedLabel != "" {
 		return turn.SelectedLabel
@@ -1116,8 +1119,14 @@ func parseAntigravityTranscript(file string, conv agConversation, data []byte) (
 		if turn != nil && turn.SelectedLabel != "" && !agWorkerStep(reportedModel) {
 			selectedLabel = turn.SelectedLabel
 		}
-		planner = agNextPlanner(planner, selectedLabel, reportedModel)
-		currentModel = agNextModel(currentModel, selectedLabel, reportedModel)
+		// Only a choice made at this step outweighs the model it reports. The
+		// routing ID names none: it stands for the latest choice.
+		label := agStepLabel(turn, choices[i])
+		if label == "" && reportedModel == agRoutingModel {
+			label = selectedLabel
+		}
+		planner = agNextPlanner(planner, label, reportedModel)
+		currentModel = agNextModel(currentModel, label, reportedModel)
 		timestampValue, hasTimestamp := event.get("created_at")
 		if !hasTimestamp || !timestampValue.truthy() {
 			contextTokens += eventContext
@@ -1445,16 +1454,39 @@ func (r AntigravityRecord) fromDatabaseUsage() bool {
 	return r.TokenSource == "gen-metadata" || r.TokenSource == "steps-metadata"
 }
 
+func (r AntigravityRecord) responseID() string {
+	if r.ResponseID == nil {
+		return ""
+	}
+	return *r.ResponseID
+}
+
+// agClockGap is how far apart the transcript and the database can put one
+// step: the transcript keeps whole seconds, and the two are written one after
+// the other.
+const agClockGap = 2 * time.Second
+
 // sameUse reports whether two records of one step key are the same request:
-// the same response ID, or without one, the same second. A database time is
-// less than a second after the transcript's, which has whole seconds.
+// the same response ID, or without one, the same second, or as good as the
+// same time with no recorded counts that differ.
 func (r AntigravityRecord) sameUse(other AntigravityRecord) bool {
-	if r.ResponseID != nil && *r.ResponseID != "" && other.ResponseID != nil && *other.ResponseID != "" {
-		return *r.ResponseID == *other.ResponseID
+	if r.responseID() != "" && other.responseID() != "" {
+		return r.responseID() == other.responseID()
 	}
 	a, okA := parseJSTime(r.Timestamp)
 	b, okB := parseJSTime(other.Timestamp)
-	return okA && okB && a.Truncate(time.Second).Equal(b.Truncate(time.Second))
+	if !okA || !okB {
+		return false
+	}
+	comparable := r.Precision == "recorded" && other.Precision == "recorded"
+	return a.Unix() == b.Unix() || (a.Sub(b).Abs() <= agClockGap && (!comparable || r.sameCounts(other)))
+}
+
+// sameCounts compares the counts both a transcript and a database record; a
+// transcript has neither cache writes nor the thinking split.
+func (r AntigravityRecord) sameCounts(other AntigravityRecord) bool {
+	a, b := r.Totals, other.Totals
+	return a.Input == b.Input && a.Cached == b.Cached && a.Output+a.Reasoning == b.Output+b.Reasoning
 }
 
 // takeSavedUsage gives an earlier use of a reused step, which only its
@@ -1486,15 +1518,12 @@ func takeSavedUsage(ctx context.Context, tx *sql.Tx, existing map[string]rawReco
 		return err
 	}
 	rows.Close()
-	t := record.Totals
 	for _, payload := range payloads {
 		var saved AntigravityRecord
 		if err := jsonUnmarshal(payload, &saved); err != nil {
 			return err
 		}
-		s := saved.Totals
-		if !saved.fromDatabaseUsage() || !saved.sameUse(*record) ||
-			s.Input != t.Input || s.Cached != t.Cached || s.Output+s.Reasoning != t.Output+t.Reasoning {
+		if !saved.fromDatabaseUsage() || !saved.sameUse(*record) || !saved.sameCounts(*record) {
 			continue
 		}
 		record.ResponseID, record.ReportedModel, record.ModelCode = saved.ResponseID, saved.ReportedModel, saved.ModelCode
@@ -1563,7 +1592,7 @@ func agCanonical(name string) string {
 func priceAntigravity(r AntigravityRecord, at time.Time, overrides []DatedOverride, loc *time.Location) Price {
 	// The routing ID alone is ambiguous; price only the records with an
 	// explicit Gemini 3.1 Pro choice, never guess from the ID.
-	if r.ReportedModel != nil && *r.ReportedModel == "gemini-pro-default" &&
+	if r.ReportedModel != nil && *r.ReportedModel == agRoutingModel &&
 		!(r.Model == "gemini-3.1-pro" && r.SelectedModel != nil && agProRouteLabel.MatchString(*r.SelectedModel)) {
 		return Price{ReasonKind: "ambiguous_routing_model", Reason: "路由模型缺少可確認的歷史選擇"}
 	}
@@ -1632,7 +1661,8 @@ func loadAntigravity(ctx context.Context, db *ledgerDB, loc *time.Location) ([]E
 	// start, the one recorded first. A response saved twice in one
 	// conversation counts once, at its first time. A step without a response
 	// ID is told by its time, model and counts: it is the same response as a
-	// step with an ID and those counts, and otherwise counts once, in the
+	// step with an ID and those counts, of the same second or, for the same
+	// step index, as good as the same time. Otherwise it counts once, in the
 	// first conversation that has it.
 	earlier := func(a, b string) bool {
 		if !first[a].Equal(first[b]) {
@@ -1641,32 +1671,36 @@ func loadAntigravity(ctx context.Context, db *ledgerDB, loc *time.Location) ([]E
 		return recorded[a] < recorded[b]
 	}
 	type usageKey struct {
-		at                                   int64
 		model                                string
 		input, cached, cacheWrite, outputSum int64
 	}
 	keyOf := func(l loaded) usageKey {
 		t := l.r.Totals
-		return usageKey{l.at.Unix(), agCanonical(l.r.Model), t.Input, t.Cached, t.CacheCreation, t.Output + t.Reasoning}
+		return usageKey{agCanonical(l.r.Model), t.Input, t.Cached, t.CacheCreation, t.Output + t.Reasoning}
 	}
-	responseID := func(r AntigravityRecord) string {
-		if r.ResponseID == nil {
-			return ""
-		}
-		return *r.ResponseID
+	type useKey struct {
+		usageKey
+		at int64
 	}
 	counted := map[string]int{}
-	withID := map[usageKey]bool{}
-	owner := map[usageKey]int{}
+	withID := map[usageKey][]loaded{}
+	identified := func(l loaded) bool {
+		return slices.ContainsFunc(withID[keyOf(l)], func(other loaded) bool {
+			sameStep := l.r.StepIndex != nil && other.r.StepIndex != nil && *l.r.StepIndex == *other.r.StepIndex
+			return l.at.Unix() == other.at.Unix() || (sameStep && l.at.Sub(other.at).Abs() <= agClockGap)
+		})
+	}
+	owner := map[useKey]int{}
 	for i, l := range records {
-		id := responseID(l.r)
+		id := l.r.responseID()
 		if id == "" {
-			if j, seen := owner[keyOf(l)]; !seen || earlier(l.r.Session, records[j].r.Session) {
-				owner[keyOf(l)] = i
+			use := useKey{keyOf(l), l.at.Unix()}
+			if j, seen := owner[use]; !seen || earlier(l.r.Session, records[j].r.Session) {
+				owner[use] = i
 			}
 			continue
 		}
-		withID[keyOf(l)] = true
+		withID[keyOf(l)] = append(withID[keyOf(l)], l)
 		j, seen := counted[id]
 		if !seen || earlier(l.r.Session, records[j].r.Session) ||
 			(l.r.Session == records[j].r.Session && l.at.Before(records[j].at)) {
@@ -1676,7 +1710,8 @@ func loadAntigravity(ctx context.Context, db *ledgerDB, loc *time.Location) ([]E
 	out := make([]Entry, 0, len(records))
 	for i, l := range records {
 		r, at := l.r, l.at
-		if id := responseID(r); (id != "" && counted[id] != i) || (id == "" && (withID[keyOf(l)] || owner[keyOf(l)] != i)) {
+		if id := r.responseID(); (id != "" && counted[id] != i) ||
+			(id == "" && (identified(l) || owner[useKey{keyOf(l), at.Unix()}] != i)) {
 			continue
 		}
 		t := r.Totals

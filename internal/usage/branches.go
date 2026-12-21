@@ -71,7 +71,7 @@ func (s *Scanner) reconcileSessionSnapshot(ctx context.Context, env envelope, of
 			}
 			if !baseKnown {
 				id := stableJSONLEventID(sessionID+"\x00gap", 0, base)
-				if err := s.insertSessionEvent(ctx, env, offset, path, home, meta, cursor, result, id,
+				if _, err := s.insertCount(ctx, env, offset, path, home, meta, cursor, result, id,
 					base.Sub(cursor.Cumulative), model.ConfidenceExact); err != nil {
 					return false, err
 				}
@@ -96,7 +96,7 @@ func (s *Scanner) reconcileSessionSnapshot(ctx context.Context, env envelope, of
 	// A new request sent from a state already counted: an undone action
 	// re-sent, or a conversation continued from a restored checkpoint.
 	id := stableJSONLEventID(sessionID+"\x00branch", 0, rawCurrent)
-	if err := s.insertSessionEvent(ctx, env, offset, path, home, meta, cursor, result, id, last, model.ConfidenceExact); err != nil {
+	if _, err := s.insertCount(ctx, env, offset, path, home, meta, cursor, result, id, last, model.ConfidenceExact); err != nil {
 		return false, err
 	}
 	if err := s.Store.RecordSessionPoint(ctx, sessionID, rawCurrent, last); err != nil {
@@ -140,14 +140,13 @@ func (s *Scanner) recordCounted(ctx context.Context, cursor *store.FileCursor, p
 	return s.Store.RecordSessionPoint(ctx, cursor.SessionID, previous, model.TokenUsage{})
 }
 
-func (s *Scanner) insertSessionEvent(ctx context.Context, env envelope, offset int64, path, home string,
+// insertCount books the usage a token count adds, under the event ID given,
+// and leaves the cursor on that event.
+func (s *Scanner) insertCount(ctx context.Context, env envelope, offset int64, path, home string,
 	meta model.SessionInfo, cursor *store.FileCursor, result *fileScanResult,
-	id string, delta model.TokenUsage, confidence string) error {
-	if delta.IsZero() {
-		return nil
-	}
+	id string, delta model.TokenUsage, confidence string) (model.UsageEvent, error) {
 	if !delta.NonNegative() {
-		return &recordError{errors.New("計算出負 Token 增量: " + delta.String())}
+		return model.UsageEvent{}, &recordError{errors.New("計算出負 Token 增量: " + delta.String())}
 	}
 	timestamp, parseErr := parseTimestamp(env.Timestamp)
 	if parseErr == nil {
@@ -156,29 +155,46 @@ func (s *Scanner) insertSessionEvent(ctx context.Context, env envelope, offset i
 		confidence = model.ConfidenceGapFallback
 		if err := s.Store.AddWarning(ctx, "timestamp", path,
 			"offset="+strconv.FormatInt(offset, 10)+": "+parseErr.Error()+"；事件保留為未歸屬時間"); err != nil {
-			return err
+			return model.UsageEvent{}, err
 		}
 		result.Warnings++
 	}
-	event := model.UsageEvent{
-		ID:          id,
-		Timestamp:   timestamp,
-		Segment:     cursor.Segment,
+	event := s.fileEvent(cursor, meta, path, home)
+	event.ID, event.Timestamp, event.Segment = id, timestamp, cursor.Segment
+	event.Usage, event.Confidence = delta, confidence
+	if err := s.insertEvent(ctx, event, path, result); err != nil {
+		return event, err
+	}
+	cursor.LastEventID = event.ID
+	return event, nil
+}
+
+// fileEvent is an event with what the file has told so far about a request:
+// whose it is, its turn, and the model and tier in effect.
+func (s *Scanner) fileEvent(cursor *store.FileCursor, meta model.SessionInfo, path, home string) model.UsageEvent {
+	return model.UsageEvent{
 		ObservedAt:  s.Now(),
-		MachineID:   s.Store.Machine().ID,
-		SessionID:   cursor.SessionID,
+		SessionID:   sessionOf(cursor, meta, path),
 		TurnID:      cursor.TurnID,
-		Model:       firstNonEmpty(cursor.Model, meta.Model),
+		Model:       turnModel(cursor, meta),
 		Source:      firstNonEmpty(cursor.Source, meta.Source, meta.ThreadSource),
 		AgentType:   firstNonEmpty(cursor.AgentType, meta.AgentType, "main"),
 		ProjectPath: firstNonEmpty(cursor.ProjectPath, meta.ProjectPath),
 		ThreadTitle: meta.Title,
-		Usage:       delta,
 		Provenance:  model.ProvenanceSessionJSONL,
-		Confidence:  confidence,
 		CodexHome:   home,
 		ServiceMode: recordMode(cursor),
 	}
+}
+
+// sessionOf is the session a file's usage belongs to; a file that names none
+// is one of its own.
+func sessionOf(cursor *store.FileCursor, meta model.SessionInfo, path string) string {
+	return firstNonEmpty(cursor.SessionID, meta.SessionID, "unknown-"+shortHash(path))
+}
+
+// insertEvent stores an event and counts it as new or as already known.
+func (s *Scanner) insertEvent(ctx context.Context, event model.UsageEvent, path string, result *fileScanResult) error {
 	inserted, err := s.Store.InsertEvent(ctx, event, path)
 	if err != nil {
 		return err
@@ -188,7 +204,6 @@ func (s *Scanner) insertSessionEvent(ctx context.Context, env envelope, offset i
 	} else {
 		result.Duplicates++
 	}
-	cursor.LastEventID = event.ID
 	return nil
 }
 

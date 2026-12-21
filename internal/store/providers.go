@@ -44,8 +44,10 @@ const providerBackfillVersion = "2"
 // a subscription's review agent, whose rate limits name no plan beside the
 // plan's windows, for an API request. Version 3 reads them again as the live
 // scan does: a request record moves the file to its turn, and a token count
-// with no usage names no plan.
-const planBackfillVersion = "3"
+// with no usage names no plan. Version 4 reads them again because a turn's
+// start moves the file to it too: a compaction's token count can follow
+// before the turn's own context.
+const planBackfillVersion = "4"
 
 func migrateProviders(ctx context.Context, tx *sql.Tx) error {
 	if err := execMigration(ctx, tx,

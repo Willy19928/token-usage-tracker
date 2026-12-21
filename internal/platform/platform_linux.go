@@ -7,44 +7,37 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
+	"time"
 )
+
+// systemdUnitPath is where the user unit of the background service is kept.
+func systemdUnitPath() (string, error) {
+	configHome := os.Getenv("XDG_CONFIG_HOME")
+	if configHome == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		configHome = filepath.Join(home, ".config")
+	}
+	return filepath.Join(configHome, "systemd", "user", "token-usage.service"), nil
+}
 
 func InstallService(executable, stateDir string) (ServiceResult, error) {
 	if strings.ContainsAny(executable+stateDir, "\x00\r\n") {
 		return ServiceResult{}, fmt.Errorf("服務路徑包含不安全的控制字元")
 	}
-	home, err := os.UserHomeDir()
+	unitPath, err := systemdUnitPath()
 	if err != nil {
 		return ServiceResult{}, err
 	}
-	configHome := os.Getenv("XDG_CONFIG_HOME")
-	if configHome == "" {
-		configHome = filepath.Join(home, ".config")
-	}
-	unitDir := filepath.Join(configHome, "systemd", "user")
-	if err := os.MkdirAll(unitDir, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(unitPath), 0o700); err != nil {
 		return ServiceResult{}, err
 	}
-	unitPath := filepath.Join(unitDir, "token-usage.service")
-	unit := `[Unit]
-Description=Token Usage local analytics service
-After=default.target
-
-[Service]
-Type=simple
-Environment=` + systemdQuote("TOKEN_USAGE_HOME="+stateDir) + `
-ExecStart=` + systemdQuote(executable) + ` daemon
-Restart=on-failure
-RestartSec=5
-NoNewPrivileges=true
-PrivateTmp=true
-
-[Install]
-WantedBy=default.target
-`
-	if err := os.WriteFile(unitPath, []byte(unit), 0o600); err != nil {
+	if err := os.WriteFile(unitPath, []byte(systemdUnit(executable, stateDir, serviceEnvironment())), 0o600); err != nil {
 		return ServiceResult{}, err
 	}
 	if _, err := exec.LookPath("systemctl"); err != nil {
@@ -95,27 +88,63 @@ func UninstallService(_ string, stateDir string) error {
 	if _, err := exec.LookPath("systemctl"); err == nil {
 		_, _ = exec.Command("systemctl", "--user", "disable", "--now", "token-usage.service").CombinedOutput()
 	}
-	home, _ := os.UserHomeDir()
-	configHome := os.Getenv("XDG_CONFIG_HOME")
-	if configHome == "" {
-		configHome = filepath.Join(home, ".config")
+	if unitPath, err := systemdUnitPath(); err == nil {
+		_ = os.Remove(unitPath)
 	}
-	_ = os.Remove(filepath.Join(configHome, "systemd", "user", "token-usage.service"))
 	if _, err := exec.LookPath("systemctl"); err == nil {
 		_, _ = exec.Command("systemctl", "--user", "daemon-reload").CombinedOutput()
 	}
-	if pid, err := ReadPID(stateDir); err == nil && pid != os.Getpid() {
-		executable, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
-		if filepath.Base(executable) == "token-usage" {
-			process, findErr := os.FindProcess(pid)
-			if findErr != nil {
-				return findErr
-			}
-			_ = process.Signal(syscall.SIGTERM)
+	pid, _ := ReadPID(stateDir)
+	if running, live := runningExecutable(pid); live && filepath.Base(running) == "token-usage" {
+		if err := stopProcess(pid, running); err != nil {
+			return err
 		}
 	}
 	_ = os.Remove(filepath.Join(stateDir, "token-usage.pid"))
 	return nil
+}
+
+// runningExecutable is the file process pid runs; live is false when there is
+// no such process. Linux marks a file replaced or removed since as deleted.
+func runningExecutable(pid int) (path string, live bool) {
+	if pid <= 0 {
+		return "", false
+	}
+	path, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+	return strings.TrimSuffix(path, " (deleted)"), err == nil
+}
+
+// runs reports whether running, a process's file, is the one executable
+// names, which may be a symbolic link.
+func runs(running, executable string) bool {
+	resolved, _ := filepath.EvalSymlinks(executable)
+	return running == executable || running == resolved
+}
+
+// ProcessRunsExecutable reports whether process pid is alive and runs one of
+// the given executables.
+func ProcessRunsExecutable(pid int, executables ...string) bool {
+	running, live := runningExecutable(pid)
+	return live && slices.ContainsFunc(executables, func(executable string) bool { return runs(running, executable) })
+}
+
+// stopProcess asks process pid, which runs executable, to end and waits until
+// it has. A PID that runs something else by then was given to a new process.
+func stopProcess(pid int, executable string) error {
+	if pid == os.Getpid() {
+		return nil
+	}
+	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil && err != syscall.ESRCH {
+		return err
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if running, live := runningExecutable(pid); !live || running != executable {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("服務沒有停止，已取消操作")
 }
 
 func StartDetached(executable string, args ...string) error {
@@ -169,15 +198,11 @@ func RemoveInstalledExecutable(executable, stateDir string, purge bool) error {
 // ServiceExecutable returns the executable the systemd user unit starts as
 // the background service for stateDir.
 func ServiceExecutable(stateDir string) (string, bool) {
-	home, err := os.UserHomeDir()
+	unitPath, err := systemdUnitPath()
 	if err != nil {
 		return "", false
 	}
-	configHome := os.Getenv("XDG_CONFIG_HOME")
-	if configHome == "" {
-		configHome = filepath.Join(home, ".config")
-	}
-	data, err := os.ReadFile(filepath.Join(configHome, "systemd", "user", "token-usage.service"))
+	data, err := os.ReadFile(unitPath)
 	if err != nil {
 		return "", false
 	}

@@ -50,7 +50,7 @@ func TestCodexZeroPercentOfCountingWindowNamesItsAccount(t *testing.T) {
 	if err := collector.Collect(ctx); err != nil {
 		t.Fatal(err)
 	}
-	windows, err := st.Windows(ctx, Codex, 10)
+	windows, err := st.Windows(ctx, Codex)
 	if err != nil || len(windows) != 1 {
 		t.Fatalf("windows = %+v %v", windows, err)
 	}
@@ -72,7 +72,7 @@ func TestCodexZeroPercentOfCountingWindowNamesItsAccount(t *testing.T) {
 	if err := collector.Collect(ctx); err != nil {
 		t.Fatal(err)
 	}
-	windows, err = st.Windows(ctx, Codex, 10)
+	windows, err = st.Windows(ctx, Codex)
 	if err != nil || len(windows) != 1 || windows[0].Account == history {
 		t.Fatalf("windows after adoption = %+v %v", windows, err)
 	}
@@ -80,6 +80,8 @@ func TestCodexZeroPercentOfCountingWindowNamesItsAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The account's next use, days later, carries the last time on to the end.
+	want = fmt.Sprint([]TimeRange{{Since: used, Until: first.Add(time.Hour)}})
 	if fmt.Sprint(timeRanges(ranges)) != want {
 		t.Fatalf("adopted ranges = %v, want %v", ranges, want)
 	}
@@ -118,7 +120,7 @@ func TestCodexCountingMinutesAreBackfilledOnce(t *testing.T) {
 	// The state an earlier version leaves, after a hand edit of the account.
 	used := first
 	for _, stmt := range []string{
-		`DELETE FROM meta WHERE key='codex_counting_backfilled'`,
+		`DELETE FROM meta WHERE key='codex_usage_accounts_rebuilt'`,
 		`UPDATE windows SET account='edited'`,
 		`UPDATE codex_usage_accounts SET account='edited'`,
 	} {
@@ -137,7 +139,7 @@ func TestCodexCountingMinutesAreBackfilledOnce(t *testing.T) {
 	if err != nil || fmt.Sprint(timeRanges(ranges)) != want {
 		t.Fatalf("ranges = %v %v, want %v", ranges, err, want)
 	}
-	windows, err := st.Windows(ctx, Codex, 10)
+	windows, err := st.Windows(ctx, Codex)
 	if err != nil || len(windows) != 1 || windows[0].Account != "edited" {
 		t.Fatalf("windows = %+v %v", windows, err)
 	}

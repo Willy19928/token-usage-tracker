@@ -11,7 +11,7 @@ type boundedCacheEntry[K comparable, V any] struct {
 
 // boundedCache is a small in-memory LRU used only for derived API responses.
 // The SQLite database remains the source of truth and every data revision is
-// part of the caller's key, so eviction never changes accounting semantics.
+// part of the caller's key or value, so eviction never changes accounting semantics.
 type boundedCache[K comparable, V any] struct {
 	mu      sync.Mutex
 	limit   int

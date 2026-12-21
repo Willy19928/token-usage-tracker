@@ -124,7 +124,7 @@ const state = {
   hourlyPointDate: "",
   pulsePoints: [],
   pulseDate: "",
-  monthCursor: new Date(new Date().getFullYear(), new Date().getMonth(), 1),
+  monthCursor: null,
   selectedDate: "",
   monthReport: null,
   dailyInitialSelection: true,
@@ -186,6 +186,17 @@ const measuredMinute = (date) => {
   }).formatToParts(date).map((part) => [part.type, part.value]));
   return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
 };
+// When a calendar day starts in the measurement time zone, whichever offset
+// is in effect then and even when clocks skip its midnight.
+function measuredDayStart(key) {
+  const midnight = Date.parse(`${key}T00:00:00Z`);
+  const offsetAt = (time) => Date.parse(`${measuredMinute(new Date(time))}:00Z`) - time;
+  const starts = [midnight - 86400_000, midnight + 86400_000].map((near) => midnight - offsetAt(near));
+  return new Date(Math.min(...starts.filter((start) => measuredDateKey(new Date(start)) === key)));
+}
+const monthStart = (date) => new Date(date.getFullYear(), date.getMonth(), 1);
+const currentMonth = () => monthStart(dateFromKey(todayKey()));
+state.monthCursor = currentMonth();
 const emptyUsage = () => ({ input: 0, cached_input: 0, cache_write_input: 0, output: 0, reasoning_output: 0, total: 0 });
 const usageTotal = (usage = {}) => Number(usage.total || (Number(usage.input || 0) + Number(usage.output || 0)) || 0);
 
@@ -204,11 +215,10 @@ function normalizeHourlyDate(value, now = new Date()) {
 
 function hourlyWindow(selectedDate = state.hourlyDate, now = new Date()) {
   const date = normalizeHourlyDate(selectedDate, now);
-  const chartStart = dateFromKey(date);
-  const dayEnd = addDays(chartStart, 1);
-  const currentHour = new Date(now);
-  currentHour.setMinutes(0, 0, 0);
-  const chartEnd = date === dateKey(now) && currentHour < dayEnd ? currentHour : dayEnd;
+  const chartStart = measuredDayStart(date);
+  const chartEnd = date === measuredDateKey(now)
+    ? new Date(latestCompleteHour(now).getTime() + 3600_000)
+    : measuredDayStart(dateKey(addDays(date, 1)));
   return {
     date,
     chartStart,
@@ -465,13 +475,7 @@ function reasonText(kind, detail) {
 }
 
 function reasonSummary(estimate = {}) {
-  const reasons = estimate.reasons || [];
-  if (!reasons.length) return "";
-  return [...new Set(reasons.map((reason) => {
-    const key = `reason.${reason.kind}`;
-    const translated = t(key);
-    return translated === key ? reason.kind : translated;
-  }))].join(i18n.getLocale() === "en" ? ", " : "、");
+  return [...new Set((estimate.reasons || []).map((reason) => reasonText(reason.kind)))].join(i18n.getLocale() === "en" ? ", " : "、");
 }
 
 function toast(message, isError = false) {
@@ -494,7 +498,10 @@ async function loadStatus() {
   const payload = await api("/api/v1/status");
   state.status = payload;
   const status = payload.status || {};
-  if (status.accounting_timezone) measurementTimezone = status.accounting_timezone;
+  if (status.accounting_timezone && status.accounting_timezone !== measurementTimezone) {
+    measurementTimezone = status.accounting_timezone;
+    if (state.dailyInitialSelection) state.monthCursor = currentMonth();
+  }
   syncCustomRangeControls();
   $("#measurementTimezone").textContent = t("time.measurement", {zone:measurementTimezone});
   const revision = status.data_revision == null ? null : String(status.data_revision);
@@ -595,7 +602,7 @@ function resetDataSelections() {
   const parsed = dateFromKey(filteredDate);
   if (filteredDate && !Number.isNaN(parsed.getTime()) && dateKey(parsed) === filteredDate) {
     state.hourlyDate = filteredDate;
-    state.monthCursor = new Date(parsed.getFullYear(), parsed.getMonth(), 1);
+    state.monthCursor = monthStart(parsed);
     state.selectedDate = filteredDate;
     state.dailyInitialSelection = false;
     return;
@@ -1138,19 +1145,17 @@ async function loadDaily({ preserve = false } = {}) {
   try {
     const report = await api(apiURL("/api/v1/cost-estimate", { ...bounds, bucket: "day" }));
     if (serial !== state.requestSerial.daily) return;
-    const nonzero = (report.points || []).filter((point) => usageTotal(point.usage) > 0);
-    if (state.dailyInitialSelection && !nonzero.some((point) => point.date === todayKey()) && !nonzero.length) {
+    if (state.dailyInitialSelection && !(report.points || []).some((point) => usageTotal(point.usage) > 0)) {
       // Finding the latest active day only needs the lightweight token series;
       // an all-history cost estimate would unnecessarily price every event.
       const history = await api(apiURL("/api/v1/timeseries", { bucket: "day" }));
       if (serial !== state.requestSerial.daily) return;
       const latestPoint = [...(history.points || [])].reverse().find((point) => usageTotal(point.usage) > 0);
-      const latest = latestPoint ? { date: latestPoint.date || dateKey(new Date(latestPoint.time)) } : null;
+      const latest = latestPoint && (latestPoint.date || dateKey(new Date(latestPoint.time)));
       state.dailyInitialSelection = false;
-      if (latest && !latest.date.startsWith(bounds.since.slice(0, 7))) {
-        const latestDate = dateFromKey(latest.date);
-        state.monthCursor = new Date(latestDate.getFullYear(), latestDate.getMonth(), 1);
-        state.selectedDate = latest.date;
+      if (latest && !latest.startsWith(bounds.since.slice(0, 7))) {
+        state.monthCursor = monthStart(dateFromKey(latest));
+        state.selectedDate = latest;
         await loadDaily();
         return;
       }
@@ -1187,8 +1192,7 @@ function syncDailyNavigator() {
   picker.value = state.selectedDate || fallback;
   picker.max = todayKey();
   syncDatePickerDisplay("dailyDate", picker.value);
-  const currentMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
-  $("#nextMonth").disabled = state.monthCursor >= currentMonth;
+  $("#nextMonth").disabled = state.monthCursor >= currentMonth();
   $("#currentDay").disabled = state.selectedDate === todayKey();
 }
 
@@ -1224,7 +1228,7 @@ function navigateDailyDate(value) {
     syncDailyNavigator();
     return;
   }
-  state.monthCursor = new Date(parsed.getFullYear(), parsed.getMonth(), 1);
+  state.monthCursor = monthStart(parsed);
   state.selectedDate = value;
   loadDaily();
 }
@@ -2044,18 +2048,18 @@ const LIMIT_RESET_TOLERANCE_MS = 2 * 60_000;
 // where the next window began when an early reset started that one sooner.
 function limitSegments(series, until) {
   const segments = [];
-  for (const point of series.points || []) {
-    // A reading with no reset time runs until the chart's end.
+  let last;
+  for (const point of [...(series.points || [])].sort((a, b) => new Date(a.t) - new Date(b.t))) {
+    // A reading with no reset time goes on from one like it just before, and
+    // runs until the chart's end.
     const resets = validTime(point.resets_at) ? new Date(point.resets_at).getTime() : Infinity;
-    let segment = segments.find((item) => item.resets === resets || Math.abs(item.resets - resets) <= LIMIT_RESET_TOLERANCE_MS);
-    if (!segment) segments.push(segment = { resets, points: [] });
+    let segment = resets === Infinity
+      ? last?.resets === Infinity && last
+      : segments.find((item) => Math.abs(item.resets - resets) <= LIMIT_RESET_TOLERANCE_MS);
+    if (!segment) segments.push(segment = { resets, first: new Date(point.t).getTime(), points: [] });
     segment.points.push(point);
+    last = segment;
   }
-  for (const segment of segments) {
-    segment.points.sort((a, b) => new Date(a.t) - new Date(b.t));
-    segment.first = new Date(segment.points[0].t).getTime();
-  }
-  segments.sort((a, b) => a.first - b.first);
   return segments.map((segment, index) => {
     const next = segments[index + 1];
     let end = Math.min(segment.resets, until);
@@ -2257,7 +2261,7 @@ async function loadLimitsOverview({ preserve = false } = {}) {
       api(state.limitsDays === "custom" && state.limitsCustom
         ? `/api/v1/limits/series?since=${encodeURIComponent(state.limitsCustom.since)}&until=${encodeURIComponent(state.limitsCustom.until)}`
         : `/api/v1/limits/series?days=${state.limitsDays}`),
-      ...LIMIT_PROVIDERS.map((provider) => api(`/api/v1/limits?provider=${provider}`))
+      ...LIMIT_PROVIDERS.map((provider) => api(`/api/v1/limits?provider=${provider}&current_only=1`))
     ]);
     if (serial !== state.requestSerial.limits) return;
     const payloads = Object.fromEntries(LIMIT_PROVIDERS.map((provider, index) => [provider, list[index]]));

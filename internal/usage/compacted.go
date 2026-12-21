@@ -299,9 +299,9 @@ func (s *Scanner) processCompacted(ctx context.Context, env envelope, path, home
 	}
 	// The record belongs to the turn it names, but the file's turn and token
 	// counter stay where they are: the first token count may still follow.
-	turn := cursor.TurnID
+	turn, contextTurn := cursor.TurnID, cursor.ContextTurn
 	err = s.processResponse(ctx, envelope{Timestamp: env.Timestamp, Type: "token_usage_record", Payload: raw}, path, home, meta, cursor, result)
-	cursor.TurnID = turn
+	cursor.TurnID, cursor.ContextTurn = turn, contextTurn
 	return err
 }
 
@@ -333,16 +333,7 @@ func (s *Scanner) bookTrimmedWindow(ctx context.Context, first model.UsageEvent,
 	event.TurnID = ""
 	event.Usage = gap
 	event.Confidence = model.ConfidenceGapFallback
-	inserted, err := s.Store.InsertEvent(ctx, event, path)
-	if err != nil {
-		return err
-	}
-	if inserted {
-		result.EventsInserted++
-	} else {
-		result.Duplicates++
-	}
-	return nil
+	return s.insertEvent(ctx, event, path, result)
 }
 
 // recordTime is when a record happened. A rewritten rollout repeats the

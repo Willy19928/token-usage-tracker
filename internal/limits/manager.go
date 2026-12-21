@@ -57,11 +57,14 @@ func (m *Manager) init() {
 	}
 }
 
+// claudeInterval is the time between two readings of Claude's limits.
+const claudeInterval = 5 * time.Minute
+
 // Run collects until ctx ends: Codex every minute, Antigravity every two
 // minutes and Claude every five minutes.
 func (m *Manager) Run(ctx context.Context) {
 	m.init()
-	schedules := map[string]time.Duration{Codex: time.Minute, Antigravity: 2 * time.Minute, Claude: 5 * time.Minute}
+	schedules := map[string]time.Duration{Codex: time.Minute, Antigravity: 2 * time.Minute, Claude: claudeInterval}
 	var wg sync.WaitGroup
 	wakes := map[string]chan struct{}{}
 	for provider := range schedules {

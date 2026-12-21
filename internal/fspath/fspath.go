@@ -1,4 +1,5 @@
-// Package fspath compares local paths and names SQLite files as URIs.
+// Package fspath compares local paths, names SQLite files as URIs and
+// replaces files, the same way on every platform.
 package fspath
 
 import (

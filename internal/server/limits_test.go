@@ -633,25 +633,41 @@ func TestClaudeLimitWindowsSplitByAccount(t *testing.T) {
 
 func TestLimitUsageStartsBeforeTheReportedStart(t *testing.T) {
 	start := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
-	window := func(provider string, endedAt time.Time, resets time.Time) limits.Window {
-		return limits.Window{Provider: provider, Account: "a", Key: "k", WindowMinutes: 300, ResetsAt: resets, EndedAt: endedAt}
+	window := func(provider string, starts, ended, grew time.Time) limits.Window {
+		return limits.Window{Provider: provider, Account: "a", Key: "k", WindowMinutes: 300, ResetsAt: starts.Add(5 * time.Hour), EndedAt: ended, GrewAt: grew}
 	}
+	never := time.Time{}
 	for _, tc := range []struct {
-		name     string
-		provider string
-		previous limits.Window
-		early    bool
-		want     time.Time
+		name         string
+		provider     string
+		previous     limits.Window
+		since, until time.Time // of the window, and of the previous one
 	}{
-		{"after a pause", limits.Antigravity, window(limits.Antigravity, time.Time{}, start.Add(-time.Hour)), false, start.Add(-windowLead)},
-		{"right after the previous window", limits.Codex, window(limits.Codex, time.Time{}, start.Add(-30*time.Second)), false, start.Add(-30 * time.Second)},
-		{"straight on from the previous window", limits.Codex, window(limits.Codex, start, start.Add(time.Hour)), false, start},
-		{"at an early reset", limits.Antigravity, window(limits.Antigravity, time.Time{}, start.Add(-time.Hour)), true, start},
-		{"claude", limits.Claude, window(limits.Claude, time.Time{}, start.Add(-time.Hour)), false, start},
+		{"after a pause", limits.Antigravity, window(limits.Antigravity, start.Add(-6*time.Hour), never, start.Add(-3*time.Hour)),
+			start.Add(-windowLead), start.Add(-time.Hour)},
+		{"right after the previous window", limits.Codex, window(limits.Codex, start.Add(-5*time.Hour-30*time.Second), never, start.Add(-time.Hour)),
+			start.Add(-30 * time.Second), start.Add(-30 * time.Second)},
+		{"a previous window reported to end seconds later", limits.Codex, window(limits.Codex, start.Add(-5*time.Hour+3*time.Second), never, start.Add(-time.Hour)),
+			start, start},
+		{"after an early reset", limits.Codex, window(limits.Codex, start.Add(-4*time.Hour), start, start.Add(-time.Hour)),
+			start.Add(-windowLead), start.Add(-windowLead)},
+		{"after an early reset right after a request", limits.Codex, window(limits.Codex, start.Add(-4*time.Hour), start, start.Add(-10*time.Second)),
+			start.Add(-9 * time.Second), start.Add(-9 * time.Second)},
+		{"within another window", limits.Codex, window(limits.Codex, start.Add(-4*time.Hour), never, start.Add(time.Minute)),
+			start, start.Add(time.Hour)},
+		{"claude", limits.Claude, window(limits.Claude, start.Add(-6*time.Hour), never, start.Add(-3*time.Hour)), start, start.Add(-time.Hour)},
 	} {
-		ix := indexWindows([]limits.Window{tc.previous})
-		if got := ix.usageStart(tc.provider, "a", []string{"k"}, start, tc.early); !got.Equal(tc.want) {
-			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		next := window(tc.provider, start, never, start.Add(time.Hour))
+		ix := indexWindows([]limits.Window{next, tc.previous})
+		if list := ix["a\x00k"]; !list[0].since.Equal(tc.since) || !list[1].until.Equal(tc.until) {
+			t.Errorf("%s: since %v and the previous window until %v, want %v and %v", tc.name, list[0].since, list[1].until, tc.since, tc.until)
+		}
+		// The page's own reading of the running window can round its reset
+		// seconds apart: that is not a window before it.
+		current := next
+		current.ResetsAt = next.ResetsAt.Add(3 * time.Second)
+		if since := ix.usageSince(current); since.Before(tc.since) || since.After(tc.since.Add(3*time.Second)) {
+			t.Errorf("%s: the running window counts from %v, want %v", tc.name, since, tc.since)
 		}
 	}
 }
@@ -661,10 +677,10 @@ func TestGeminiFamilyEndsWhenTheSharedBucketsTakeItBack(t *testing.T) {
 	retired := t0.Add(72 * time.Hour)
 	regroup := retired.Add(-7 * time.Minute)
 	family := limits.Window{Provider: limits.Antigravity, Account: "a", Key: "gemini-argon-wtu-weekly", WindowMinutes: 10080,
-		ResetsAt: t0.Add(7 * 24 * time.Hour), FirstSeen: t0, LastSeen: retired, EndedAt: retired}
+		ResetsAt: t0.Add(7 * 24 * time.Hour), FirstSeen: t0, LastSeen: retired, EndedAt: retired, GrewAt: regroup.Add(-time.Hour)}
 	shared := func(start, firstSeen time.Time) limits.Window {
 		return limits.Window{Provider: limits.Antigravity, Account: "a", Key: "gemini-5h", WindowMinutes: 300,
-			ResetsAt: start.Add(5 * time.Hour), FirstSeen: firstSeen, LastSeen: firstSeen}
+			ResetsAt: start.Add(5 * time.Hour), FirstSeen: firstSeen, LastSeen: firstSeen, GrewAt: firstSeen}
 	}
 	// A 5-hour window that began while the family had its own bucket, one
 	// read before the family's last reading, and the window the regroup
@@ -673,7 +689,7 @@ func TestGeminiFamilyEndsWhenTheSharedBucketsTakeItBack(t *testing.T) {
 	before := shared(t0.Add(-time.Hour), t0.Add(-time.Hour))
 	taken := shared(regroup, retired.Add(2*time.Minute))
 	spans := indexWindows([]limits.Window{family, ordinary, before, taken}).geminiFamilySpans()["a"]
-	if len(spans) != 1 || !spans[0].start.Equal(t0) || !spans[0].end.Equal(regroup.Add(-windowLead)) {
+	if len(spans) != 1 || !spans[0].start.Equal(t0.Add(-windowLead)) || !spans[0].end.Equal(regroup.Add(-windowLead)) {
 		t.Fatalf("spans = %+v", spans)
 	}
 	// Without the regroup's window the family ends when it was last read.

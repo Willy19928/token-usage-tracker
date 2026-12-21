@@ -36,7 +36,7 @@ import (
 )
 
 var (
-	Version   = "1.1.24"
+	Version   = "1.1.25"
 	Commit    = "dev"
 	BuildDate = "unknown"
 )
@@ -394,13 +394,21 @@ func (c CLI) serve(args []string, daemon bool) (err error) {
 		return err
 	}
 	defer state.Close()
-	if daemon && healthOK(state.server.URL()) {
-		return nil
+	if healthOK(state.server.URL()) {
+		if daemon {
+			return nil
+		}
+		return fmt.Errorf(c.tr("serve.already"), state.server.URL())
 	}
+	listener, err := state.server.Listen()
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
 	if daemon {
 		if self, selfErr := os.Executable(); selfErr == nil {
-			if syncErr := platform.SyncUninstallEntry(self, state.paths.StateDir, Version); syncErr != nil {
-				log.Printf("installed apps entry: %v", syncErr)
+			if syncErr := platform.SyncInstallation(self, state.paths.StateDir, Version); syncErr != nil {
+				log.Printf("sync installation: %v", syncErr)
 			}
 		}
 	}
@@ -433,7 +441,7 @@ func (c CLI) serve(args []string, daemon bool) (err error) {
 	if !daemon {
 		fmt.Fprintf(c.Stdout, c.tr("serve.running"), state.server.URL())
 	}
-	return state.server.Run(ctx)
+	return state.server.Run(ctx, listener)
 }
 
 func backgroundScan(ctx context.Context, state *runtimeState, fallbackInterval time.Duration) {
@@ -698,9 +706,6 @@ func (c CLI) scan(args []string) error {
 	fmt.Fprintf(c.Stdout, c.tr("scan.complete"),
 		result.Homes, result.Files, result.EventsInserted, result.Duplicates,
 		result.Warnings, float64(result.ElapsedMillis)/1000)
-	if result.Unattributed > 0 {
-		fmt.Fprintf(c.Stdout, c.tr("scan.unattributed"), result.Unattributed)
-	}
 	return nil
 }
 
@@ -723,7 +728,7 @@ func (c CLI) summary(args []string) error {
 	defer state.Close()
 	filter := model.Filter{}
 	if *since != "all" {
-		filter.Since, err = usageServer.ParseSinceInLocation(*since, state.store.Location())
+		filter.Since, err = usageServer.ParseSince(*since, state.store.Location())
 		if err != nil {
 			return err
 		}
@@ -737,13 +742,12 @@ func (c CLI) summary(args []string) error {
 	}
 	if *asCSV {
 		writer := csv.NewWriter(c.Stdout)
-		_ = writer.Write([]string{"machine_id", "machine_label", "since", "input", "cached_input", "cache_write_input", "output", "reasoning_output", "attributed_total", "unattributed_total", "grand_total", "events", "sessions"})
+		_ = writer.Write([]string{"machine_id", "machine_label", "since", "input", "cached_input", "cache_write_input", "output", "reasoning_output", "grand_total", "events", "sessions"})
 		machine := state.store.Machine()
 		_ = writer.Write([]string{
 			machine.ID, usageServer.CSVText(machine.Label), *since, strconv.FormatInt(value.Usage.Input, 10), strconv.FormatInt(value.Usage.CachedInput, 10),
 			strconv.FormatInt(value.Usage.CacheWriteInput, 10), strconv.FormatInt(value.Usage.Output, 10),
-			strconv.FormatInt(value.Usage.ReasoningOutput, 10), strconv.FormatInt(value.Usage.Total, 10),
-			strconv.FormatInt(value.Unattributed.Total, 10), strconv.FormatInt(value.GrandTotal, 10),
+			strconv.FormatInt(value.Usage.ReasoningOutput, 10), strconv.FormatInt(value.GrandTotal, 10),
 			strconv.FormatInt(value.EventCount, 10), strconv.FormatInt(value.SessionCount, 10),
 		})
 		writer.Flush()
@@ -757,9 +761,6 @@ func (c CLI) summary(args []string) error {
 	fmt.Fprintf(c.Stdout, "Output            %s\n", comma(value.Usage.Output))
 	fmt.Fprintf(c.Stdout, c.tr("summary.reasoning"), comma(value.Usage.ReasoningOutput))
 	fmt.Fprintf(c.Stdout, "Events / Sessions %d / %d\n", value.EventCount, value.SessionCount)
-	if value.Unattributed.Total > 0 {
-		fmt.Fprintf(c.Stdout, c.tr("summary.unattributed"), comma(value.Unattributed.Total))
-	}
 	return nil
 }
 
@@ -1089,44 +1090,7 @@ func copyExecutable(source, destination string) error {
 		return err
 	}
 	defer input.Close()
-	if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
-		return err
-	}
-	temp, err := os.CreateTemp(filepath.Dir(destination), ".token-usage-*")
-	if err != nil {
-		return err
-	}
-	tempName := temp.Name()
-	defer os.Remove(tempName)
-	if _, err := io.Copy(temp, input); err != nil {
-		temp.Close()
-		return err
-	}
-	if err := temp.Chmod(0o755); err != nil {
-		temp.Close()
-		return err
-	}
-	if err := temp.Sync(); err != nil {
-		temp.Close()
-		return err
-	}
-	if err := temp.Close(); err != nil {
-		return err
-	}
-	if runtime.GOOS == "windows" {
-		deadline := time.Now().Add(3 * time.Second)
-		for {
-			removeErr := os.Remove(destination)
-			if removeErr == nil || errors.Is(removeErr, os.ErrNotExist) {
-				break
-			}
-			if time.Now().After(deadline) {
-				return removeErr
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-	}
-	return os.Rename(tempName, destination)
+	return fspath.WriteFrom(destination, input, 0o755)
 }
 
 func writePrettyJSON(w io.Writer, value any) error {

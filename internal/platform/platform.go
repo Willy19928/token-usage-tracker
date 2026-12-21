@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"tokenusage/internal/fspath"
 )
 
 type ServiceResult struct {
@@ -13,6 +15,29 @@ type ServiceResult struct {
 	Detail  string
 }
 
+// serviceSettings are the documented settings a background service needs from
+// the shell that installs it. TOKEN_USAGE_HOME is written by every launcher.
+var serviceSettings = []string{
+	"CODEX_HOME", "TOKEN_USAGE_TIMEZONE", "TZ",
+	"CLAUDE_CONFIG_DIR", "CLAUDE_TRACKER_DATA",
+	"ANTIGRAVITY_TRACKER_HOME", "ANTIGRAVITY_TRACKER_DATA",
+	"LIMITS_TRACKER_DATA",
+}
+
+// serviceEnvironment lists the settings of the installing shell that the
+// background service, started without that shell, still needs.
+func serviceEnvironment() []string {
+	var out []string
+	for _, name := range serviceSettings {
+		if value := os.Getenv(name); value != "" && !strings.ContainsAny(value, "\x00\r\n") {
+			out = append(out, name+"="+value)
+		}
+	}
+	return out
+}
+
+// WritePID records this process as the service of stateDir. The function it
+// returns withdraws that, unless a later service has taken its place.
 func WritePID(stateDir string) (func(), error) {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, err
@@ -21,7 +46,11 @@ func WritePID(stateDir string) (func(), error) {
 	if err := os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
 		return nil, err
 	}
-	return func() { _ = os.Remove(path) }, nil
+	return func() {
+		if pid, err := readPIDFile(path); err == nil && pid == os.Getpid() {
+			_ = os.Remove(path)
+		}
+	}, nil
 }
 
 func ReadPID(stateDir string) (int, error) {
@@ -46,11 +75,11 @@ func ValidatePurgeStateDir(stateDir string) error {
 		return err
 	}
 	clean := filepath.Clean(absolute)
-	root := filepath.Clean(filepath.VolumeName(clean) + string(os.PathSeparator))
-	if samePlatformPath(clean, root) {
+	root := filepath.VolumeName(clean) + string(os.PathSeparator)
+	if fspath.Same(clean, root) {
 		return fmt.Errorf("拒絕 purge：服務資料夾不能是檔案系統根目錄")
 	}
-	if home, homeErr := os.UserHomeDir(); homeErr == nil && samePlatformPath(clean, filepath.Clean(home)) {
+	if home, homeErr := os.UserHomeDir(); homeErr == nil && fspath.Same(clean, home) {
 		return fmt.Errorf("拒絕 purge：服務資料夾不能是使用者主目錄")
 	}
 	data, err := os.ReadFile(filepath.Join(absolute, ".token-usage-state"))
@@ -61,11 +90,4 @@ func ValidatePurgeStateDir(stateDir string) error {
 		return fmt.Errorf("拒絕 purge：%s 狀態標記無效", absolute)
 	}
 	return nil
-}
-
-func samePlatformPath(a, b string) bool {
-	if os.PathSeparator == '\\' {
-		return strings.EqualFold(a, b)
-	}
-	return a == b
 }

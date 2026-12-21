@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"tokenusage/internal/fspath"
 )
 
 // Claude Code's own OAuth settings; the token is refreshed exactly the way
@@ -301,7 +303,7 @@ func (c *ClaudeCollector) readAccount(ctx context.Context, token string) (string
 	if !ok {
 		return "", fmt.Errorf("claude profile: %w", err)
 	}
-	c.account = local
+	c.account, c.profileFor = local, ""
 	return token, nil
 }
 
@@ -384,7 +386,7 @@ func (c *ClaudeCollector) accessToken(ctx context.Context, rejected string) (str
 	if err != nil {
 		return "", err
 	}
-	if onDisk != refresh {
+	if current, _ := oauth["refreshToken"].(string); current != refresh {
 		access, _ := oauth["accessToken"].(string)
 		if access == "" {
 			return "", ErrClaudeSignedOut
@@ -395,7 +397,7 @@ func (c *ClaudeCollector) accessToken(ctx context.Context, rejected string) (str
 		oauth[key] = value
 	}
 	file["claudeAiOauth"] = oauth
-	if err := saveClaudeLogin(path, file, &claudePending{Replaces: onDisk, OAuth: owned}); err != nil {
+	if _, err := saveClaudeLogin(path, file, &claudePending{Replaces: onDisk, OAuth: owned}); err != nil {
 		return "", err
 	}
 	return refreshed.AccessToken, nil
@@ -448,7 +450,8 @@ func claudePendingPath(path string) string {
 
 // loadClaudeLogin reads the credentials with any pending refreshed login
 // applied, saving it now when the file can be written. onDisk is the refresh
-// token the file itself holds.
+// token the file itself holds, which is older than the login's while the
+// pending one still waits.
 func loadClaudeLogin(path string) (file, oauth map[string]any, onDisk string, err error) {
 	file, oauth, err = readClaudeCredentials(path)
 	if err != nil {
@@ -473,40 +476,49 @@ func loadClaudeLogin(path string) (file, oauth map[string]any, onDisk string, er
 		oauth[key] = value
 	}
 	file["claudeAiOauth"] = oauth
-	return file, oauth, onDisk, saveClaudeLogin(path, file, nil)
+	saved, err := saveClaudeLogin(path, file, nil)
+	if saved {
+		onDisk, _ = oauth["refreshToken"].(string)
+	}
+	return file, oauth, onDisk, err
 }
 
 // saveClaudeLogin writes the credentials file. When it cannot be replaced,
 // pending (the refreshed login, when this save is a refresh) is kept beside it
 // first and the file is then overwritten in place; when that fails too, the
 // pending login is saved on a later pass. Either way the new login is on disk
-// before this returns without an error.
-func saveClaudeLogin(path string, file map[string]any, pending *claudePending) error {
+// before this returns without an error; saved says whether it is in the
+// credentials file itself.
+func saveClaudeLogin(path string, file map[string]any, pending *claudePending) (saved bool, err error) {
 	data, err := json.Marshal(file)
 	if err != nil {
-		return err
+		return false, err
 	}
 	pendingPath := claudePendingPath(path)
-	replaceErr := writeFileAtomic(path, data)
+	mode := os.FileMode(0o600)
+	if info, err := os.Stat(path); err == nil {
+		mode = info.Mode().Perm()
+	}
+	replaceErr := replaceFile(path, data, mode)
 	if replaceErr == nil {
 		os.Remove(pendingPath)
-		return nil
+		return true, nil
 	}
 	if pending != nil {
-		saved, err := json.Marshal(pending)
+		kept, err := json.Marshal(pending)
 		if err == nil {
-			err = writeFileAtomic(pendingPath, saved)
+			err = replaceFile(pendingPath, kept, 0o600)
 		}
 		if err != nil {
-			return fmt.Errorf("save refreshed claude login: %v; keep it aside: %w", replaceErr, err)
+			return false, fmt.Errorf("save refreshed claude login: %v; keep it aside: %w", replaceErr, err)
 		}
 	}
 	if err := overwriteFile(path, data); err != nil {
 		log.Printf("claude limits: credentials file is busy (%v); the refreshed login is kept in %s until it can be saved", replaceErr, claudePendingName)
-		return nil
+		return false, nil
 	}
 	os.Remove(pendingPath)
-	return nil
+	return true, nil
 }
 
 func readClaudeCredentials(path string) (map[string]any, map[string]any, error) {
@@ -528,52 +540,11 @@ func readClaudeCredentials(path string) (map[string]any, map[string]any, error) 
 	return file, oauth, nil
 }
 
-// Replacing a file fails on Windows while another program has it open, which
-// usually lasts a moment; a replacement is retried for about a second.
+// Replaced by tests with writes that fail as they do on a file held open.
 var (
-	renameFile           = os.Rename
-	overwriteFile        = overwriteInPlace
-	credentialRetryDelay = 50 * time.Millisecond
+	replaceFile   = fspath.WriteFile
+	overwriteFile = overwriteInPlace
 )
-
-const credentialAttempts = 6
-
-// writeFileAtomic replaces path with data through a temporary file beside it.
-func writeFileAtomic(path string, data []byte) error {
-	mode := os.FileMode(0o600)
-	if info, err := os.Stat(path); err == nil {
-		mode = info.Mode().Perm()
-	}
-	temp, err := os.CreateTemp(filepath.Dir(path), ".credentials-*.tmp")
-	if err != nil {
-		return err
-	}
-	name := temp.Name()
-	defer os.Remove(name)
-	if _, err := temp.Write(data); err != nil {
-		temp.Close()
-		return err
-	}
-	if err := temp.Sync(); err != nil {
-		temp.Close()
-		return err
-	}
-	if err := temp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(name, mode); err != nil {
-		return err
-	}
-	delay := credentialRetryDelay
-	for attempt := 1; ; attempt++ {
-		err = renameFile(name, path)
-		if err == nil || attempt == credentialAttempts {
-			return err
-		}
-		time.Sleep(delay)
-		delay *= 2
-	}
-}
 
 // overwriteInPlace writes data over an existing file, which works where
 // replacing it does not: some programs open a file without letting it be

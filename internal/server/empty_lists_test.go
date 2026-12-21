@@ -13,6 +13,7 @@ func TestEmptyListsAreNotNull(t *testing.T) {
 	for _, query := range []string{
 		"timeseries?bucket=day", "timeseries?bucket=hour", "timeseries?bucket=day&provider=claude",
 		"breakdown?dimension=model", "breakdown?dimension=model&provider=claude", "breakdown?dimension=model&provider=antigravity",
+		"breakdown?dimension=project&provider=claude", "breakdown?dimension=thread&provider=antigravity", "status",
 		"warnings", "sessions", "sessions?include_estimate=0", "session-estimates",
 		"sessions?provider=antigravity&include_estimate=0", "session-estimates?provider=antigravity",
 	} {
@@ -21,8 +22,10 @@ func TestEmptyListsAreNotNull(t *testing.T) {
 		if w.Code != 200 {
 			t.Fatalf("%s: %d %s", query, w.Code, w.Body.String())
 		}
-		if body := w.Body.String(); strings.Contains(body, `"points":null`) || strings.Contains(body, `"items":null`) {
-			t.Errorf("%s: %s", query, body)
+		for _, list := range []string{"points", "items", "configured_homes", "codex_homes"} {
+			if strings.Contains(w.Body.String(), `"`+list+`":null`) {
+				t.Errorf("%s: %s", query, w.Body.String())
+			}
 		}
 	}
 }

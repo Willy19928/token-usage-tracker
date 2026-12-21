@@ -13,7 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -31,6 +31,12 @@ const (
 // Reported reset times drift by a few seconds between snapshots of the same
 // window, so observations this close together belong to one window.
 const resetTolerance = 2 * time.Minute
+
+// resetDrop is how many points a Claude limit has to fall, to a fifth or less,
+// for a used reading to follow an early reset. Usage only grows within a
+// window: smaller falls are corrections or a raised limit, and a change of
+// plan moves the percentage without a reset.
+const resetDrop = 10
 
 // Observation is one reading of one limit.
 type Observation struct {
@@ -62,6 +68,9 @@ type Window struct {
 	// full window before ResetsAt; EndedAt when an early reset cut it short.
 	StartedAt time.Time `json:"started_at,omitzero"`
 	EndedAt   time.Time `json:"ended_at,omitzero"`
+	// GrewAt is when the window's highest usage was first read: every request
+	// it counted was written by then.
+	GrewAt time.Time `json:"-"`
 }
 
 // Account is a signed-in identity seen for a provider. An unknown account is
@@ -82,10 +91,11 @@ type Account struct {
 
 type Store struct {
 	db *sql.DB
-	// usageAccounts counts changes to which account used Codex in each minute.
-	usageAccounts atomic.Uint64
-	// accountLog counts changes to the log of which account was signed in.
-	accountLog atomic.Uint64
+
+	// spans is codex_usage_accounts as CodexUsageRanges reads it, by home and
+	// time; nil when it has to be read again.
+	spansMu sync.Mutex
+	spans   []usageSpan
 }
 
 const schema = `
@@ -151,7 +161,9 @@ CREATE TABLE IF NOT EXISTS file_cursors (
 	path TEXT PRIMARY KEY,
 	offset INTEGER NOT NULL,
 	size INTEGER NOT NULL,
-	boundary TEXT NOT NULL DEFAULT ''
+	boundary TEXT NOT NULL DEFAULT '',
+	modified INTEGER NOT NULL DEFAULT 0,
+	flat INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS meta (
 	key TEXT PRIMARY KEY,
@@ -163,7 +175,7 @@ CREATE TABLE IF NOT EXISTS codex_usage_accounts (
 	account TEXT NOT NULL,
 	PRIMARY KEY(home, at)
 );
-CREATE INDEX IF NOT EXISTS codex_usage_accounts_time ON codex_usage_accounts(at);
+DROP INDEX IF EXISTS codex_usage_accounts_time;
 CREATE INDEX IF NOT EXISTS codex_usage_accounts_account ON codex_usage_accounts(account);
 CREATE TABLE IF NOT EXISTS hidden_accounts (
 	provider TEXT NOT NULL,
@@ -240,10 +252,17 @@ func migrateColumns(ctx context.Context, db *sql.DB) error {
 	if err != nil {
 		return err
 	}
-	if len(cursors) > 0 && !cursors["boundary"] {
-		_, err = db.ExecContext(ctx, `ALTER TABLE file_cursors ADD COLUMN boundary TEXT NOT NULL DEFAULT ''`)
+	for _, column := range []struct{ name, definition string }{
+		{"boundary", `TEXT NOT NULL DEFAULT ''`}, {"modified", `INTEGER NOT NULL DEFAULT 0`}, {"flat", `INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if len(cursors) == 0 || cursors[column.name] {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, `ALTER TABLE file_cursors ADD COLUMN `+column.name+` `+column.definition); err != nil {
+			return err
+		}
 	}
-	return err
+	return nil
 }
 
 // repairs run once each, in order, on an existing database. Each is named by
@@ -300,13 +319,6 @@ func (s *Store) repair(ctx context.Context) error {
 
 func (s *Store) Close() error { return s.db.Close() }
 
-// UsageAccountsRevision changes whenever the account that used Codex in some
-// minute is recorded or reassigned, so totals derived from it can be cached.
-func (s *Store) UsageAccountsRevision() uint64 { return s.usageAccounts.Load() }
-
-// AccountLogRevision counts changes to the log of signed-in accounts.
-func (s *Store) AccountLogRevision() uint64 { return s.accountLog.Load() }
-
 // Observe folds a reading into its window, creating the window on first sight.
 func (s *Store) Observe(ctx context.Context, o Observation) error {
 	if o.ResetsAt.IsZero() || o.Key == "" {
@@ -327,20 +339,29 @@ func (s *Store) Observe(ctx context.Context, o Observation) error {
 		return err
 	}
 	// An early reset (a reset card) zeroes Claude's limits but keeps their
-	// reset times: a used window read at 0% ends there.
+	// reset times: a used window ends once it is read at 0%, or far below its
+	// last reading when the limit was already used again by then.
 	tolerance := int64(resetTolerance.Seconds())
 	if o.Provider == Claude {
 		var open int64
 		var lastPercent float64
 		var lastSeen int64
-		err := tx.QueryRowContext(ctx, `SELECT id,last_percent,last_seen FROM windows WHERE provider=? AND account=? AND limit_key=?
+		var plan string
+		err := tx.QueryRowContext(ctx, `SELECT id,last_percent,last_seen,plan FROM windows WHERE provider=? AND account=? AND limit_key=?
 			AND resets_at BETWEEN ? AND ? AND ended_at=0 ORDER BY started_at DESC LIMIT 1`,
-			o.Provider, o.Account, o.Key, resets-tolerance, resets+tolerance).Scan(&open, &lastPercent, &lastSeen)
+			o.Provider, o.Account, o.Key, resets-tolerance, resets+tolerance).Scan(&open, &lastPercent, &lastSeen, &plan)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if err == nil && observed > lastSeen && o.UsedPercent <= 0 && lastPercent > 0 {
-			if _, err := tx.ExecContext(ctx, `UPDATE windows SET ended_at=? WHERE id=?`, observed, open); err != nil {
+		ended := observed
+		reset := o.UsedPercent <= 0 && lastPercent > 0
+		if !reset && plan == o.Plan && lastPercent-o.UsedPercent >= resetDrop && o.UsedPercent*5 <= lastPercent {
+			// The use read now came after the reset, some time since the last
+			// reading; the reading interval bounds how long before.
+			reset, ended = true, max(lastSeen, observed-int64(claudeInterval.Seconds()))
+		}
+		if err == nil && observed > lastSeen && reset {
+			if _, err := tx.ExecContext(ctx, `UPDATE windows SET ended_at=? WHERE id=?`, ended, open); err != nil {
 				return err
 			}
 		}
@@ -464,7 +485,7 @@ func (s *Store) retireLimits(ctx context.Context, provider, account string, curr
 // account, not reset into. It may begin before the earlier window was last
 // seen, though: a conversation still running can report the old window for
 // minutes after the reset.
-func (s *Store) Windows(ctx context.Context, provider string, limit int) ([]Window, error) {
+func (s *Store) Windows(ctx context.Context, provider string) ([]Window, error) {
 	tolerance := int64(resetTolerance.Seconds())
 	rows, err := s.db.QueryContext(ctx, `SELECT w.provider,w.account,w.plan,w.limit_key,w.label,w.window_minutes,w.resets_at,
 		w.first_seen,w.last_seen,w.max_percent,w.last_percent,w.started_at,
@@ -472,9 +493,12 @@ func (s *Store) Windows(ctx context.Context, provider string, limit int) ([]Wind
 			WHERE n.provider=w.provider AND n.account=w.account AND n.limit_key=w.limit_key AND n.window_minutes>0
 			AND n.resets_at>w.resets_at+? AND n.resets_at-n.window_minutes*60<w.resets_at-?
 			AND n.resets_at-n.window_minutes*60>=w.first_seen-?
-			AND (n.plan=w.plan OR n.plan='' OR w.plan='')),0) END
-		FROM windows w WHERE w.provider=? ORDER BY w.resets_at DESC, w.started_at DESC, w.limit_key LIMIT ?`,
-		tolerance, tolerance, tolerance, provider, limit)
+			AND (n.plan=w.plan OR n.plan='' OR w.plan='')),0) END,
+		COALESCE((SELECT MIN(r.observed_at) FROM readings r WHERE r.provider=w.provider AND r.account=w.account AND r.limit_key=w.limit_key
+			AND r.observed_at BETWEEN w.first_seen AND w.last_seen AND r.used_percent>=w.max_percent
+			AND r.resets_at BETWEEN w.resets_at-? AND w.resets_at+?),w.last_seen)
+		FROM windows w WHERE w.provider=? ORDER BY w.resets_at DESC, w.started_at DESC, w.limit_key`,
+		tolerance, tolerance, tolerance, tolerance, tolerance, provider)
 	if err != nil {
 		return nil, err
 	}
@@ -482,12 +506,13 @@ func (s *Store) Windows(ctx context.Context, provider string, limit int) ([]Wind
 	var out []Window
 	for rows.Next() {
 		var w Window
-		var resets, first, last, started, ended int64
+		var resets, first, last, started, ended, grew int64
 		if err := rows.Scan(&w.Provider, &w.Account, &w.Plan, &w.Key, &w.Label, &w.WindowMinutes, &resets,
-			&first, &last, &w.MaxPercent, &w.LastPercent, &started, &ended); err != nil {
+			&first, &last, &w.MaxPercent, &w.LastPercent, &started, &ended, &grew); err != nil {
 			return nil, err
 		}
 		w.ResetsAt, w.FirstSeen, w.LastSeen = time.Unix(resets, 0).UTC(), time.Unix(first, 0).UTC(), time.Unix(last, 0).UTC()
+		w.GrewAt = time.Unix(grew, 0).UTC()
 		if started > 0 {
 			w.StartedAt = time.Unix(started, 0).UTC()
 		}
@@ -508,17 +533,21 @@ func (s *Store) Windows(ctx context.Context, provider string, limit int) ([]Wind
 // A Claude limit that reset early starts where the window before it ended:
 // Claude keeps the reset time then, so the window length alone would reach back
 // into usage the reset already cleared. Other providers end windows only when a
-// limit leaves the readings, which starts nothing.
+// limit leaves the readings, which starts nothing. A limit resets when its
+// running window does, whatever second the last reading rounded that to.
 func (s *Store) Latest(ctx context.Context, provider string, now time.Time) ([]Window, error) {
 	tolerance := int64(resetTolerance.Seconds())
 	rows, err := s.db.QueryContext(ctx, `WITH newest AS (SELECT account, MAX(observed_at) AS at FROM latest WHERE provider=? GROUP BY account)
-		SELECT l.provider,l.account,l.plan,l.limit_key,l.label,l.window_minutes,l.resets_at,l.observed_at,l.used_percent,
+		SELECT l.provider,l.account,l.plan,l.limit_key,l.label,l.window_minutes,
+			COALESCE((SELECT w.resets_at FROM windows AS w WHERE w.provider=l.provider AND w.account=l.account AND w.limit_key=l.limit_key
+				AND w.resets_at BETWEEN l.resets_at-? AND l.resets_at+? AND w.ended_at=0 ORDER BY ABS(w.resets_at-l.resets_at) LIMIT 1),l.resets_at),
+			l.observed_at,l.used_percent,
 			COALESCE((SELECT MAX(MAX(w.started_at,w.ended_at)) FROM windows AS w WHERE w.provider=? AND w.provider=l.provider
 				AND w.account=l.account AND w.limit_key=l.limit_key AND w.resets_at BETWEEN l.resets_at-? AND l.resets_at+?),0)
 		FROM latest AS l JOIN newest AS n ON n.account=l.account
 		WHERE l.provider=? AND (l.resets_at>? OR l.observed_at>=n.at-?) AND NOT EXISTS (SELECT 1 FROM hidden_accounts AS h
 			WHERE h.provider=l.provider AND h.account=l.account AND h.hidden_at>=n.at)
-		ORDER BY l.account, l.resets_at, l.limit_key`, provider, Claude, tolerance, tolerance, provider, now.Unix(), tolerance)
+		ORDER BY l.account, l.resets_at, l.limit_key`, provider, tolerance, tolerance, Claude, tolerance, tolerance, provider, now.Unix(), tolerance)
 	if err != nil {
 		return nil, err
 	}
@@ -578,30 +607,17 @@ func (s *Store) HiddenAccounts(ctx context.Context, provider string) (map[string
 	return out, rows.Err()
 }
 
-// Reading is one point of a chart series.
-type Reading struct {
-	Provider      string
-	Account       string
-	Plan          string
-	Key           string
-	Label         string
-	WindowMinutes int
-	UsedPercent   float64
-	ResetsAt      time.Time
-	ObservedAt    time.Time
-}
-
 // Readings lists the readings observed from since through until, oldest first.
-func (s *Store) Readings(ctx context.Context, since, until time.Time) ([]Reading, error) {
+func (s *Store) Readings(ctx context.Context, since, until time.Time) ([]Observation, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT provider,account,plan,limit_key,label,window_minutes,used_percent,resets_at,observed_at
 		FROM readings WHERE observed_at>=? AND observed_at<=? ORDER BY observed_at`, since.Unix(), until.Unix())
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Reading
+	var out []Observation
 	for rows.Next() {
-		var r Reading
+		var r Observation
 		var resets, observed int64
 		if err := rows.Scan(&r.Provider, &r.Account, &r.Plan, &r.Key, &r.Label, &r.WindowMinutes, &r.UsedPercent, &resets, &observed); err != nil {
 			return nil, err
@@ -642,7 +658,7 @@ func (s *Store) historyAccount(ctx context.Context, plan, anchorKey string, rese
 	}
 	// A window still at 0% has no row in windows yet, but its minutes may
 	// already be recorded under the reset Codex reported then.
-	used, err := s.historyUsers(ctx, cmp.Or(plan, "*"), reset.Unix())
+	used, err := s.historyUsers(ctx, plan, reset.Unix())
 	if err != nil || len(used) > 0 {
 		return cmp.Or(used...), err
 	}
@@ -680,8 +696,8 @@ func (s *Store) windowAccount(ctx context.Context, plan, anchorKey string, reset
 }
 
 // historyUsers returns the unknown accounts that used Codex in some minute
-// and are named after a reset within resetTolerance of r, closest first; plan
-// "*" matches any plan, and an account named after no plan matches every one.
+// and are named after a reset within resetTolerance of r, closest first, whose
+// plan can be plan.
 func (s *Store) historyUsers(ctx context.Context, plan string, r int64) ([]string, error) {
 	// A range rather than LIKE, so the account index is used.
 	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT account FROM codex_usage_accounts WHERE account>=? AND account<?`,
@@ -702,7 +718,7 @@ func (s *Store) historyUsers(ctx context.Context, plan string, r int64) ([]strin
 		}
 		rest := strings.TrimPrefix(id, HistoryPrefix)
 		cut := strings.LastIndexByte(rest, ':')
-		if cut < 0 || (plan != "*" && rest[:cut] != plan && rest[:cut] != "") {
+		if cut < 0 || !historyFitsPlan(id, plan) {
 			continue
 		}
 		reset, err := strconv.ParseInt(rest[cut+1:], 10, 64)
@@ -722,9 +738,16 @@ func (s *Store) historyUsers(ctx context.Context, plan string, r int64) ([]strin
 	return out, nil
 }
 
-// adoptHistory gives a known account the unknown history whose longest window
-// is the one this account is in now.
-func (s *Store) adoptHistory(ctx context.Context, account, anchorKey string, reset time.Time) error {
+// historyFitsPlan reports whether an unknown account can be one on plan: named
+// after the same plan, or either of the two not known.
+func historyFitsPlan(id, plan string) bool {
+	named, _, _ := strings.Cut(strings.TrimPrefix(id, HistoryPrefix), ":")
+	return plan == "" || named == "" || named == plan
+}
+
+// adoptHistory gives a known account on plan the unknown history whose longest
+// window is the one this account is in now.
+func (s *Store) adoptHistory(ctx context.Context, account, plan, anchorKey string, reset time.Time) error {
 	r := reset.Unix()
 	tolerance := int64(resetTolerance.Seconds())
 	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT account FROM windows WHERE provider=? AND account LIKE ? AND limit_key=?
@@ -739,11 +762,16 @@ func (s *Store) adoptHistory(ctx context.Context, account, anchorKey string, res
 			rows.Close()
 			return err
 		}
-		unknown = append(unknown, id)
+		if historyFitsPlan(id, plan) {
+			unknown = append(unknown, id)
+		}
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
 	// Minutes recorded while the window still read 0% are adopted with it.
-	used, err := s.historyUsers(ctx, "*", r)
+	used, err := s.historyUsers(ctx, plan, r)
 	if err != nil {
 		return err
 	}
@@ -767,8 +795,9 @@ func (s *Store) adoptHistory(ctx context.Context, account, anchorKey string, res
 			AND own.observed_at>=latest.observed_at)`, Codex, id, account); err != nil {
 			return err
 		}
+		// So does its own reading of the same second.
 		for _, stmt := range []string{
-			`UPDATE OR REPLACE readings SET account=? WHERE provider=? AND account=?`,
+			`UPDATE OR IGNORE readings SET account=? WHERE provider=? AND account=?`,
 			`UPDATE OR REPLACE latest SET account=? WHERE provider=? AND account=?`,
 			`UPDATE windows SET account=? WHERE provider=? AND account=?`,
 		} {
@@ -776,23 +805,30 @@ func (s *Store) adoptHistory(ctx context.Context, account, anchorKey string, res
 				return err
 			}
 		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM readings WHERE provider=? AND account=?`, Codex, id); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE codex_usage_accounts SET account=? WHERE account=?`, account, id); err != nil {
 			return err
 		}
 	}
 	// The adopted window may already exist under the known account too, more
 	// than once: the first copy takes in all the others.
-	if _, err := tx.ExecContext(ctx, `WITH copies AS (SELECT k.id AS keep, x.first_seen, x.max_percent, x.last_seen, x.last_percent
+	// What a window says now is what the copy read last says.
+	if _, err := tx.ExecContext(ctx, `WITH copies AS (SELECT k.id AS keep, x.*
 			FROM windows AS k JOIN windows AS x ON x.provider=k.provider AND x.account=k.account AND x.limit_key=k.limit_key
-			AND x.started_at=k.started_at AND x.id>k.id AND ABS(x.resets_at-k.resets_at)<=?
+			AND x.started_at=k.started_at AND x.id>=k.id AND ABS(x.resets_at-k.resets_at)<=?
 			WHERE k.provider=? AND k.account=?)
-		UPDATE windows AS w SET
-		first_seen=MIN(w.first_seen, d.first_seen), max_percent=MAX(w.max_percent, d.max_percent),
-		last_percent=CASE WHEN d.last_seen>w.last_seen THEN d.last_percent ELSE w.last_percent END,
-		last_seen=MAX(w.last_seen, d.last_seen)
-		FROM (SELECT keep, MIN(first_seen) AS first_seen, MAX(max_percent) AS max_percent, MAX(last_seen) AS last_seen,
-			(SELECT c.last_percent FROM copies AS c WHERE c.keep=g.keep ORDER BY c.last_seen DESC LIMIT 1) AS last_percent
-			FROM copies AS g GROUP BY keep) AS d WHERE w.id=d.keep`, tolerance, Codex, account); err != nil {
+		UPDATE windows AS w SET first_seen=d.first_seen, last_seen=d.last_seen, max_percent=d.max_percent,
+		resets_at=d.resets_at, window_minutes=d.window_minutes, last_percent=d.last_percent, ended_at=d.ended_at,
+		plan=COALESCE(d.plan, w.plan), label=COALESCE(d.label, w.label)
+		FROM (SELECT keep, MIN(first_seen) AS first_seen, MAX(last_seen) AS last_seen, MAX(max_percent) AS max_percent,
+			MIN(resets_at) AS resets_at, MAX(window_minutes) AS window_minutes,
+			(SELECT c.last_percent FROM copies AS c WHERE c.keep=g.keep ORDER BY c.last_seen DESC, c.id LIMIT 1) AS last_percent,
+			(SELECT c.ended_at FROM copies AS c WHERE c.keep=g.keep ORDER BY c.last_seen DESC, c.id LIMIT 1) AS ended_at,
+			(SELECT c.plan FROM copies AS c WHERE c.keep=g.keep AND c.plan<>'' ORDER BY c.last_seen DESC, c.id LIMIT 1) AS plan,
+			(SELECT c.label FROM copies AS c WHERE c.keep=g.keep AND c.label<>'' ORDER BY c.last_seen DESC, c.id LIMIT 1) AS label
+			FROM copies AS g GROUP BY keep HAVING COUNT(*)>1) AS d WHERE w.id=d.keep`, tolerance, Codex, account); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM windows WHERE provider=? AND account=? AND EXISTS (
@@ -805,19 +841,15 @@ func (s *Store) adoptHistory(ctx context.Context, account, anchorKey string, res
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	s.usageAccounts.Add(1)
+	s.forgetSpans()
 	return nil
 }
 
 // putUsageAccounts records which account used Codex at each time (Unix
-// seconds) in a home. With keep, times already recorded stay as they are.
-func (s *Store) putUsageAccounts(ctx context.Context, home string, times map[int64]string, keep bool) error {
+// seconds) in a home.
+func (s *Store) putUsageAccounts(ctx context.Context, home string, times map[int64]string) error {
 	if len(times) == 0 {
 		return nil
-	}
-	verb := "INSERT OR REPLACE"
-	if keep {
-		verb = "INSERT OR IGNORE"
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -825,29 +857,63 @@ func (s *Store) putUsageAccounts(ctx context.Context, home string, times map[int
 	}
 	defer tx.Rollback()
 	for at, account := range times {
-		if _, err := tx.ExecContext(ctx, verb+` INTO codex_usage_accounts(home,at,account) VALUES(?,?,?)`,
-			home, at, account); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO codex_usage_accounts(home,at,account) VALUES(?,?,?)
+			ON CONFLICT(home,at) DO UPDATE SET account=excluded.account WHERE account<>excluded.account`, home, at, account); err != nil {
 			return err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	s.usageAccounts.Add(1)
+	s.forgetSpans()
 	return nil
 }
 
-// usageAccountAt is the account recorded as using Codex in home at a time,
-// or "" when none is: one written at that second, or before 1.1.24 for its
-// minute.
-func (s *Store) usageAccountAt(ctx context.Context, home string, at int64) (string, error) {
-	var account string
-	err := s.db.QueryRowContext(ctx, `SELECT account FROM codex_usage_accounts WHERE home=? AND at BETWEEN ? AND ?
-		ORDER BY at DESC LIMIT 1`, home, at/60*60, at).Scan(&account)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+// usageSpan is a run of recorded times in one home that all name the same
+// account, from the first to the last of them.
+type usageSpan struct {
+	home, account string
+	first, last   time.Time
+}
+
+// usageSpans returns every home's runs, oldest first.
+func (s *Store) usageSpans(ctx context.Context) ([]usageSpan, error) {
+	s.spansMu.Lock()
+	defer s.spansMu.Unlock()
+	if s.spans != nil {
+		return s.spans, nil
 	}
-	return account, err
+	rows, err := s.db.QueryContext(ctx, `SELECT home,at,account FROM codex_usage_accounts ORDER BY home,at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	spans := []usageSpan{}
+	for rows.Next() {
+		var home, account string
+		var unix int64
+		if err := rows.Scan(&home, &unix, &account); err != nil {
+			return nil, err
+		}
+		at := time.Unix(unix, 0).UTC()
+		if n := len(spans); n > 0 && spans[n-1].home == home && spans[n-1].account == account {
+			spans[n-1].last = at
+			continue
+		}
+		spans = append(spans, usageSpan{home: home, account: account, first: at, last: at})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.spans = spans
+	return spans, nil
+}
+
+// forgetSpans has the runs read again after the recorded times changed.
+func (s *Store) forgetSpans() {
+	s.spansMu.Lock()
+	defer s.spansMu.Unlock()
+	s.spans = nil
 }
 
 // TimeRange is a half-open span of time.
@@ -864,59 +930,32 @@ type HomeRange struct {
 // signed in to different accounts at once count each to its own account.
 // Each recorded time holds until the home's next one: up to a minute when it
 // is another account's, as a time written before 1.1.24 stands for its whole
-// minute, and on to the next time when it is the same account's. The time
-// just before since tells whose the start of the span is.
+// minute, and on to the next time when it is the same account's.
 func (s *Store) CodexUsageRanges(ctx context.Context, account string, since, until time.Time) ([]HomeRange, error) {
-	// SQLite takes a bare column of a MAX() group from the row with the maximum.
-	rows, err := s.db.QueryContext(ctx, `SELECT home, at, account FROM codex_usage_accounts WHERE at>=? AND at<?
-		UNION ALL SELECT home, MAX(at), account FROM codex_usage_accounts WHERE at<? GROUP BY home
-		ORDER BY 1, 2`, since.Unix(), until.Unix(), since.Unix())
+	spans, err := s.usageSpans(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var out []HomeRange
-	open := false
-	for rows.Next() {
-		var home, owner string
-		var at int64
-		if err := rows.Scan(&home, &at, &owner); err != nil {
-			return nil, err
-		}
-		start := time.Unix(at, 0).UTC()
-		last := len(out) - 1
-		sameHome := open && out[last].Home == home
-		if owner != account {
-			if sameHome && start.Before(out[last].Until) {
-				out[last].Until = start
-			}
-			open = false
+	for i, span := range spans {
+		if span.account != account {
 			continue
 		}
-		end := start.Add(time.Minute)
-		if sameHome {
-			out[last].Until = end
-		} else {
-			out = append(out, HomeRange{Home: home, TimeRange: TimeRange{Since: start, Until: end}})
-			open = true
+		start, end := span.first, span.last.Add(time.Minute)
+		if i+1 < len(spans) && spans[i+1].home == span.home && spans[i+1].first.Before(end) {
+			end = spans[i+1].first
+		}
+		if start.Before(since) {
+			start = since
+		}
+		if end.After(until) {
+			end = until
+		}
+		if end.After(start) {
+			out = append(out, HomeRange{Home: span.home, TimeRange: TimeRange{Since: start, Until: end}})
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	kept := out[:0]
-	for _, r := range out {
-		if r.Since.Before(since) {
-			r.Since = since
-		}
-		if r.Until.After(until) {
-			r.Until = until
-		}
-		if r.Until.After(r.Since) {
-			kept = append(kept, r)
-		}
-	}
-	return kept, nil
+	return out, nil
 }
 
 func abs64(value int64) int64 {
@@ -958,7 +997,6 @@ func (s *Store) RecordAccountChange(ctx context.Context, provider, scope string,
 	var previous int64
 	err = tx.QueryRowContext(ctx, `SELECT account,observed_at FROM account_log WHERE provider=? AND scope=? ORDER BY observed_at DESC LIMIT 1`,
 		provider, scope).Scan(&current, &previous)
-	logged := err == nil && current != account.ID || errors.Is(err, sql.ErrNoRows)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		_, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO account_log(provider,scope,observed_at,account) VALUES(?,?,?,?)`,
@@ -974,43 +1012,46 @@ func (s *Store) RecordAccountChange(ctx context.Context, provider, scope string,
 	if err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return err
+	return tx.Commit()
+}
+
+// signIn is one entry of the log of accounts signed in within a scope.
+type signIn struct {
+	at      time.Time
+	account string
+}
+
+// accountLogEntries lists who signed in within scope and when, oldest first.
+func (s *Store) accountLogEntries(ctx context.Context, provider, scope string) ([]signIn, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT observed_at,account FROM account_log WHERE provider=? AND scope=? ORDER BY observed_at`,
+		provider, scope)
+	if err != nil {
+		return nil, err
 	}
-	if logged {
-		s.accountLog.Add(1)
+	defer rows.Close()
+	var out []signIn
+	for rows.Next() {
+		var at int64
+		var e signIn
+		if err := rows.Scan(&at, &e.account); err != nil {
+			return nil, err
+		}
+		e.at = time.Unix(at, 0).UTC()
+		out = append(out, e)
 	}
-	return nil
+	return out, rows.Err()
 }
 
 // AccountRanges returns the spans within [since, until) in which account was
 // the one signed in within scope. Time before the first recorded sign-in
 // belongs to the first account recorded. With nothing recorded, ok is false.
 func (s *Store) AccountRanges(ctx context.Context, provider, scope, account string, since, until time.Time) (ranges []TimeRange, ok bool, err error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT observed_at,account FROM account_log WHERE provider=? AND scope=? ORDER BY observed_at`,
-		provider, scope)
-	if err != nil {
-		return nil, false, err
-	}
-	defer rows.Close()
-	type entry struct {
-		at    time.Time
-		owner string
-	}
-	var log []entry
-	for rows.Next() {
-		var at int64
-		var owner string
-		if err := rows.Scan(&at, &owner); err != nil {
-			return nil, false, err
-		}
-		log = append(log, entry{time.Unix(at, 0).UTC(), owner})
-	}
-	if err := rows.Err(); err != nil || len(log) == 0 {
+	log, err := s.accountLogEntries(ctx, provider, scope)
+	if err != nil || len(log) == 0 {
 		return nil, false, err
 	}
 	for i, e := range log {
-		if e.owner != account {
+		if e.account != account {
 			continue
 		}
 		start, end := e.at, until
@@ -1036,26 +1077,6 @@ func (s *Store) AccountRanges(ctx context.Context, provider, scope, account stri
 		}
 	}
 	return ranges, true, nil
-}
-
-// accountSwitches lists the accounts signed in within scope after after and
-// no later than until, in order.
-func (s *Store) accountSwitches(ctx context.Context, provider, scope string, after, until time.Time) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT account FROM account_log WHERE provider=? AND scope=? AND observed_at>? AND observed_at<=?
-		ORDER BY observed_at`, provider, scope, after.Unix(), until.Unix())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var account string
-		if err := rows.Scan(&account); err != nil {
-			return nil, err
-		}
-		out = append(out, account)
-	}
-	return out, rows.Err()
 }
 
 // accountPlan returns the plan last recorded for an account, or "".
@@ -1116,18 +1137,6 @@ func (s *Store) retireLatest(ctx context.Context, provider, account, prefix stri
 	return nil
 }
 
-// AccountAt returns the account signed in within scope at t, or "" before any
-// account was recorded there.
-func (s *Store) AccountAt(ctx context.Context, provider, scope string, t time.Time) (string, error) {
-	var account string
-	err := s.db.QueryRowContext(ctx, `SELECT account FROM account_log WHERE provider=? AND scope=? AND observed_at<=?
-		ORDER BY observed_at DESC LIMIT 1`, provider, scope, t.Unix()).Scan(&account)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
-	return account, err
-}
-
 // HistoryAccounts lists the unknown accounts that still own windows.
 func (s *Store) HistoryAccounts(ctx context.Context, provider string) ([]Account, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT account, MAX(plan), MIN(first_seen), MAX(last_seen) FROM windows
@@ -1177,16 +1186,20 @@ func (s *Store) Accounts(ctx context.Context, provider string) ([]Account, error
 	return out, rows.Err()
 }
 
-// fileCursor is how far a rollout was read: offset into it, its size then,
-// and a hash of the bytes before offset ("" when not known).
+// fileCursor is how far a rollout was read: offset into it, its size and
+// modification time then (0 when not known), a hash of the bytes before offset
+// ("" when not known), and whether that part has records at the rollout's
+// opening time.
 type fileCursor struct {
-	offset, size int64
-	boundary     string
+	offset, size, modified int64
+	boundary               string
+	flat                   bool
 }
 
 func (s *Store) cursor(ctx context.Context, path string) (fileCursor, error) {
 	var c fileCursor
-	err := s.db.QueryRowContext(ctx, `SELECT offset,size,boundary FROM file_cursors WHERE path=?`, path).Scan(&c.offset, &c.size, &c.boundary)
+	err := s.db.QueryRowContext(ctx, `SELECT offset,size,modified,boundary,flat FROM file_cursors WHERE path=?`, path).
+		Scan(&c.offset, &c.size, &c.modified, &c.boundary, &c.flat)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fileCursor{}, nil
 	}
@@ -1194,8 +1207,8 @@ func (s *Store) cursor(ctx context.Context, path string) (fileCursor, error) {
 }
 
 func (s *Store) putCursor(ctx context.Context, path string, c fileCursor) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO file_cursors(path,offset,size,boundary) VALUES(?,?,?,?)
-		ON CONFLICT(path) DO UPDATE SET offset=excluded.offset,size=excluded.size,boundary=excluded.boundary`, path, c.offset, c.size, c.boundary)
+	_, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO file_cursors(path,offset,size,modified,boundary,flat) VALUES(?,?,?,?,?,?)`,
+		path, c.offset, c.size, c.modified, c.boundary, c.flat)
 	return err
 }
 

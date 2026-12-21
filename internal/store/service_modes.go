@@ -77,7 +77,10 @@ func migrateServiceModes(ctx context.Context, tx *sql.Tx) error {
 // requests a turn ran before a tier was applied within it keep no tier.
 // Version 7 reads them again to time that by the turn in a rollout Codex
 // rewrote with one time on every record, and to keep the time with the turn.
-const modeBackfillVersion = "7"
+// Version 8 reads them again to give every event a record names, including
+// those counted from the thread's counter, the tier in effect at that record
+// rather than by its time, and to follow a turn from its start.
+const modeBackfillVersion = "8"
 
 // SessionFileBefore returns the turn and the thread's service tier where the
 // session's file read just before path left off: the one whose name sorts
@@ -139,8 +142,8 @@ type TurnMode struct {
 	Since time.Time
 }
 
-// EventMode is the mode the thread settings in effect at one request's record
-// give that request.
+// EventMode is the mode the thread settings in effect at an event's record
+// give it: none when Mode is empty.
 type EventMode struct {
 	ID   string
 	Mode model.ServiceMode
@@ -190,8 +193,8 @@ func modeRank(source string) int {
 // turns and requests afresh, in one transaction: the turns it names lose their
 // thread settings rows, and the requests read from path in those turns the
 // modes thread settings gave them. Then the turns take items, and the requests
-// whose records the file holds take events. Explicit and diagnostic modes
-// stay.
+// whose records the file holds take events, which also undoes what a turn's
+// tier gave a request made before it. Explicit and diagnostic modes stay.
 func (s *Store) ReplaceThreadSettingsModes(ctx context.Context, home, session, path string, turns map[string]bool, items []TurnMode, events []EventMode) error {
 	tx, commit, rollback, err := s.beginWrite(ctx)
 	if err != nil {
@@ -218,7 +221,8 @@ func (s *Store) ReplaceThreadSettingsModes(ctx context.Context, home, session, p
 	for _, event := range events {
 		m := event.Mode.Normalized()
 		if _, err := tx.ExecContext(ctx, `UPDATE usage_events SET service_mode=?,service_tier=?,mode_source=?
-			WHERE id=? AND tu_mode_rank(mode_source)<=?`, m.ServiceMode, m.ServiceTier, m.ModeSource, event.ID, modeRank(m.ModeSource)); err != nil {
+			WHERE id=? AND (tu_mode_rank(mode_source)=? OR tu_mode_rank(mode_source)<?)`, m.ServiceMode, m.ServiceTier, m.ModeSource,
+			event.ID, rankThreadSettings, modeRank(m.ModeSource)); err != nil {
 			return err
 		}
 	}
@@ -291,8 +295,8 @@ func putTurnModes(ctx context.Context, tx database, items []TurnMode) error {
 			below = rank
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE usage_events SET service_mode=?,service_tier=?,mode_source=?
-			WHERE session_id=? AND turn_id=? AND tu_home_key(codex_home)=? AND tu_mode_rank(mode_source)<? AND usage_at>?`,
-			m.ServiceMode, m.ServiceTier, m.ModeSource, item.SessionID, item.TurnID, key, below, since)
+			WHERE session_id=? AND turn_id=? AND tu_home_key(codex_home)=? AND tu_mode_rank(mode_source)<? AND (?=0 OR usage_at>?)`,
+			m.ServiceMode, m.ServiceTier, m.ModeSource, item.SessionID, item.TurnID, key, below, since, since)
 		if err != nil {
 			return err
 		}

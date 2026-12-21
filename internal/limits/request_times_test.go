@@ -52,7 +52,7 @@ func (f *requestFixture) collect(t *testing.T) {
 
 func (f *requestFixture) ranges(t *testing.T, since, until time.Time) string {
 	t.Helper()
-	windows, err := f.st.Windows(context.Background(), Codex, 10)
+	windows, err := f.st.Windows(context.Background(), Codex)
 	if err != nil || len(windows) == 0 {
 		t.Fatalf("windows = %+v %v", windows, err)
 	}
@@ -128,7 +128,7 @@ func TestCodexUsageRangesSplitAtTheSecond(t *testing.T) {
 		at(53 * time.Second): "b", // a switch within the minute
 		at(5 * time.Minute):  "b",
 		at(9 * time.Minute):  "a", // a minute written before 1.1.24
-	}, false); err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -182,7 +182,7 @@ func TestCodexRequestTimesAreBackfilledOnce(t *testing.T) {
 	f.collect(t)
 	for _, stmt := range []string{
 		`DELETE FROM codex_usage_accounts WHERE at<>` + fmt.Sprint(count.Unix()),
-		`DELETE FROM meta WHERE key='codex_request_times_backfilled'`,
+		`DELETE FROM meta WHERE key='codex_usage_accounts_rebuilt'`,
 	} {
 		if _, err := f.st.db.Exec(stmt); err != nil {
 			t.Fatal(err)

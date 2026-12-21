@@ -89,7 +89,7 @@ func (s *Scanner) backfillPlans(ctx context.Context, path string, cursor store.F
 		plans := map[string]string{}
 		var order, seen []string
 		counted := map[string]bool{}
-		turn := ""
+		var state store.FileCursor // follows the live scan's turn
 		for {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -112,25 +112,32 @@ func (s *Scanner) backfillPlans(ctx context.Context, path string, cursor store.F
 			case "turn_context":
 				var p turnContextPayload
 				if json.Unmarshal(env.Payload, &p) == nil {
-					turn = firstNonEmpty(p.TurnID, turn)
+					enterTurn(&state, p.TurnID)
 				}
 			case "token_usage_record":
 				// As in the live scan, a request record moves the file to the
 				// turn it names.
 				var r responseUsageRecord
-				if json.Unmarshal(env.Payload, &r) == nil && r.ThreadID == cursor.SessionID && r.TurnID != "" {
-					turn = r.TurnID
+				if json.Unmarshal(env.Payload, &r) == nil && r.ThreadID == cursor.SessionID {
+					enterTurn(&state, r.TurnID)
 				}
 			case "event_msg":
 				var p eventPayload
-				if json.Unmarshal(env.Payload, &p) != nil || p.Type != "token_count" {
+				if json.Unmarshal(env.Payload, &p) != nil {
+					continue
+				}
+				if p.Type == "task_started" {
+					enterTurn(&state, p.TurnID)
+				}
+				if p.Type != "token_count" {
 					continue
 				}
 				// A token count the live scan does not count names no plan.
 				if _, counted, err := countedInfo(p.Info); err != nil || !counted {
 					continue
 				}
-				turn = firstNonEmpty(p.TurnID, turn)
+				enterTurn(&state, p.TurnID)
+				turn := state.TurnID
 				if turn == "" {
 					continue
 				}
