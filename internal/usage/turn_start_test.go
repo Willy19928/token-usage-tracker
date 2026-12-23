@@ -84,23 +84,38 @@ func TestCompactionCountBelongsToTheStartedTurn(t *testing.T) {
 	}
 	scanResponses(t, st, home)
 	check("live", st)
-	check("read again", readAgain(t, st, home, dbPath, `DELETE FROM turn_plans`, `DELETE FROM turn_service_modes`))
+	st = readAgain(t, st, home, dbPath, `DELETE FROM turn_plans`, `DELETE FROM turn_service_modes`)
+	check("read again", st)
+	// Until 1.1.24 it stayed on the turn before, under that turn's event ID.
+	earlier := scopedEventID(settingsThread, &store.FileCursor{TurnID: "one"}, model.TokenUsage{Input: 130, Total: 130})
+	st = readAgain(t, st, home, dbPath, `DELETE FROM turn_plans`, `DELETE FROM turn_service_modes`,
+		`UPDATE usage_events SET id='`+earlier+`',turn_id='one',model='gpt-6.2-astra',service_mode='standard' WHERE total_tokens=30`)
+	check("upgraded", st)
+	if n := len(eventsByTotal(t, st)); n != 2 {
+		t.Errorf("events after the upgrade = %d", n)
+	}
 }
 
 // So does a request re-sent from an earlier state, which another file of the
 // conversation counted.
 func TestResentCompactionCountBelongsToTheStartedTurn(t *testing.T) {
 	const at = "2026-09-08T01:00:00Z"
-	st, home, path, _ := settingsFixture(t)
+	st, home, path, dbPath := settingsFixture(t)
 	opening := `{"timestamp":"` + at + `","type":"session_meta","payload":{"id":"` + settingsThread + `"}}` + "\n" +
 		settingsLine(settingsThread, "gpt-6.2-astra", `"default"`) + newerTurnContext("one", "gpt-6.2-astra")
 	appendAccounting(t, path, opening+countLine(at, 100, 100, "null")+countLine(at, 200, 300, "null"))
 	appendAccounting(t, filepath.Join(filepath.Dir(path), "settings2.jsonl"), opening+
 		settingsLine(settingsThread, "gpt-6.3-astra", `"priority"`)+startedLine("two")+countLine(at, 30, 130, "null"))
-	scanResponses(t, st, home)
-	if got := eventsByTotal(t, st)[30]; got.TurnID != "two" || got.Model != "gpt-6.3-astra" || got.ServiceMode.ServiceMode != model.ModeFast {
-		t.Errorf("re-sent compaction = %+v", got)
+	check := func(label string, st *store.Store) {
+		t.Helper()
+		if got := eventsByTotal(t, st)[30]; got.TurnID != "two" || got.Model != "gpt-6.3-astra" || got.ServiceMode.ServiceMode != model.ModeFast {
+			t.Errorf("%s: re-sent compaction = %+v", label, got)
+		}
 	}
+	scanResponses(t, st, home)
+	check("live", st)
+	check("upgraded", readAgain(t, st, home, dbPath, `DELETE FROM turn_service_modes`,
+		`UPDATE usage_events SET turn_id='one',model='gpt-6.2-astra',service_mode='standard' WHERE total_tokens=30`))
 }
 
 // Reading a file's modes again gives each counter-based event the tier in

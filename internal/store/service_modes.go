@@ -79,8 +79,11 @@ func migrateServiceModes(ctx context.Context, tx *sql.Tx) error {
 // rewrote with one time on every record, and to keep the time with the turn.
 // Version 8 reads them again to give every event a record names, including
 // those counted from the thread's counter, the tier in effect at that record
-// rather than by its time, and to follow a turn from its start.
-const modeBackfillVersion = "8"
+// rather than by its time, and to follow a turn from its start. Version 9
+// reads them again to move the requests a turn made before its turn_context to
+// that turn and its model, to time every rollout Codex rewrote with one time on
+// every record by its turns, and to count forks from their own first turn.
+const modeBackfillVersion = "9"
 
 // SessionFileBefore returns the turn and the thread's service tier where the
 // session's file read just before path left off: the one whose name sorts
@@ -189,6 +192,26 @@ func modeRank(source string) int {
 	return 0
 }
 
+// EventFix gives an event read under OldTurn, with the ID From, the turn it
+// belongs to and the ID that turn gives it. An empty Model leaves the model.
+type EventFix struct {
+	From, ID, OldTurn, Turn, Model string
+}
+
+// FixEvents applies fixes to the events counted from path. One whose new ID
+// is taken stays: the same request was counted under it.
+func (s *Store) FixEvents(ctx context.Context, path string, fixes []EventFix) error {
+	for _, f := range fixes {
+		if _, err := s.writer().ExecContext(ctx, `UPDATE usage_events SET id=?1,turn_id=?2,model=CASE WHEN ?3='' THEN model ELSE ?3 END
+			WHERE id=?4 AND origin_path=?5 AND turn_id=?6 AND (id<>?1 OR turn_id<>?2 OR (?3<>'' AND model<>?3))
+			AND (?4=?1 OR NOT EXISTS (SELECT 1 FROM usage_events WHERE id=?1))`,
+			f.ID, f.Turn, f.Model, f.From, path, f.OldTurn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ReplaceThreadSettingsModes sets the modes a file's thread settings give its
 // turns and requests afresh, in one transaction: the turns it names lose their
 // thread settings rows, and the requests read from path in those turns the
@@ -221,8 +244,8 @@ func (s *Store) ReplaceThreadSettingsModes(ctx context.Context, home, session, p
 	for _, event := range events {
 		m := event.Mode.Normalized()
 		if _, err := tx.ExecContext(ctx, `UPDATE usage_events SET service_mode=?,service_tier=?,mode_source=?
-			WHERE id=? AND (tu_mode_rank(mode_source)=? OR tu_mode_rank(mode_source)<?)`, m.ServiceMode, m.ServiceTier, m.ModeSource,
-			event.ID, rankThreadSettings, modeRank(m.ModeSource)); err != nil {
+			WHERE id=? AND origin_path=? AND (tu_mode_rank(mode_source)=? OR tu_mode_rank(mode_source)<?)`, m.ServiceMode, m.ServiceTier, m.ModeSource,
+			event.ID, path, rankThreadSettings, modeRank(m.ModeSource)); err != nil {
 			return err
 		}
 	}

@@ -869,6 +869,114 @@ func (s *Store) putUsageAccounts(ctx context.Context, home string, times map[int
 	return nil
 }
 
+// dropUsageAccounts removes the times of a home that its rollouts, read again,
+// do not have: those in wrong and not in right, and a minute written before
+// 1.1.24 that times or wrong now tell to the second.
+func (s *Store) dropUsageAccounts(ctx context.Context, home string, times map[int64]string, right, wrong map[int64]bool) error {
+	gone := map[int64]bool{}
+	for at := range wrong {
+		gone[at], gone[at-at%60] = true, true
+	}
+	for at := range times {
+		gone[at-at%60] = true
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for at := range gone {
+		if right[at] {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM codex_usage_accounts WHERE home=? AND at=?`, home, at); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.forgetSpans()
+	return nil
+}
+
+// dropReadings removes the mistaken readings of a window, and gives it the
+// first and last times and the last use that the rest and real, readings it
+// is known to have had, tell. A window nothing else tells of stays.
+func (s *Store) dropReadings(ctx context.Context, w Window, mistaken, real []reading) error {
+	tolerance := int64(resetTolerance.Seconds())
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT used_percent,resets_at,observed_at FROM readings WHERE provider=? AND account=? AND limit_key=?
+		AND resets_at BETWEEN ? AND ?`, w.Provider, w.Account, w.Key, w.ResetsAt.Unix()-tolerance, w.ResetsAt.Unix()+tolerance)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		r := reading{key: w.Key}
+		if err := rows.Scan(&r.percent, &r.resets, &r.at); err != nil {
+			rows.Close()
+			return err
+		}
+		if !slices.Contains(mistaken, r) {
+			real = append(real, r)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil || len(real) == 0 {
+		return err
+	}
+	byTime := func(a, b reading) int { return cmp.Compare(a.at, b.at) }
+	first, last := slices.MinFunc(real, byTime), slices.MaxFunc(real, byTime)
+	for _, r := range mistaken {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM readings WHERE provider=? AND account=? AND limit_key=? AND observed_at=?
+			AND used_percent=? AND resets_at=?`, w.Provider, w.Account, w.Key, r.at, r.percent, r.resets); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE windows SET first_seen=CASE WHEN first_seen=? THEN ? ELSE first_seen END,
+			last_percent=CASE WHEN last_seen=? THEN ? ELSE last_percent END, last_seen=CASE WHEN last_seen=? THEN ? ELSE last_seen END
+			WHERE provider=? AND account=? AND limit_key=? AND resets_at=? AND ended_at=0`,
+			r.at, first.at, r.at, last.percent, r.at, last.at, w.Provider, w.Account, w.Key, w.ResetsAt.Unix()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// dropLatest removes a provider's latest readings that mistaken picks.
+func (s *Store) dropLatest(ctx context.Context, provider string, mistaken func(account string, r reading) bool) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT account,limit_key,used_percent,resets_at,observed_at FROM latest WHERE provider=?`, provider)
+	if err != nil {
+		return err
+	}
+	gone := map[reading]string{}
+	for rows.Next() {
+		var account string
+		var r reading
+		if err := rows.Scan(&account, &r.key, &r.percent, &r.resets, &r.at); err != nil {
+			rows.Close()
+			return err
+		}
+		if mistaken(account, r) {
+			gone[r] = account
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for r, account := range gone {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM latest WHERE provider=? AND account=? AND limit_key=? AND observed_at=?`,
+			provider, account, r.key, r.at); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // usageSpan is a run of recorded times in one home that all name the same
 // account, from the first to the last of them.
 type usageSpan struct {

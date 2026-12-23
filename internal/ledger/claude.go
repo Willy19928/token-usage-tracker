@@ -2,12 +2,14 @@ package ledger
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,11 +42,13 @@ func (t claudeTotals) monotonicFrom(o claudeTotals) bool {
 	return t.Input >= o.Input && t.Cached >= o.Cached && t.CacheCreation >= o.CacheCreation && t.Output+t.Reasoning >= o.Output+o.Reasoning
 }
 
-// mergeClaudeCopies keeps the later of two observations of one request, or of
-// two with the same counts the one that tells more about them, at the earlier
-// time. ok is false when neither can follow the other; the prior copy is then
-// kept. A copy in the main conversation shows the request is that
-// conversation's own, not a sidechain's replay.
+// mergeClaudeCopies keeps the later of two observations of one request, at the
+// earlier time. Two with the same counts are one observation: it has what
+// either tells about them, and stays where it was read first, as a conversation
+// continued in another transcript repeats the requests before it. ok is false
+// when neither can follow the other; the prior copy is then kept. A copy in
+// the main conversation shows the request is that conversation's own, not a
+// sidechain's replay.
 func mergeClaudeCopies(prior, r ClaudeRecord) (kept ClaudeRecord, ok bool) {
 	follows, precedes := r.Totals.monotonicFrom(prior.Totals), prior.Totals.monotonicFrom(r.Totals)
 	kept = prior
@@ -53,6 +57,21 @@ func mergeClaudeCopies(prior, r ClaudeRecord) (kept ClaudeRecord, ok bool) {
 	}
 	if follows || precedes {
 		kept.Timestamp = min(prior.Timestamp, r.Timestamp)
+	}
+	if follows && precedes {
+		for _, told := range []ClaudeRecord{prior, r} {
+			if kept.OutputSplit != "split" && told.OutputSplit == "split" {
+				kept.OutputSplit, kept.Totals = told.OutputSplit, told.Totals
+			}
+			if !kept.CacheDurationKnown && told.CacheDurationKnown {
+				kept.Cache5m, kept.Cache1h, kept.CacheDurationKnown = told.Cache5m, told.Cache1h, true
+			}
+		}
+		if prior.IsSidechain && !r.IsSidechain {
+			kept = kept.readWith(r)
+		} else {
+			kept = kept.readWith(prior)
+		}
 	}
 	kept.IsSidechain = prior.IsSidechain && r.IsSidechain
 	return kept, follows || precedes
@@ -587,31 +606,51 @@ func scanClaude(ctx context.Context, db *ledgerDB, homes []string, interval time
 		}
 	}
 	files = uniqueStrings(files)
+	live := map[string]bool{}
+	var liveList []string
+	for _, file := range files {
+		hash := hashText(file)
+		live[hash] = true
+		liveList = append(liveList, hash)
+	}
 	var fingerprints map[string]claudeFingerprint
 	if _, err := db.state(ctx, "source-fingerprints", &fingerprints); err != nil {
 		return claudeScan{}, err
 	}
 	nextFingerprints := map[string]claudeFingerprint{}
-	unchanged := map[string]bool{}
+	type source struct {
+		file        string
+		fingerprint claudeFingerprint
+		checked     bool
+	}
+	var changed []source
+	reread := map[string]bool{}
 	var raw []ClaudeRecord
 	invalidLines, duplicateLines, processed := 0, 0, 0
 	for _, file := range files {
-		source := hashText(file)
 		// Files are checked before they are read, so a change made while
 		// reading is seen by the next scan.
+		hash := hashText(file)
 		fingerprint, checked := claudeFingerprintOf(file)
-		if checked && fingerprints[source] == fingerprint {
-			nextFingerprints[source] = fingerprint
-			unchanged[source] = true
+		if checked && fingerprints[hash] == fingerprint {
+			nextFingerprints[hash] = fingerprint
 			continue
 		}
-		records, invalid, read, unfinished := readClaudeTranscript(file)
+		changed = append(changed, source{file, fingerprint, checked})
+	}
+	// A conversation is written before the one that continues it, so the
+	// oldest transcript is read first.
+	slices.SortStableFunc(changed, func(a, b source) int { return cmp.Compare(a.fingerprint.File[1], b.fingerprint.File[1]) })
+	for _, source := range changed {
+		records, invalid, read, unfinished := readClaudeTranscript(source.file)
 		if !read {
 			continue
 		}
 		processed++
-		if checked && !unfinished {
-			nextFingerprints[source] = fingerprint
+		hash := hashText(source.file)
+		reread[hash] = true
+		if source.checked && !unfinished {
+			nextFingerprints[hash] = source.fingerprint
 		}
 		invalidLines += invalid
 		raw = append(raw, records...)
@@ -679,22 +718,27 @@ func scanClaude(ctx context.Context, db *ledgerDB, homes []string, interval time
 	for _, id := range order {
 		r := merged[id]
 		before, ok := byID[id]
-		if ok && before.Excluded == "" && unchanged[before.Source] {
-			// The saved copy is still in a transcript that was not read again.
+		switch {
+		case !ok || before.Excluded != "":
+		case !reread[before.Source]:
+			// The transcript of the saved copy was not read again, or is gone.
 			duplicateLines++
-			kept, merges := mergeClaudeCopies(before, r)
+			saved := before
+			if !live[before.Source] && before.Session == r.Session {
+				// It may just have moved.
+				saved = before.readWith(r)
+			}
+			kept, merges := mergeClaudeCopies(saved, r)
 			if !merges {
 				issues = append(issues, conflict)
-			}
-			// A conversation continued in another transcript repeats the
-			// requests before it, which stay the first conversation's.
-			if kept.Totals.Total == before.Totals.Total && kept.IsSidechain == before.IsSidechain {
-				kept = kept.readWith(before)
 			}
 			if kept == before {
 				continue
 			}
 			r = kept
+		case before.Session != r.Session && before.IsSidechain == r.IsSidechain && before.Totals.Total == r.Totals.Total:
+			// Read again along with a conversation that repeats it.
+			r = r.readWith(before)
 		}
 		if ok && before.Totals.Total > r.Totals.Total {
 			issues = append(issues, "來源請求計數小於已儲存值，保留帳本待核對")
@@ -744,13 +788,6 @@ func scanClaude(ctx context.Context, db *ledgerDB, homes []string, interval time
 			return claudeScan{}, err
 		}
 	}
-	live := map[string]bool{}
-	var liveList []string
-	for _, file := range files {
-		hash := hashText(file)
-		live[hash] = true
-		liveList = append(liveList, hash)
-	}
 	saved := map[string]bool{}
 	for _, r := range existing {
 		saved[r.Source] = true
@@ -765,7 +802,7 @@ func scanClaude(ctx context.Context, db *ledgerDB, homes []string, interval time
 		}
 	}
 	scan := claudeScan{
-		SourceFiles: len(files), FilesProcessed: processed, UnchangedSources: len(unchanged),
+		SourceFiles: len(files), FilesProcessed: processed, UnchangedSources: len(files) - len(changed),
 		InventoryComplete: complete, MissingSources: missing, Observations: len(raw),
 		UniqueSourceRequests: len(merged), DuplicateLines: duplicateLines, InvalidLines: invalidLines,
 		Issues: uniqueStrings(issues), Inserted: inserted, Updated: updated,

@@ -63,14 +63,25 @@ var claudeLimits = []struct {
 	{"seven_day_sonnet", 10080}, {"seven_day_oauth_apps", 10080}, {"seven_day_cowork", 10080},
 }
 
-// ClaudeConfigDir is where Claude Code keeps its settings and login.
-func ClaudeConfigDir() string {
-	if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
-		return dir
+// claudeConfigDir is the configuration folder CLAUDE_CONFIG_DIR sets, or "".
+// Of several, which only this program takes, it is the first with a login.
+func claudeConfigDir() string {
+	var dirs []string
+	for _, dir := range strings.Split(os.Getenv("CLAUDE_CONFIG_DIR"), ",") {
+		if dir = strings.TrimSpace(dir); dir != "" {
+			dirs = append(dirs, dir)
+		}
 	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".claude")
+	for _, dir := range dirs {
+		if _, err := os.Stat(filepath.Join(dir, claudeCredentials)); err == nil {
+			return dir
+		}
+	}
+	return cmp.Or(dirs...)
 }
+
+// claudeCredentials is the file Claude Code keeps its login in.
+const claudeCredentials = ".credentials.json"
 
 func (c *ClaudeCollector) now() time.Time {
 	if c.Now != nil {
@@ -86,22 +97,21 @@ func (c *ClaudeCollector) client() *http.Client {
 	return &http.Client{Timeout: 20 * time.Second}
 }
 
-func (c *ClaudeCollector) credentialsPath() string {
-	return filepath.Join(cmp.Or(c.ConfigDir, ClaudeConfigDir()), ".credentials.json")
+// configFile is a file Claude Code keeps in its configuration folder when one
+// is set, and otherwise in fallback, under the home folder.
+func (c *ClaudeCollector) configFile(fallback, name string) string {
+	dir := cmp.Or(c.ConfigDir, claudeConfigDir())
+	if dir == "" {
+		home, _ := os.UserHomeDir()
+		dir = filepath.Join(home, fallback)
+	}
+	return filepath.Join(dir, name)
 }
 
-// statePath is Claude Code's state file: inside the configuration folder when
-// one is set, otherwise .claude.json in the home folder.
-func (c *ClaudeCollector) statePath() string {
-	dir := c.ConfigDir
-	if dir == "" {
-		dir = strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR"))
-	}
-	if dir == "" {
-		dir, _ = os.UserHomeDir()
-	}
-	return filepath.Join(dir, ".claude.json")
-}
+func (c *ClaudeCollector) credentialsPath() string { return c.configFile(".claude", claudeCredentials) }
+
+// statePath is Claude Code's state file, which is in the home folder itself.
+func (c *ClaudeCollector) statePath() string { return c.configFile("", ".claude.json") }
 
 // localAccount reads the signed-in account Claude Code keeps in its state
 // file. Only the account's identity and plan are read.

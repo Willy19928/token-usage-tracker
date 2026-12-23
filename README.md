@@ -205,7 +205,7 @@ TokenUsage/
 | `TOKEN_USAGE_HOME` | 服務資料夾，必須是專用的空資料夾 |
 | `TOKEN_USAGE_TIMEZONE` | 首次建立統計庫時使用的計量時區，例如 `Asia/Taipei` |
 | `TOKEN_USAGE_LANG` | 命令列語言：`en` 或 `zh-TW` |
-| `CLAUDE_CONFIG_DIR` | Claude Code 設定資料夾，可用逗號分隔多個 |
+| `CLAUDE_CONFIG_DIR` | Claude Code 設定資料夾，可用逗號分隔多個；額度使用第一個有登入資料的資料夾 |
 | `CLAUDE_TRACKER_DATA` | Claude Code 帳本資料夾 |
 | `ANTIGRAVITY_TRACKER_HOME` | Antigravity 資料夾（預設 `~/.gemini`） |
 | `ANTIGRAVITY_TRACKER_DATA` | Antigravity 帳本資料夾 |

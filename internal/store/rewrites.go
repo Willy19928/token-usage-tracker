@@ -8,13 +8,16 @@ import (
 	"tokenusage/internal/model"
 )
 
-// RolloutRewrite follows a rollout that Codex rewrote to start at a later
-// compaction window. Such a file repeats the session_meta time as the outer
-// timestamp of every record, and its first token count leaves out the
-// compaction of the window that was cut off.
+// RolloutRewrite follows a rollout that Codex rewrote. Such a file repeats the
+// session_meta time as the outer timestamp of every record. One rewritten to
+// start at a later compaction window also has a first token count that leaves
+// out the compaction of the window that was cut off.
 type RolloutRewrite struct {
-	// MetaAt is the outer timestamp of the owner session_meta.
+	// MetaAt is the outer timestamp of the owner session_meta, kept until the
+	// first request shows whether the file repeats it, and after that if so.
 	MetaAt string `json:"meta_at,omitempty"`
+	// Flat is set when it does: the turns' own times then tell when.
+	Flat bool `json:"flat,omitempty"`
 	// Opening is set while nothing but metadata has been read.
 	Opening bool `json:"opening,omitempty"`
 	// Rewritten marks a file that opened with a later compaction window.

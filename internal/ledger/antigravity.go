@@ -225,7 +225,7 @@ type agFingerprint struct {
 
 // antigravityParserVersion must change whenever the same files would give
 // different records, so every conversation is read again once.
-const antigravityParserVersion = 7
+const antigravityParserVersion = 8
 
 // fingerprint stats the conversation's files; ok is false when one could not
 // be checked.
@@ -937,23 +937,47 @@ func agStepLabel(turn *agTurn, selected string) string {
 	return selected
 }
 
+// agFollowed is the model a conversation is on after some step, the
+// Orchestrator planner if that is selected, and the latest choice, from the
+// transcript or the database: a choice made in the picker reaches only the
+// database, and a step that names no choice (a checkpoint, a rewound
+// response) keeps it.
+type agFollowed struct{ model, planner, selected string }
+
+// step follows one step, given what the database holds of it, if anything,
+// and the choice the transcript records there, and returns the model that did
+// it. Only a choice made at this step outweighs the model it reports. The
+// routing ID names none: it stands for the latest choice.
+func (f *agFollowed) step(turn *agTurn, choice string) string {
+	f.selected = cmp.Or(choice, f.selected)
+	label, reported := agStepLabel(turn, choice), ""
+	if turn != nil {
+		reported = turn.Model
+	}
+	if label != "" && !agWorkerStep(reported) {
+		f.selected = label
+	}
+	if label == "" && reported == agRoutingModel {
+		label = f.selected
+	}
+	f.planner = agNextPlanner(f.planner, label, reported)
+	f.model = agNextModel(f.model, label, reported)
+	return cmp.Or(agStepModel(f.model, f.planner, reported), "antigravity-unknown")
+}
+
 // agModelBefore follows a conversation's model through the database steps
 // Antigravity trimmed from the transcript's start: those before first, the
 // first step the transcript holds.
-func agModelBefore(conv agConversation, first int64) (model, planner, selected string) {
+func agModelBefore(conv agConversation, first int64) (followed agFollowed) {
 	for _, idx := range conv.Billed {
 		if idx >= first {
 			break
 		}
 		if turn, ok := conv.Turns[idx]; ok {
-			planner = agNextPlanner(planner, turn.SelectedLabel, turn.Model)
-			model = agNextModel(model, turn.SelectedLabel, turn.Model)
-			if turn.SelectedLabel != "" && !agWorkerStep(turn.Model) {
-				selected = turn.SelectedLabel
-			}
+			followed.step(&turn, "")
 		}
 	}
-	return model, planner, selected
+	return followed
 }
 
 // agDatabaseRecords reads a conversation from its database alone, emitting one
@@ -963,17 +987,13 @@ func agModelBefore(conv agConversation, first int64) (model, planner, selected s
 // model carries on.
 func agDatabaseRecords(conv agConversation, session string) []AntigravityRecord {
 	var out []AntigravityRecord
-	currentModel, planner, selected := "", "", ""
+	var followed agFollowed
 	for _, idx := range conv.Billed {
 		turn, found := conv.Turns[idx]
 		if !found {
 			continue
 		}
-		planner = agNextPlanner(planner, turn.SelectedLabel, turn.Model)
-		currentModel = agNextModel(currentModel, turn.SelectedLabel, turn.Model)
-		if turn.SelectedLabel != "" && !agWorkerStep(turn.Model) {
-			selected = turn.SelectedLabel
-		}
+		modelName := followed.step(&turn, "")
 		at, hasTime := conv.Times[idx]
 		if turn.Usage == nil || !hasTime {
 			continue
@@ -982,17 +1002,13 @@ func agDatabaseRecords(conv agConversation, session string) []AntigravityRecord 
 		if totals.Total == 0 {
 			continue
 		}
-		modelName := agStepModel(currentModel, planner, turn.Model)
-		if modelName == "" {
-			modelName = "antigravity-unknown"
-		}
 		step := idx
 		record := AntigravityRecord{
 			Line: idx + 1, StepIndex: &step, Timestamp: jsISOTime(at), Model: modelName,
 			Precision: "recorded", TokenSource: turn.UsageSource, OutputSplit: turn.Usage.OutputSplit,
 			Totals: totals, Session: session, AccountingRevision: antigravityAccountingRevision, Source: agSourceDatabase,
 		}
-		if label := agStepLabel(&turn, selected); label != "" {
+		if label := agStepLabel(&turn, followed.selected); label != "" {
 			record.SelectedModel = strPtr(label)
 		}
 		record.setTurn(&turn)
@@ -1067,25 +1083,20 @@ func parseAntigravityTranscript(file string, conv agConversation, data []byte) (
 		}
 	}
 
-	// selectedLabel is the latest choice, from the transcript or the database:
-	// a choice made in the picker reaches only the database, and a step that
-	// names no choice (a checkpoint, a rewound response) keeps it. Steps that
-	// Antigravity trimmed from the transcript's start set where it begins.
+	// Steps that Antigravity trimmed from the transcript's start set where the
+	// model begins.
 	first, seen := int64(0), false
 	for n := range latest {
 		if !seen || n < first {
 			first, seen = n, true
 		}
 	}
-	currentModel, planner, selectedLabel := agModelBefore(conv, first)
+	followed := agModelBefore(conv, first)
 	var contextTokens, previousContext int64
 	lastPlannerModel, hasLastPlanner := "", false
 	for i := range lines {
 		if !parsed[i] {
 			continue
-		}
-		if choices[i] != "" {
-			selectedLabel = choices[i]
 		}
 		event := events[i]
 		kind, _ := event.str("type")
@@ -1112,21 +1123,7 @@ func parseAntigravityTranscript(file string, conv agConversation, data []byte) (
 		if turn != nil && turn.ContextTokens > 0 {
 			dbContext = turn.ContextTokens
 		}
-		reportedModel := ""
-		if turn != nil {
-			reportedModel = turn.Model
-		}
-		if turn != nil && turn.SelectedLabel != "" && !agWorkerStep(reportedModel) {
-			selectedLabel = turn.SelectedLabel
-		}
-		// Only a choice made at this step outweighs the model it reports. The
-		// routing ID names none: it stands for the latest choice.
-		label := agStepLabel(turn, choices[i])
-		if label == "" && reportedModel == agRoutingModel {
-			label = selectedLabel
-		}
-		planner = agNextPlanner(planner, label, reportedModel)
-		currentModel = agNextModel(currentModel, label, reportedModel)
+		modelName := followed.step(turn, choices[i])
 		timestampValue, hasTimestamp := event.get("created_at")
 		if !hasTimestamp || !timestampValue.truthy() {
 			contextTokens += eventContext
@@ -1136,15 +1133,6 @@ func parseAntigravityTranscript(file string, conv agConversation, data []byte) (
 		if _, ok := parseJSTime(timestamp); !ok || timestampValue.kind != 's' {
 			contextTokens += eventContext
 			continue
-		}
-		modelName := currentModel
-		if turn != nil {
-			modelName = agStepModel(modelName, planner, turn.Model)
-		} else {
-			modelName = agStepModel(modelName, planner, "")
-		}
-		if modelName == "" {
-			modelName = "antigravity-unknown"
 		}
 		var exact *agUsage
 		exactFromDB := false
@@ -1208,7 +1196,7 @@ func parseAntigravityTranscript(file string, conv agConversation, data []byte) (
 				record.StepIndex = &n
 			}
 		}
-		if label := agStepLabel(turn, selectedLabel); label != "" {
+		if label := agStepLabel(turn, followed.selected); label != "" {
 			record.SelectedModel = strPtr(label)
 		}
 		if turn != nil {
@@ -1565,7 +1553,7 @@ var gemini4CacheWrites = mustDate("2027-01-12T00:00:00Z")
 
 // Claude models Antigravity serves, at Anthropic's own rates. Antigravity
 // reports no cache duration, so cache writes take the five-minute rate.
-var agClaudeModels = []string{"claude-opus-4-6", "claude-opus-5-5", "claude-sonnet-5-5", "claude-sonnet-4-6"}
+var agClaudeModels = []string{"claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-4-6", "claude-sonnet-4-6"}
 
 func claudeRows(models []string) []rateRow {
 	var out []rateRow
@@ -1661,7 +1649,8 @@ func loadAntigravity(ctx context.Context, db *ledgerDB, loc *time.Location) ([]E
 	// start, the one recorded first. A response saved twice in one
 	// conversation counts once, at its first time. A step without a response
 	// ID is told by its time, model and counts: it is the same response as a
-	// step with an ID and those counts, of the same second or, for the same
+	// step with an ID and those counts but for its cache writes, which not
+	// every source tells, of the same second or, for the same
 	// step index, as good as the same time. Otherwise it counts once, in the
 	// first conversation that has it.
 	earlier := func(a, b string) bool {
@@ -1671,12 +1660,12 @@ func loadAntigravity(ctx context.Context, db *ledgerDB, loc *time.Location) ([]E
 		return recorded[a] < recorded[b]
 	}
 	type usageKey struct {
-		model                                string
-		input, cached, cacheWrite, outputSum int64
+		model                    string
+		input, cached, outputSum int64
 	}
 	keyOf := func(l loaded) usageKey {
 		t := l.r.Totals
-		return usageKey{agCanonical(l.r.Model), t.Input, t.Cached, t.CacheCreation, t.Output + t.Reasoning}
+		return usageKey{agCanonical(l.r.Model), t.Input, t.Cached, t.Output + t.Reasoning}
 	}
 	type useKey struct {
 		usageKey

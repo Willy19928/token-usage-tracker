@@ -49,6 +49,17 @@ func (s *Store) RecordSessionPoint(ctx context.Context, sessionID string, state,
 	return err
 }
 
+// ForgetSessionPoint takes back what RecordSessionPoint recorded.
+func (s *Store) ForgetSessionPoint(ctx context.Context, sessionID string, state, last model.TokenUsage) error {
+	lastKey := ""
+	if !last.IsZero() {
+		lastKey = pointKey(last)
+	}
+	_, err := s.writer().ExecContext(ctx, `DELETE FROM session_points WHERE session_id=? AND point=? AND last=?`,
+		sessionID, pointKey(state), lastKey)
+	return err
+}
+
 // SessionSnapshotKnown reports whether the request last ending at state was
 // counted already.
 func (s *Store) SessionSnapshotKnown(ctx context.Context, sessionID string, state, last model.TokenUsage) (bool, error) {
@@ -87,16 +98,19 @@ func (s *Store) MarkSessionPointsBackfilled(ctx context.Context, sessionID strin
 
 // SessionFileCursor is how far one file of a session has been read.
 type SessionFileCursor struct {
-	Path       string
-	CodexHome  string
-	Offset     int64
-	Size       int64
-	PrefixHash string
+	Path      string
+	CodexHome string
+	Offset    int64
+	// ReplayOffset is where a fork's own records begin; what is before was
+	// never counted.
+	ReplayOffset int64
+	Size         int64
+	PrefixHash   string
 }
 
 // SessionFileCursors lists the files already read for a session.
 func (s *Store) SessionFileCursors(ctx context.Context, sessionID string) ([]SessionFileCursor, error) {
-	rows, err := s.reader().QueryContext(ctx, `SELECT path,codex_home,offset,size,prefix_hash FROM file_cursors WHERE session_id=? AND offset>0 ORDER BY path`, sessionID)
+	rows, err := s.reader().QueryContext(ctx, `SELECT path,codex_home,offset,replay_offset,size,prefix_hash FROM file_cursors WHERE session_id=? AND offset>0 ORDER BY path`, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +118,7 @@ func (s *Store) SessionFileCursors(ctx context.Context, sessionID string) ([]Ses
 	var out []SessionFileCursor
 	for rows.Next() {
 		var cursor SessionFileCursor
-		if err := rows.Scan(&cursor.Path, &cursor.CodexHome, &cursor.Offset, &cursor.Size, &cursor.PrefixHash); err != nil {
+		if err := rows.Scan(&cursor.Path, &cursor.CodexHome, &cursor.Offset, &cursor.ReplayOffset, &cursor.Size, &cursor.PrefixHash); err != nil {
 			return nil, err
 		}
 		out = append(out, cursor)

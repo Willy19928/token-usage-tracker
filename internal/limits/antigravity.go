@@ -147,16 +147,12 @@ func (c *AntigravityCollector) client() *http.Client {
 
 // Collect takes one reading from the running language server, if any.
 func (c *AntigravityCollector) Collect(ctx context.Context) error {
-	var status antigravityStatus
-	hub, err := c.query(ctx, nil, antigravityStatusPath, &status)
+	hub, status, err := c.signedIn(ctx)
 	if err != nil {
 		return err
 	}
 	now := c.now().UTC()
 	user := status.UserStatus
-	if user.Email == "" {
-		return ErrAntigravitySignedOut
-	}
 	account := Account{ID: user.Email, Email: user.Email, Plan: cmp.Or(strings.TrimSpace(user.UserTier.Name), user.PlanStatus.PlanInfo.PlanName)}
 	if err := c.Store.RecordAccount(ctx, Antigravity, "", account, now); err != nil {
 		return err
@@ -170,12 +166,31 @@ func (c *AntigravityCollector) Collect(ctx context.Context) error {
 	return c.observeModels(ctx, account, user.CascadeModelConfigData.ClientModelConfigs, now)
 }
 
+// signedIn returns the newest running language server that has an account
+// signed in, and its status. One signed out says so of itself alone.
+func (c *AntigravityCollector) signedIn(ctx context.Context) (antigravityHub, antigravityStatus, error) {
+	result := ErrAntigravityClosed
+	for _, hub := range c.hubs() {
+		var status antigravityStatus
+		err := c.query(ctx, hub, antigravityStatusPath, &status)
+		switch {
+		case err == nil && status.UserStatus.Email != "":
+			return hub, status, nil
+		case err == nil:
+			result = ErrAntigravitySignedOut
+		case !errors.Is(err, ErrAntigravityClosed) && !errors.Is(result, ErrAntigravitySignedOut):
+			result = err
+		}
+	}
+	return antigravityHub{}, antigravityStatus{}, result
+}
+
 // summaries asks every running language server signed in to email for its
 // quota summary, starting with hub.
 func (c *AntigravityCollector) summaries(ctx context.Context, hub antigravityHub, email string) []antigravitySummary {
 	var out []antigravitySummary
 	asked := map[int]bool{}
-	for _, candidate := range append([]antigravityHub{hub}, readAntigravityHubs(filepath.Join(AntigravityHome(c.GeminiHome), "daemon"))...) {
+	for _, candidate := range append([]antigravityHub{hub}, c.hubs()...) {
 		if asked[candidate.HTTPPort] {
 			continue
 		}
@@ -183,12 +198,12 @@ func (c *AntigravityCollector) summaries(ctx context.Context, hub antigravityHub
 		if candidate.HTTPPort != hub.HTTPPort {
 			// Another server may be signed in to another account.
 			var status antigravityStatus
-			if _, err := c.query(ctx, &candidate, antigravityStatusPath, &status); err != nil || status.UserStatus.Email != email {
+			if err := c.query(ctx, candidate, antigravityStatusPath, &status); err != nil || status.UserStatus.Email != email {
 				continue
 			}
 		}
 		var summary antigravitySummary
-		if _, err := c.query(ctx, &candidate, antigravitySummaryPath, &summary); err == nil && len(summary.Response.Groups) > 0 {
+		if err := c.query(ctx, candidate, antigravitySummaryPath, &summary); err == nil && len(summary.Response.Groups) > 0 {
 			out = append(out, summary)
 		}
 	}
@@ -292,47 +307,33 @@ func antigravityUsed(remaining *float64) float64 {
 	return math.Round((1-*remaining)*10000) / 100
 }
 
-// query calls one language server method, on hub when given, else on the
-// first discovered server that answers, and returns the hub it used.
-func (c *AntigravityCollector) query(ctx context.Context, hub *antigravityHub, path string, out any) (antigravityHub, error) {
-	hubs := []antigravityHub{}
-	if hub != nil {
-		hubs = append(hubs, *hub)
-	} else {
-		hubs = readAntigravityHubs(filepath.Join(AntigravityHome(c.GeminiHome), "daemon"))
-	}
-	if len(hubs) == 0 {
-		return antigravityHub{}, ErrAntigravityClosed
-	}
+// query calls one language server method. A discovery file outlives the server
+// that wrote it; one that does not answer is ErrAntigravityClosed.
+func (c *AntigravityCollector) query(ctx context.Context, hub antigravityHub, path string, out any) error {
 	body := []byte(`{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}`)
-	var lastErr error = ErrAntigravityClosed
-	for _, candidate := range hubs {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-			"http://127.0.0.1:"+strconv.Itoa(candidate.HTTPPort)+path, bytes.NewReader(body))
-		if err != nil {
-			return antigravityHub{}, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Connect-Protocol-Version", "1")
-		req.Header.Set("X-Codeium-Csrf-Token", candidate.CSRFToken)
-		res, err := c.client().Do(req)
-		if err != nil {
-			// Discovery files outlive the servers that wrote them.
-			continue
-		}
-		data, readErr := io.ReadAll(io.LimitReader(res.Body, 8<<20))
-		res.Body.Close()
-		if res.StatusCode != http.StatusOK || readErr != nil {
-			lastErr = fmt.Errorf("antigravity %s: HTTP %d", path[strings.LastIndex(path, "/")+1:], res.StatusCode)
-			continue
-		}
-		if err := json.Unmarshal(data, out); err != nil {
-			lastErr = err
-			continue
-		}
-		return candidate, nil
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		"http://127.0.0.1:"+strconv.Itoa(hub.HTTPPort)+path, bytes.NewReader(body))
+	if err != nil {
+		return err
 	}
-	return antigravityHub{}, lastErr
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Connect-Protocol-Version", "1")
+	req.Header.Set("X-Codeium-Csrf-Token", hub.CSRFToken)
+	res, err := c.client().Do(req)
+	if err != nil {
+		return ErrAntigravityClosed
+	}
+	defer res.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
+	if res.StatusCode != http.StatusOK || err != nil {
+		return fmt.Errorf("antigravity %s: HTTP %d", path[strings.LastIndex(path, "/")+1:], res.StatusCode)
+	}
+	return json.Unmarshal(data, out)
+}
+
+// hubs lists the language servers Antigravity started, newest first.
+func (c *AntigravityCollector) hubs() []antigravityHub {
+	return readAntigravityHubs(filepath.Join(AntigravityHome(c.GeminiHome), "daemon"))
 }
 
 // readAntigravityHubs lists the discovery files, newest first.

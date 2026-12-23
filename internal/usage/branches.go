@@ -2,6 +2,7 @@ package usage
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -227,7 +228,7 @@ func (s *Scanner) ensureSessionPoints(ctx context.Context, sessionID string) err
 		}
 		complete := true
 		for _, file := range files {
-			err := s.backfillFilePoints(ctx, sessionID, file)
+			err := s.recordFilePoints(ctx, sessionID, file)
 			if errors.Is(err, os.ErrNotExist) {
 				// The file may have moved; one found nowhere leaves the
 				// session open for when it turns up.
@@ -238,7 +239,7 @@ func (s *Scanner) ensureSessionPoints(ctx context.Context, sessionID string) err
 				err = os.ErrNotExist
 				if moved != "" {
 					file.Path = moved
-					err = s.backfillFilePoints(ctx, sessionID, file)
+					err = s.recordFilePoints(ctx, sessionID, file)
 				}
 				if errors.Is(err, os.ErrNotExist) {
 					complete = false
@@ -261,13 +262,22 @@ func (s *Scanner) ensureSessionPoints(ctx context.Context, sessionID string) err
 	return nil
 }
 
-func (s *Scanner) backfillFilePoints(ctx context.Context, sessionID string, file store.SessionFileCursor) error {
-	reader, err := openRollout(file.Path)
+// recordFilePoints records the snapshots of the part of a file that was counted.
+func (s *Scanner) recordFilePoints(ctx context.Context, sessionID string, file store.SessionFileCursor) error {
+	return s.eachFilePoint(ctx, file.Path, max(file.ReplayOffset, 0), file.Offset, func(state, last model.TokenUsage) error {
+		return s.Store.RecordSessionPoint(ctx, sessionID, state, last)
+	})
+}
+
+// eachFilePoint visits the session points the token counts between two offsets
+// of a file stand for.
+func (s *Scanner) eachFilePoint(ctx context.Context, path string, from, to int64, visit func(state, last model.TokenUsage) error) error {
+	reader, err := openRolloutAt(path, from)
 	if err != nil {
 		return err
 	}
 	defer reader.Close()
-	buffered := bufio.NewReaderSize(io.LimitReader(reader, file.Offset), 64<<10)
+	buffered := bufio.NewReaderSize(io.LimitReader(reader, to-from), 64<<10)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -288,14 +298,11 @@ func (s *Scanner) backfillFilePoints(ctx context.Context, sessionID string, file
 				len(payload.Info) > 0 && json.Unmarshal(payload.Info, &info) == nil {
 				total, last := info.Total.usage(), info.Last.usage()
 				if base, ok := requestOf(total, last); ok {
-					if err := s.Store.RecordSessionPoint(ctx, sessionID, total, last); err != nil {
-						return err
-					}
-					if err := s.Store.RecordSessionPoint(ctx, sessionID, base, model.TokenUsage{}); err != nil {
+					if err := cmp.Or(visit(total, last), visit(base, model.TokenUsage{})); err != nil {
 						return err
 					}
 				} else if validTokenUsage(total) {
-					if err := s.Store.RecordSessionPoint(ctx, sessionID, total, model.TokenUsage{}); err != nil {
+					if err := visit(total, model.TokenUsage{}); err != nil {
 						return err
 					}
 				}

@@ -120,7 +120,7 @@ func TestCodexCountingMinutesAreBackfilledOnce(t *testing.T) {
 	// The state an earlier version leaves, after a hand edit of the account.
 	used := first
 	for _, stmt := range []string{
-		`DELETE FROM meta WHERE key='codex_usage_accounts_rebuilt'`,
+		`DELETE FROM meta WHERE key='codex_readings_rebuilt'`,
 		`UPDATE windows SET account='edited'`,
 		`UPDATE codex_usage_accounts SET account='edited'`,
 	} {

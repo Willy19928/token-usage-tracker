@@ -257,7 +257,7 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 		// content, so only size and the prefix hash identify it.
 		sameTime := isCompressedRollout(info) || cursor.ModifiedNanos == info.ModTime().UnixNano()
 		if cursor.Offset >= info.Size() && cursor.Size == info.Size() && sameTime {
-			found, err := s.backfillJSONLModes(ctx, home, path, &cursor)
+			found, err := s.backfillJSONLModes(ctx, home, path, meta, &cursor, &result)
 			if err != nil {
 				return result, err
 			}
@@ -398,6 +398,7 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 			cursor.Offset = inspection.ReplayOffset
 			cursor.ReplayOffset = inspection.persistedReplayOffset()
 			cursor.Cumulative = inspection.Baseline
+			cursor.Rewrite.MetaAt = inspection.MetaAt
 			cursor.ServiceTier, cursor.SettingsModel = inspection.settingsBefore(inspection.ReplayOffset)
 			// Reading starts past the fork's own session_meta, which alone
 			// names the session's fork origin and model provider.
@@ -421,7 +422,7 @@ func (s *Scanner) scanFileTransaction(ctx context.Context, home, path string, me
 		}
 	}
 	if exists {
-		if _, err := s.backfillJSONLModes(ctx, home, path, &cursor); err != nil {
+		if _, err := s.backfillJSONLModes(ctx, home, path, meta, &cursor, &result); err != nil {
 			return result, err
 		}
 	}
@@ -671,7 +672,7 @@ func (s *Scanner) processRecord(
 		if err := s.inheritSessionProgress(ctx, cursor); err != nil {
 			return err
 		}
-		if offset == 0 && cursor.Rewrite.MetaAt == "" {
+		if offset == 0 {
 			cursor.Rewrite = store.RolloutRewrite{MetaAt: env.Timestamp, Opening: true}
 		}
 		cursor.ProjectPath = firstNonEmpty(payload.Cwd, cursor.ProjectPath, meta.ProjectPath)
@@ -709,7 +710,7 @@ func (s *Scanner) processRecord(
 		at, _ := parseTimestamp(env.Timestamp)
 		return s.applyThreadTier(ctx, home, cursor, payload.TurnID, s.recordTime(cursor, payload.TurnID, at))
 	case "token_usage_record":
-		closeOpening(cursor)
+		cursor.Rewrite.Opening = false
 		return s.processResponse(ctx, env, path, home, meta, cursor, result)
 	case "compacted":
 		return s.processCompacted(ctx, env, path, home, meta, cursor, result)
@@ -721,7 +722,10 @@ func (s *Scanner) processRecord(
 		switch payload.Type {
 		case "task_started", "task_complete":
 			// The turn's start, once known, times the tier applied at it.
-			if err := s.observeTurnTime(ctx, payload, cursor, result); err != nil || payload.Type != "task_started" {
+			if rewriteTurn(payload.TurnID) {
+				return nil
+			}
+			if err := s.observeTurnTime(ctx, payload, env.Timestamp, cursor, result); err != nil || payload.Type != "task_started" {
 				return err
 			}
 			enterTurn(cursor, payload.TurnID)
@@ -746,7 +750,8 @@ func (s *Scanner) processRecord(
 		if err != nil || !counted {
 			return err
 		}
-		closeOpening(cursor)
+		cursor.Rewrite.Opening = false
+		settleTimes(cursor, env.Timestamp)
 		trimmed, trimmedID := cursor.Rewrite.Trimmed, cursor.Rewrite.TrimmedID
 		cursor.Rewrite.Trimmed, cursor.Rewrite.TrimmedID = nil, ""
 		enterTurn(cursor, payload.TurnID)
@@ -1003,8 +1008,10 @@ func (s *Scanner) inheritSessionProgress(ctx context.Context, cursor *store.File
 }
 
 type rolloutInspection struct {
-	Owner        sessionMetaPayload
-	OwnerID      string
+	Owner   sessionMetaPayload
+	OwnerID string
+	// MetaAt is the outer timestamp of the owner's session_meta.
+	MetaAt       string
 	ForkedFromID string
 	ReplayOffset int64
 	Baseline     model.TokenUsage
@@ -1022,6 +1029,9 @@ type rolloutInspection struct {
 	// settings are the owner's own thread settings, which a fork can write
 	// before the copied parent history it replays.
 	settings []ownedSettings
+	// replayed are the parent's turns whose own start says they ran before the
+	// fork opened.
+	replayed []string
 }
 
 type ownedSettings struct {
@@ -1043,10 +1053,12 @@ func (in rolloutInspection) settingsBefore(offset int64) (tier, settingsModel st
 // inspectRollout reads only metadata and token_count records. A fork file owns
 // the first session_meta. Older writers put a copied parent session_meta after
 // the replayed token prefix. Newer multi-agent writers put it before a complete
-// parent transcript snapshot; the child's first UUIDv7 task_started record then
-// terminates that replay. Some writers omit both explicit boundaries; for those
-// files, the first total-last snapshot establishes an implicit inherited
-// baseline and the first last_token_usage remains child usage.
+// parent transcript snapshot; the child's first task_started record then
+// terminates that replay: one with a UUIDv7 no older than the child's, or, as
+// some turns have other IDs, one that started once the fork was open. Some
+// writers omit both explicit boundaries; for those files, the first total-last
+// snapshot establishes an implicit inherited baseline and the first
+// last_token_usage remains child usage.
 func (s *Scanner) inspectRollout(ctx context.Context, path string) (rolloutInspection, error) {
 	var out rolloutInspection
 	file, err := openRollout(path)
@@ -1102,7 +1114,7 @@ func (s *Scanner) inspectRollout(ctx context.Context, path string) (rolloutInspe
 					if json.Unmarshal(env.Payload, &payload) == nil {
 						candidate := firstNonEmpty(payload.ID, payload.SessionID)
 						if out.OwnerID == "" {
-							out.Owner = payload
+							out.Owner, out.MetaAt = payload, env.Timestamp
 							out.OwnerID = candidate
 							out.ForkedFromID = payload.ForkedFromID
 							if out.ForkedFromID == "" {
@@ -1133,10 +1145,17 @@ func (s *Scanner) inspectRollout(ctx context.Context, path string) (rolloutInspe
 							payload.ThreadID != "" && payload.ThreadID == out.OwnerID {
 							out.settings = append(out.settings, ownedSettings{recordStart, payload.ThreadSettings.tier(), payload.ThreadSettings.Model})
 						}
-						if parsed && payload.Type == "task_started" &&
-							uuidV7AtOrAfter(payload.TurnID, out.OwnerID) {
-							out.ReplayOffset = offset
-							return out, nil
+						if parsed && payload.Type == "task_started" && !rewriteTurn(payload.TurnID) {
+							opened, _ := parseTimestamp(out.MetaAt)
+							early := payload.StartedAt < opened.Unix()
+							if uuidV7AtOrAfter(payload.TurnID, out.OwnerID) ||
+								(!early && len(out.replayed) > 0 && out.legacyOffset == 0) {
+								out.ReplayOffset = recordStart
+								return out, nil
+							}
+							if early && payload.StartedAt > 0 {
+								out.replayed = append(out.replayed, payload.TurnID)
+							}
 						}
 						if payload.Type == "token_count" && len(payload.Info) > 0 {
 							var info tokenInfo

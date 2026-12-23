@@ -226,6 +226,17 @@ func TestAntigravityPricesSonnet46(t *testing.T) {
 	}
 }
 
+// Antigravity serves the Claude models at Anthropic's own rates.
+func TestAntigravityPricesClaude56(t *testing.T) {
+	for label, want := range map[string]int64{"Claude Opus 5.6 (Thinking)": 4000 + 5000 + 2000, "Claude Sonnet 5.6": 2000 + 2500 + 1000} {
+		record := AntigravityRecord{Model: normalizeAGModel(label), Totals: agTotals{Input: 1000, CacheCreation: 1000, Output: 100, Total: 2100}}
+		price := priceAntigravity(record, mustDate("2026-12-24T00:00:00Z"), nil, time.UTC)
+		if cost := price.RegularNano + price.CacheWriteNano + price.OutputNano; !price.Priced || cost != want*1000 {
+			t.Errorf("%s: %+v", label, price)
+		}
+	}
+}
+
 func TestAntigravityRoutingModelNeedsExplicitChoice(t *testing.T) {
 	reported := "gemini-pro-default"
 	record := AntigravityRecord{Model: "gemini-3.1-pro", ReportedModel: &reported, Totals: agTotals{Input: 10, Total: 10}}

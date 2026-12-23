@@ -182,7 +182,7 @@ func TestCodexRequestTimesAreBackfilledOnce(t *testing.T) {
 	f.collect(t)
 	for _, stmt := range []string{
 		`DELETE FROM codex_usage_accounts WHERE at<>` + fmt.Sprint(count.Unix()),
-		`DELETE FROM meta WHERE key='codex_usage_accounts_rebuilt'`,
+		`DELETE FROM meta WHERE key='codex_readings_rebuilt'`,
 	} {
 		if _, err := f.st.db.Exec(stmt); err != nil {
 			t.Fatal(err)

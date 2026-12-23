@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"tokenusage/internal/model"
 	"tokenusage/internal/store"
@@ -41,6 +42,7 @@ func (s *Scanner) processResponse(ctx context.Context, env envelope, path, home 
 	if err != nil {
 		return &recordError{err}
 	}
+	settleTimes(cursor, env.Timestamp)
 	at = s.recordTime(cursor, record.TurnID, at)
 	// The record names the turn it belongs to. A turn that opens with a
 	// compaction writes this record and its token_count before its own
@@ -124,18 +126,22 @@ func responseEventID(thread, response string) string {
 // turn can start, and a compaction opening it can write requests, before its
 // own turn_context: until then the file's model is still the earlier turn's.
 func enterTurn(cursor *store.FileCursor, turn string) {
-	if turn == "" || turn == cursor.TurnID {
+	if turn == "" || rewriteTurn(turn) || turn == cursor.TurnID {
 		return
 	}
 	cursor.ContextTurn = firstNonEmpty(cursor.ContextTurn, cursor.TurnID)
 	cursor.TurnID = turn
 }
 
+// rewriteTurn reports a turn that Codex names itself when it rewrites a
+// rollout, around the records of the turn it cut into.
+func rewriteTurn(turn string) bool { return strings.HasPrefix(turn, "rollout-") }
+
 // turnModel is the model serving the file's turn: its turn_context's, or for a
 // turn that has none yet, the model last applied to the thread. A turn already
 // running keeps its model even if the thread switched since.
 func turnModel(cursor *store.FileCursor, meta model.SessionInfo) string {
-	if cursor.ContextTurn != "" && cursor.ContextTurn != cursor.TurnID {
+	if cursor.TurnID != "" && cursor.ContextTurn != cursor.TurnID {
 		return firstNonEmpty(cursor.SettingsModel, cursor.Model, meta.Model)
 	}
 	return firstNonEmpty(cursor.Model, meta.Model)

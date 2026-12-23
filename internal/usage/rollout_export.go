@@ -2,11 +2,10 @@ package usage
 
 import (
 	"bufio"
-	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"os"
-	"strings"
 	"time"
 )
 
@@ -37,29 +36,43 @@ func ReadRecord(reader *bufio.Reader) (line []byte, consumed int64, complete boo
 	return line, consumed, complete, err
 }
 
-// RolloutOpenedAt is the outer timestamp of a rollout's session_meta line.
-// Codex repeats it on every record of a rollout it rewrote from a later
-// compaction window.
-func RolloutOpenedAt(path string) (time.Time, bool) {
+// RolloutOpening is what the session_meta that opens a rollout says of it.
+type RolloutOpening struct {
+	// Owner is the thread whose rollout it is.
+	Owner string
+	// At is the line's outer timestamp. Codex repeats it on every record of a
+	// rollout it rewrote.
+	At time.Time
+	// Fork is set when the rollout replays the history of the thread it was
+	// forked from before its own records.
+	Fork bool
+}
+
+// ReadRolloutOpening reads a rollout's first line. What that does not say, as
+// when it is not a complete session_meta, is left empty.
+func ReadRolloutOpening(path string) (opening RolloutOpening) {
 	file, err := openRollout(path)
 	if err != nil {
-		return time.Time{}, false
+		return opening
 	}
 	defer file.Close()
-	head := make([]byte, compactedHeadSize)
-	n, _ := io.ReadFull(file, head)
-	head = head[:n]
-	if end := bytes.IndexByte(head, '\n'); end >= 0 {
-		head = head[:end]
+	line, _, complete, _ := ReadRecord(bufio.NewReader(file))
+	var env envelope
+	var meta sessionMetaPayload
+	if !complete || json.Unmarshal(line, &env) != nil || env.Type != "session_meta" || json.Unmarshal(env.Payload, &meta) != nil {
+		return opening
 	}
-	fields := newCompactedFields()
-	fields.feed(head)
-	var at string
-	if fields.topLevelType() != "session_meta" || json.Unmarshal(fields.fields["timestamp"], &at) != nil {
-		return time.Time{}, false
-	}
-	parsed, err := parseTimestamp(at)
-	return parsed, err == nil
+	opening.Owner, opening.Fork = firstNonEmpty(meta.ID, meta.SessionID), meta.ForkedFromID != ""
+	opening.At, _ = parseTimestamp(env.Timestamp)
+	return opening
+}
+
+// ForkStart is where a fork's own records begin, as the accounting scanner
+// tells, or 0 while the rollout does not show that yet.
+func ForkStart(ctx context.Context, path string) (int64, error) {
+	scanner := Scanner{MaxRelevantRecord: defaultMaxRelevantRecord}
+	inspection, err := scanner.inspectRollout(ctx, path)
+	return inspection.ReplayOffset, err
 }
 
 // TurnClock follows the turns of a rollout's records, so a record of a
@@ -84,7 +97,7 @@ func (c *TurnClock) Observe(line []byte) (ended string) {
 			CompletedAt int64  `json:"completed_at"`
 		} `json:"payload"`
 	}
-	if json.Unmarshal(line, &record) != nil || record.Payload.TurnID == "" {
+	if json.Unmarshal(line, &record) != nil || record.Payload.TurnID == "" || rewriteTurn(record.Payload.TurnID) {
 		return ""
 	}
 	turn := record.Payload.TurnID
@@ -126,7 +139,7 @@ func (c *TurnClock) Turn() string { return c.turn }
 // unless at is the flattened time of a rewritten rollout and the turn reports
 // a later completion or, failing that, start.
 func (c *TurnClock) TimeOf(turn string, at, flat time.Time) time.Time {
-	if turn == "" || strings.HasPrefix(turn, "rollout-") || flat.IsZero() || !at.Equal(flat) {
+	if turn == "" || flat.IsZero() || !at.Equal(flat) {
 		return at
 	}
 	for _, times := range []map[string]int64{c.completed, c.started} {

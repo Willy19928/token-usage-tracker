@@ -141,7 +141,7 @@ func TestCodexUsageAccountsAreRebuiltOnce(t *testing.T) {
 		minute.Unix(): a, gone.Unix(): HistoryPrefix + "plus:1"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.st.db.Exec(`DELETE FROM meta WHERE key='codex_usage_accounts_rebuilt'`); err != nil {
+	if _, err := r.st.db.Exec(`DELETE FROM meta WHERE key='codex_readings_rebuilt'`); err != nil {
 		t.Fatal(err)
 	}
 	r.collect(switched.Add(20 * time.Minute))

@@ -406,3 +406,98 @@ func TestClaudeSidechainRowKeepsItsCountsWhenFoundInMain(t *testing.T) {
 		}
 	}
 }
+
+// Of two copies with the same counts, one can tell the thinking split and the
+// other how long the cache writes last: the request has both.
+func TestClaudeEqualCopiesCompleteEachOther(t *testing.T) {
+	split := claudeUsageLine("a", "2026-10-01T00:00:00Z", `{"input_tokens":10,"output_tokens":100,"output_tokens_details":{"thinking_tokens":60},"cache_creation_input_tokens":100}`)
+	lasting := claudeUsageLine("a", "2026-10-01T00:00:05Z", `{"input_tokens":10,"output_tokens":100,"cache_creation_input_tokens":100,`+
+		`"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":100}}`)
+	for _, lines := range [][2]string{{split, lasting}, {lasting, split}} {
+		for _, apart := range []bool{false, true} {
+			home := t.TempDir()
+			p := openClaudeHome(t, home)
+			writeLines(t, filepath.Join(home, "projects", "demo", "a.jsonl"), lines[0])
+			if apart {
+				scanOK(t, p)
+			}
+			writeLines(t, filepath.Join(home, "projects", "demo", "b.jsonl"), lines[1])
+			scanOK(t, p)
+			// 100 one-hour cache writes at 8 USD per million.
+			if e := p.Entries(); len(e) != 1 || e[0].Usage.ReasoningOutput != 60 || e[0].Usage.Output != 100 || e[0].Price.CacheWriteNano != 800_000 {
+				t.Errorf("apart %v: %+v", apart, e)
+			}
+		}
+	}
+}
+
+// Transcripts are read from the oldest on, whatever their names, so a repeated
+// request goes to the conversation that had it first. It stays there when that
+// transcript is written to again with the other, and when it is gone.
+func TestClaudeRepeatedRequestGoesToTheOldestTranscript(t *testing.T) {
+	home := t.TempDir()
+	const usage = `{"input_tokens":10,"output_tokens":50}`
+	line := claudeUsageLine("a", "2026-10-01T00:00:00Z", usage)
+	inOther := func(line string) string { return strings.Replace(line, `"sessionId":"s1"`, `"sessionId":"s2"`, 1) }
+	first, second := filepath.Join(home, "projects", "demo", "z.jsonl"), filepath.Join(home, "projects", "demo", "a.jsonl")
+	at := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	write := func(path string, modified time.Time, lines ...string) {
+		t.Helper()
+		writeLines(t, path, lines...)
+		if err := os.Chtimes(path, modified, modified); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(first, at, line)
+	write(second, at.Add(time.Hour), inOther(line))
+	p := openClaudeHome(t, home)
+	check := func(label string, total int) {
+		t.Helper()
+		scanOK(t, p)
+		found := 0
+		for _, e := range p.Entries() {
+			if e.Usage.Total == 60 && e.Session == hashText("s1") {
+				found++
+			}
+		}
+		if found != 1 || len(p.Entries()) != total {
+			t.Errorf("%s: %+v", label, p.Entries())
+		}
+	}
+	check("first scan", 1)
+	more := claudeUsageLine("b", "2026-10-01T02:00:00Z", `{"input_tokens":1,"output_tokens":1}`)
+	next := claudeUsageLine("c", "2026-10-01T03:00:00Z", `{"input_tokens":2,"output_tokens":1}`)
+	write(second, at.Add(2*time.Hour), inOther(line), inOther(more))
+	write(first, at.Add(3*time.Hour), line, next)
+	check("both written to again", 3)
+	if err := os.Remove(first); err != nil {
+		t.Fatal(err)
+	}
+	check("first gone", 3)
+	write(second, at.Add(4*time.Hour), inOther(line), inOther(more), "")
+	check("second read again", 3)
+}
+
+// A saved request whose transcript is gone keeps what only it told, and
+// follows the transcript when that has only moved.
+func TestClaudeSavedRequestOutlivesItsTranscript(t *testing.T) {
+	home := t.TempDir()
+	rich := claudeUsageLine("a", "2026-10-01T00:00:00Z", `{"input_tokens":10,"output_tokens":50,"output_tokens_details":{"thinking_tokens":20}}`)
+	poor := claudeUsageLine("a", "2026-10-01T00:00:00Z", `{"input_tokens":10,"output_tokens":50}`)
+	from, to := filepath.Join(home, "projects", "demo", "a.jsonl"), filepath.Join(home, "projects", "moved", "a.jsonl")
+	writeLines(t, from, rich)
+	p := openClaudeHome(t, home)
+	scanOK(t, p)
+	if err := os.Remove(from); err != nil {
+		t.Fatal(err)
+	}
+	writeLines(t, to, poor)
+	scanOK(t, p)
+	if e := p.Entries(); len(e) != 1 || e[0].Usage.ReasoningOutput != 20 {
+		t.Errorf("entries = %+v", e)
+	}
+	scanOK(t, p)
+	if scan := claudeScanState(t, p); scan.MissingSources != 0 {
+		t.Errorf("scan = %+v", scan)
+	}
+}

@@ -88,7 +88,7 @@ Codex 會把較舊的對話壓縮成同名的 `.jsonl.zst` 並刪除原檔。程
 
 ### 來源
 
-遞迴讀取 `~/.claude/projects` 與 `~/.config/claude/projects` 下的 JSONL，包含子代理與已同步到本機的 SSH 會話。`CLAUDE_CONFIG_DIR` 可改為其他資料夾（逗號分隔）。檔案最後一行若尚未寫完，留到下次掃描。
+遞迴讀取 `~/.claude/projects` 與 `~/.config/claude/projects` 下的 JSONL，包含子代理與已同步到本機的 SSH 會話。`CLAUDE_CONFIG_DIR` 可改為其他資料夾（逗號分隔）；同一請求出現在多個對話時，歸給最早的那個。檔案最後一行若尚未寫完，留到下次掃描。
 
 ### 去重與歸屬
 
@@ -183,13 +183,15 @@ Codex 會把較舊的對話壓縮成同名的 `.jsonl.zst` 並刪除原檔。程
 | gemini-3.5-flash-lite | 2026-07-21 | 0.30 | 2.50 | 0.03 | 未確認 |
 | gemini-3.8-flash | 2026-09-02 | 0.75 | 3.75 | 0.075 | 未確認 |
 | gemini-3.8-flash | 2027-01-01 | 1.50 | 7.50 | 0.15 | 未確認 |
+| claude-opus-5-6 | 推出時起 | 4 | 20 | 0.20 | 5 |
+| claude-sonnet-5-6 | 推出時起 | 2 | 10 | 0.10 | 2.50 |
 | claude-opus-4-6 | 2026-02-05 | 5 | 25 | 0.50 | 6.25 |
 | claude-opus-5-5 | 2026-09-22 | 4 | 20 | 0.20 | 5 |
 | claude-sonnet-5-5 | 2026-09-28 | 2 | 10 | 0.10 | 2.50 |
 | claude-sonnet-4-6 | 推出時起 | 3 | 15 | 0.30 | 3.75 |
 
 - 有快取寫入、但該模型的快取寫入費率未確認時，該筆標為未定價。
-- 路由模型 `gemini-pro-default` 只有在當次明確選擇「Gemini 3.1 Pro」時才計價，否則列為暫不計價。
+- 路由模型 `gemini-pro-default` 只有在最近一次選擇的是「Gemini 3.1 Pro」時才計價，否則列為暫不計價。
 - 可在「定價設定」的 Antigravity 頁把模型對應到內建模型、保持未定價，或填入自訂單價並指定生效日、結束日（不含）與提示門檻。手動設定優先於內建費率與自動對應。設定存在 Antigravity 帳本的 `pricing-overrides`。
 
 ## 「整體」如何合併

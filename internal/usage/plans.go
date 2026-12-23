@@ -66,15 +66,11 @@ func (s *Scanner) backfillPlans(ctx context.Context, path string, cursor store.F
 	}
 	start := int64(0)
 	if cursor.ForkedFromID != "" {
-		start = cursor.ReplayOffset
-		if start <= 0 {
-			inspection, err := s.inspectRollout(ctx, path)
-			if err != nil {
-				return err
-			}
-			start = inspection.ReplayOffset
+		inspection, err := s.inspectRollout(ctx, path)
+		if err != nil {
+			return err
 		}
-		if start <= 0 {
+		if start = inspection.ReplayOffset; start <= 0 {
 			// The fork's boundary is not known yet.
 			return nil
 		}

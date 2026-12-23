@@ -46,8 +46,9 @@ const providerBackfillVersion = "2"
 // scan does: a request record moves the file to its turn, and a token count
 // with no usage names no plan. Version 4 reads them again because a turn's
 // start moves the file to it too: a compaction's token count can follow
-// before the turn's own context.
-const planBackfillVersion = "4"
+// before the turn's own context. Version 5 reads them again from a fork's
+// first turn on, and without the turns a rewrite adds.
+const planBackfillVersion = "5"
 
 func migrateProviders(ctx context.Context, tx *sql.Tx) error {
 	if err := execMigration(ctx, tx,

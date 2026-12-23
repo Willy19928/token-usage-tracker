@@ -205,7 +205,7 @@ All three ledgers are append-only: once usage is recorded it stays, even after t
 | `TOKEN_USAGE_HOME` | Service folder; must be a dedicated empty folder |
 | `TOKEN_USAGE_TIMEZONE` | Accounting time zone used when the statistics database is first created, e.g. `Asia/Taipei` |
 | `TOKEN_USAGE_LANG` | CLI language: `en` or `zh-TW` |
-| `CLAUDE_CONFIG_DIR` | Claude Code config folder(s), comma-separated |
+| `CLAUDE_CONFIG_DIR` | Claude Code config folder(s), comma-separated; the limits use the first one with a login |
 | `CLAUDE_TRACKER_DATA` | Claude Code ledger folder |
 | `ANTIGRAVITY_TRACKER_HOME` | Antigravity folder (default `~/.gemini`) |
 | `ANTIGRAVITY_TRACKER_DATA` | Antigravity ledger folder |

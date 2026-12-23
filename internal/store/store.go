@@ -640,6 +640,17 @@ func (s *Store) DeleteCopiedEvent(ctx context.Context, id, session string, usage
 	return err
 }
 
+// DeleteTurnEvents removes the events a session counted from path in turns.
+func (s *Store) DeleteTurnEvents(ctx context.Context, path, session string, turns []string) error {
+	for _, turn := range turns {
+		if _, err := s.writer().ExecContext(ctx, `DELETE FROM usage_events WHERE session_id=? AND turn_id=? AND origin_path=?`,
+			session, turn, path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type classificationCorrectionRow struct {
 	id     string
 	before model.TokenUsage

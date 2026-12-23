@@ -3,6 +3,7 @@ package ledger
 import (
 	"context"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -97,5 +98,59 @@ func TestAntigravityArchivedCopyAcrossASecondCountsOnce(t *testing.T) {
 	}
 	if got := p.Entries(); len(got) != 2 {
 		t.Fatalf("entries = %+v, want steps 1 and 2 once each", got)
+	}
+}
+
+// A step reporting only the routing ID ran on the latest choice, whether the
+// conversation is read with its transcript, with one trimmed at its start, or
+// from its database alone.
+func TestAntigravityRoutedStepTakesTheLatestChoiceEitherWay(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	step := func(idx int64, label string) agTestStep {
+		return agTestStep{idx: idx, at: at.Add(time.Duration(idx) * time.Minute), model: agRoutingModel, label: label,
+			genUsage: agTestUsageID(100, 0, 0, 10, "resp-"+strconv.FormatInt(idx, 10))}
+	}
+	for name, first := range map[string]int{"whole": 1, "trimmed": 3, "database alone": 0} {
+		home := t.TempDir()
+		writeAntigravityDB(t, filepath.Join(home, "antigravity", "conversations", "conv-1.db"),
+			step(1, "Gemini 3.1 Pro (High)"), step(2, ""), step(3, ""))
+		if first > 0 {
+			var lines []string
+			for idx := first; idx <= 3; idx++ {
+				lines = append(lines, agPlannerLine(idx, at.Add(time.Duration(idx)*time.Minute).Format(time.RFC3339), 100, 10))
+			}
+			writeLines(t, agTranscriptPath(home, "conv-1"), lines...)
+		}
+		entries := antigravityEntries(t, openAntigravityHome(t, home))
+		if len(entries) != 3 {
+			t.Errorf("%s: entries = %+v", name, entries)
+		}
+		for id, e := range entries {
+			if e.Model != "gemini-3.1-pro" || !e.Price.Priced {
+				t.Errorf("%s: step %s = %s %+v", name, id, e.Model, e.Price)
+			}
+		}
+	}
+}
+
+// Not every source of a response tells its cache writes: a copy without them
+// is still the same response.
+func TestAntigravityCopyWithoutCacheWritesCountsOnce(t *testing.T) {
+	ctx := context.Background()
+	p := openAntigravityHome(t, t.TempDir())
+	for id, payload := range map[string]string{
+		"a": `"tokenSource":"transcript-counters","totals":{"input_tokens":10,"total_tokens":10}`,
+		"b": `"responseId":"resp-1","tokenSource":"gen-metadata","totals":{"input_tokens":10,"cache_creation_input_tokens":5,"total_tokens":15}`,
+	} {
+		if _, err := p.ledger.db.ExecContext(ctx, `INSERT INTO records(id,payload) VALUES(?,?)`, id, `{`+payload+
+			`,"stepIndex":1,"timestamp":"2026-12-05T00:00:00Z","line":1,"model":"gemini-4-neon","precision":"recorded","session":"s1"}`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.Entries(); len(got) != 1 || got[0].Usage.CacheWriteInput != 5 {
+		t.Fatalf("entries = %+v, want the one with cache writes", got)
 	}
 }

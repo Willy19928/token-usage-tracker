@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"tokenusage/internal/model"
@@ -250,7 +249,10 @@ func (s *Scanner) processCompacted(ctx context.Context, env envelope, path, home
 	if opening && payload.WindowNumber > 1 && !foreign {
 		cursor.Rewrite.Rewritten = true
 	}
-	closeOpening(cursor)
+	cursor.Rewrite.Opening = false
+	if !foreign {
+		settleTimes(cursor, env.Timestamp)
+	}
 	if cursor.Model == "" {
 		// The rewrite puts this record before the turn's own settings.
 		cursor.Model = payload.previousModel()
@@ -305,15 +307,18 @@ func (s *Scanner) processCompacted(ctx context.Context, env envelope, path, home
 	return err
 }
 
-// closeOpening ends the opening of a file, after which a compacted record no
-// longer marks a rewrite. The state of a file that was not rewritten is dropped.
-func closeOpening(cursor *store.FileCursor) {
-	if !cursor.Rewrite.Opening {
+// settleTimes tells from the file's first request, written at, whether Codex
+// rewrote the file with its session_meta time on every record: no request is
+// that quick. Another thread's compacted context, which a new guardian opens
+// on, is written at once and tells nothing.
+func settleTimes(cursor *store.FileCursor, at string) {
+	if cursor.Rewrite.MetaAt == "" || cursor.Rewrite.Flat {
 		return
 	}
-	cursor.Rewrite.Opening = false
-	if !cursor.Rewrite.Rewritten {
-		cursor.Rewrite = store.RolloutRewrite{}
+	if at == cursor.Rewrite.MetaAt {
+		cursor.Rewrite.Flat = true
+	} else {
+		cursor.Rewrite.MetaAt = ""
 	}
 }
 
@@ -340,7 +345,7 @@ func (s *Scanner) bookTrimmedWindow(ctx context.Context, first model.UsageEvent,
 // session_meta time on every record, so a record of a turn that has started
 // takes the turn's own start time instead.
 func (s *Scanner) recordTime(cursor *store.FileCursor, turnID string, at time.Time) time.Time {
-	if !cursor.Rewrite.Rewritten || turnID == "" {
+	if cursor.Rewrite.MetaAt == "" || turnID == "" {
 		return at
 	}
 	flat, err := parseTimestamp(cursor.Rewrite.MetaAt)
@@ -359,9 +364,9 @@ func (s *Scanner) recordTime(cursor *store.FileCursor, turnID string, at time.Ti
 // by the rewrite has no task_started, so only the second step applies to it.
 // A task_complete that leaves out its start has it from the turn's
 // task_started, read earlier in the file.
-func (s *Scanner) observeTurnTime(ctx context.Context, payload eventPayload, cursor *store.FileCursor, result *fileScanResult) error {
+func (s *Scanner) observeTurnTime(ctx context.Context, payload eventPayload, at string, cursor *store.FileCursor, result *fileScanResult) error {
 	turn := payload.TurnID
-	if !cursor.Rewrite.Rewritten || turn == "" || strings.HasPrefix(turn, "rollout-") {
+	if cursor.Rewrite.MetaAt == "" || turn == "" {
 		return nil
 	}
 	flat, err := parseTimestamp(cursor.Rewrite.MetaAt)
@@ -370,6 +375,10 @@ func (s *Scanner) observeTurnTime(ctx context.Context, payload eventPayload, cur
 	}
 	switch payload.Type {
 	case "task_started":
+		// A turn can start before the first request tells the file is flat.
+		if at != cursor.Rewrite.MetaAt {
+			return nil
+		}
 		if started := time.Unix(payload.StartedAt, 0).UTC(); payload.StartedAt > 0 && started.After(flat) {
 			if s.turnStarts == nil {
 				s.turnStarts = map[string]time.Time{}
@@ -377,6 +386,9 @@ func (s *Scanner) observeTurnTime(ctx context.Context, payload eventPayload, cur
 			s.turnStarts[turn] = started
 		}
 	case "task_complete":
+		if !cursor.Rewrite.Flat {
+			return nil
+		}
 		// The turn's events end at its completion, whether they were read
 		// before its start was known (flattened) or after (at its start).
 		started := payload.StartedAt
