@@ -88,7 +88,7 @@ Codex 會把較舊的對話壓縮成同名的 `.jsonl.zst` 並刪除原檔。程
 
 ### 來源
 
-遞迴讀取 `~/.claude/projects` 與 `~/.config/claude/projects` 下的 JSONL，包含子代理與已同步到本機的 SSH 會話。`CLAUDE_CONFIG_DIR` 可改為其他資料夾（逗號分隔）；同一請求出現在多個對話時，歸給最早的那個。檔案最後一行若尚未寫完，留到下次掃描。
+遞迴讀取 `~/.claude/projects` 與 `~/.config/claude/projects` 下的 JSONL，包含子代理與已同步到本機的 SSH 會話。`CLAUDE_CONFIG_DIR` 可改為其他資料夾（逗號分隔）；同一請求出現在多個對話時，歸給最早的那個（看對話內的紀錄時間，不看檔案修改時間）。檔案最後一行若尚未寫完，留到下次掃描。
 
 ### 去重與歸屬
 

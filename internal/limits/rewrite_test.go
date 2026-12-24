@@ -70,7 +70,8 @@ func TestCodexRewrittenRolloutReadingsTakeTurnTimes(t *testing.T) {
 
 // A rewritten rollout that grows is read again from its start when a new
 // reading belongs to a turn begun in the part already read: only that part
-// says when the turn ran.
+// says when the turn ran. Until the turn tells its end, only its first reading
+// has a time.
 func TestCodexRewrittenRolloutGrowingInATurnKeepsItsTime(t *testing.T) {
 	st := openTestStore(t)
 	home := t.TempDir()
@@ -99,14 +100,21 @@ func TestCodexRewrittenRolloutGrowingInATurnKeepsItsTime(t *testing.T) {
 	if err := collector.Collect(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(head+rateLine(flat, "plus", nil, weekly(13))), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := collector.Collect(ctx); err != nil {
-		t.Fatal(err)
-	}
-	windows, err := st.Windows(ctx, Codex)
-	if err != nil || len(windows) != 1 || windows[0].LastPercent != 13 || !windows[0].LastSeen.Equal(flat.Add(7200*time.Second)) {
-		t.Fatalf("windows = %+v %v", windows, err)
+	end := fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"turn_aborted","turn_id":%q,"completed_at":%d}}`+"\n", at, turn, flat.Unix()+7300)
+	for _, step := range []struct {
+		body    string
+		percent float64
+		seconds time.Duration
+	}{{head + rateLine(flat, "plus", nil, weekly(13)), 12, 7200}, {head + rateLine(flat, "plus", nil, weekly(13)) + end, 13, 7300}} {
+		if err := os.WriteFile(path, []byte(step.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := collector.Collect(ctx); err != nil {
+			t.Fatal(err)
+		}
+		windows, err := st.Windows(ctx, Codex)
+		if err != nil || len(windows) != 1 || windows[0].LastPercent != step.percent || !windows[0].LastSeen.Equal(flat.Add(step.seconds*time.Second)) {
+			t.Fatalf("windows = %+v %v", windows, err)
+		}
 	}
 }

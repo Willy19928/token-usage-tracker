@@ -439,6 +439,7 @@ func TestClaudeRepeatedRequestGoesToTheOldestTranscript(t *testing.T) {
 	const usage = `{"input_tokens":10,"output_tokens":50}`
 	line := claudeUsageLine("a", "2026-10-01T00:00:00Z", usage)
 	inOther := func(line string) string { return strings.Replace(line, `"sessionId":"s1"`, `"sessionId":"s2"`, 1) }
+	// The one continued from is named last, and the oldest file is the copy.
 	first, second := filepath.Join(home, "projects", "demo", "z.jsonl"), filepath.Join(home, "projects", "demo", "a.jsonl")
 	at := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	write := func(path string, modified time.Time, lines ...string) {
@@ -448,8 +449,9 @@ func TestClaudeRepeatedRequestGoesToTheOldestTranscript(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(first, at, line)
-	write(second, at.Add(time.Hour), inOther(line))
+	more := claudeUsageLine("b", "2026-10-01T02:00:00Z", `{"input_tokens":1,"output_tokens":1}`)
+	write(first, at.Add(time.Hour), line)
+	write(second, at, inOther(line), inOther(more))
 	p := openClaudeHome(t, home)
 	check := func(label string, total int) {
 		t.Helper()
@@ -464,8 +466,7 @@ func TestClaudeRepeatedRequestGoesToTheOldestTranscript(t *testing.T) {
 			t.Errorf("%s: %+v", label, p.Entries())
 		}
 	}
-	check("first scan", 1)
-	more := claudeUsageLine("b", "2026-10-01T02:00:00Z", `{"input_tokens":1,"output_tokens":1}`)
+	check("first scan", 2)
 	next := claudeUsageLine("c", "2026-10-01T03:00:00Z", `{"input_tokens":2,"output_tokens":1}`)
 	write(second, at.Add(2*time.Hour), inOther(line), inOther(more))
 	write(first, at.Add(3*time.Hour), line, next)
@@ -499,5 +500,93 @@ func TestClaudeSavedRequestOutlivesItsTranscript(t *testing.T) {
 	scanOK(t, p)
 	if scan := claudeScanState(t, p); scan.MissingSources != 0 {
 		t.Errorf("scan = %+v", scan)
+	}
+}
+
+// A conversation written to again after another was continued from it, or
+// restored from a backup, is the newer file; what the other repeats is still
+// its own. So it is when the copy, which stopped earlier, names it.
+func TestClaudeCopiedRequestsStayWithTheConversationThatMadeThem(t *testing.T) {
+	const usage = `{"input_tokens":10,"output_tokens":50}`
+	request := func(session, id, hour string) string {
+		return strings.Replace(claudeUsageLine(id, "2026-10-01T"+hour+":00:00Z", usage), `"sessionId":"s1"`, `"sessionId":"`+session+`"`, 1)
+	}
+	for name, copied := range map[string][]string{
+		"its end":             {request("copy", "b", "02"), request("copy", "c", "03")},
+		"its start, named so": {request("original", "a", "01"), request("original", "b", "02")},
+	} {
+		home := t.TempDir()
+		original, other := filepath.Join(home, "projects", "demo", "original.jsonl"), filepath.Join(home, "projects", "demo", "copy.jsonl")
+		writeLines(t, original, request("original", "a", "01"), request("original", "b", "02"), request("original", "c", "03"), request("original", "d", "09"))
+		writeLines(t, other, copied...)
+		old := time.Date(2026, 10, 1, 4, 0, 0, 0, time.UTC)
+		if err := os.Chtimes(other, old, old); err != nil {
+			t.Fatal(err)
+		}
+		p := openClaudeHome(t, home)
+		scanOK(t, p)
+		rows, err := p.ledger.records(context.Background())
+		if err != nil || len(rows) != 4 {
+			t.Fatalf("%s: %d rows %v", name, len(rows), err)
+		}
+		for _, row := range rows {
+			var r ClaudeRecord
+			if err := jsonUnmarshal(row.Payload, &r); err != nil || r.Session != hashText("original") || r.Source != hashText(original) {
+				t.Errorf("%s: %+v %v", name, r, err)
+			}
+		}
+	}
+}
+
+// A transcript that moved is not missing, from the scan that finds it on.
+func TestClaudeMovedTranscriptIsNotMissing(t *testing.T) {
+	home := t.TempDir()
+	from, to := filepath.Join(home, "projects", "demo", "a.jsonl"), filepath.Join(home, "projects", "moved", "a.jsonl")
+	line := claudeUsageLine("a", "2026-10-01T00:00:00Z", `{"input_tokens":10,"output_tokens":50}`)
+	writeLines(t, from, line)
+	p := openClaudeHome(t, home)
+	scanOK(t, p)
+	if err := os.Remove(from); err != nil {
+		t.Fatal(err)
+	}
+	scanOK(t, p)
+	if scan := claudeScanState(t, p); scan.MissingSources != 1 {
+		t.Errorf("gone: %+v", scan)
+	}
+	writeLines(t, to, line)
+	scanOK(t, p)
+	if scan := claudeScanState(t, p); scan.MissingSources != 0 || len(p.Entries()) != 1 {
+		t.Errorf("moved: %+v", scan)
+	}
+}
+
+// A later copy that wrote as much to the cache without saying for how long
+// leaves that as it was told before.
+func TestClaudeLaterCopyKeepsTheCacheDuration(t *testing.T) {
+	told := ClaudeRecord{ID: "a", Timestamp: "2026-10-01T00:00:00.000Z", Totals: claudeTotals{Input: 1, CacheCreation: 30, Output: 5}, Cache5m: 10, Cache1h: 20, CacheDurationKnown: true}
+	later := ClaudeRecord{ID: "a", Timestamp: "2026-10-01T00:00:01.000Z", Totals: claudeTotals{Input: 1, CacheCreation: 30, Output: 9}, Cache5m: 30}
+	for _, pair := range [][2]ClaudeRecord{{told, later}, {later, told}} {
+		if kept, ok := mergeClaudeCopies(pair[0], pair[1]); !ok || kept.Totals.Output != 9 || !kept.CacheDurationKnown || kept.Cache5m != 10 || kept.Cache1h != 20 {
+			t.Errorf("kept = %+v %v", kept, ok)
+		}
+	}
+	later.Totals.CacheCreation, later.Cache5m = 40, 40
+	if kept, _ := mergeClaudeCopies(told, later); kept.CacheDurationKnown || kept.Cache5m != 40 {
+		t.Errorf("more written: %+v", kept)
+	}
+}
+
+// Blanks in CLAUDE_CONFIG_DIR name no folder, least of all the current one.
+func TestClaudeRootsPassOverBlanks(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", a+", ,"+b+",")
+	if got := claudeRoots(); !slices.Equal(got, []string{a, b}) {
+		t.Errorf("roots = %v", got)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", " , ")
+	blank := claudeRoots()
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	if got := claudeRoots(); len(got) != 2 || !slices.Equal(got, blank) {
+		t.Errorf("without folders = %v, by default = %v", blank, got)
 	}
 }

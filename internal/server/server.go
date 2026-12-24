@@ -862,9 +862,6 @@ func parseFilterIn(query url.Values, loc *time.Location) (model.Filter, error) {
 			filter.UntilDate = value
 		}
 	}
-	if !filter.Since.IsZero() && !filter.Until.IsZero() && !filter.Since.Before(filter.Until) {
-		return filter, fmt.Errorf("until: 結束時間必須晚於開始時間 / End time must be after start time")
-	}
 	if value := query.Get("date"); value != "" {
 		if !isDateOnly(value) {
 			return filter, fmt.Errorf("date: 無效日期 %q", value)
@@ -893,6 +890,11 @@ func parseFilterIn(query url.Values, loc *time.Location) (model.Filter, error) {
 				filter.Until = dayEnd
 			}
 		}
+	}
+	// A date outside the range leaves nothing, like a range that ends before
+	// it starts.
+	if !filter.Since.IsZero() && !filter.Until.IsZero() && !filter.Since.Before(filter.Until) {
+		return filter, fmt.Errorf("until: 結束時間必須晚於開始時間 / End time must be after start time")
 	}
 	filter.Mode = query.Get("mode")
 	if filter.Mode != "" && filter.Mode != "regular" && filter.Mode != "fast" && filter.Mode != "unknown" {

@@ -111,7 +111,7 @@ func (c *TurnClock) Observe(line []byte) (ended string) {
 		}
 		c.opened[turn] = true
 		c.remember(&c.started, turn, record.Payload.StartedAt)
-	case record.Payload.Type == "task_complete":
+	case record.Payload.Type == "task_complete", record.Payload.Type == "turn_aborted":
 		c.remember(&c.started, turn, record.Payload.StartedAt)
 		c.remember(&c.completed, turn, record.Payload.CompletedAt)
 		return turn
@@ -131,6 +131,17 @@ func (c *TurnClock) remember(times *map[string]int64, turn string, at int64) {
 
 // Started reports whether the turn's start was among the records read.
 func (c *TurnClock) Started(turn string) bool { return c.opened[turn] }
+
+// Ended reports whether the turn told when it ended.
+func (c *TurnClock) Ended(turn string) bool { return c.completed[turn] > 0 }
+
+// Begun is when the turn told it started, zero when it did not.
+func (c *TurnClock) Begun(turn string) time.Time {
+	if c.started[turn] == 0 {
+		return time.Time{}
+	}
+	return time.Unix(c.started[turn], 0).UTC()
+}
 
 // Turn is the turn of the records read last.
 func (c *TurnClock) Turn() string { return c.turn }

@@ -281,8 +281,8 @@ func TestCodexUsageRangesLookPastTheEnd(t *testing.T) {
 	}
 }
 
-// An account takes in only history of its own plan. Its own reading of a
-// second stays, and the merged window keeps what each copy knew.
+// An account takes in only history of its own plan. Of two readings of one
+// second the higher stays, and the merged window keeps what each copy knew.
 func TestAdoptedHistoryKeepsWhatIsKnown(t *testing.T) {
 	st := openTestStore(t)
 	ctx := context.Background()
@@ -315,8 +315,8 @@ func TestAdoptedHistoryKeepsWhatIsKnown(t *testing.T) {
 		t.Fatalf("window = %+v", w)
 	}
 	var percent float64
-	if err := st.db.QueryRowContext(ctx, `SELECT used_percent FROM readings WHERE account='acct' AND observed_at=100`).Scan(&percent); err != nil || percent != 5 {
-		t.Fatalf("own reading = %v %v", percent, err)
+	if err := st.db.QueryRowContext(ctx, `SELECT used_percent FROM readings WHERE account='acct' AND observed_at=100`).Scan(&percent); err != nil || percent != 7 {
+		t.Fatalf("reading of both = %v %v", percent, err)
 	}
 	var left int
 	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM readings WHERE account LIKE ? AND account<>?`, HistoryPrefix+"%", other).Scan(&left); err != nil || left != 0 {
@@ -332,6 +332,7 @@ func TestCursorColumnsAreAdded(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, stmt := range []string{`ALTER TABLE file_cursors DROP COLUMN modified`, `ALTER TABLE file_cursors DROP COLUMN flat`,
+		`ALTER TABLE file_cursors DROP COLUMN counter_input`, `ALTER TABLE file_cursors DROP COLUMN counter_told`,
 		`INSERT INTO file_cursors(path,offset,size,boundary) VALUES('p',10,10,'x')`} {
 		if _, err := st.db.Exec(stmt); err != nil {
 			t.Fatal(err)

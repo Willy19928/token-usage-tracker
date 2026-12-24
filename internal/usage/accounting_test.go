@@ -65,7 +65,7 @@ func accountingToken(n, last int64) string {
 }
 
 func TestTurnCountersSmallerEqualLargerAndRestart(t *testing.T) {
-	for _, next := range []int64{50, 100, 200} {
+	for _, next := range []int64{50, 101, 200} {
 		t.Run(fmt.Sprint(next), func(t *testing.T) {
 			st, home, path := accountingFixture(t)
 			appendAccounting(t, path, accountingMeta+accountingTurn("one")+accountingToken(100, 100))
@@ -113,7 +113,11 @@ func TestMixedCounterBoundariesReevaluateEachTurn(t *testing.T) {
 				{"six", 250, 50, 410},   // Session continuity can return after that reset.
 				{"seven", 300, 50, 460},
 				{"eight", 300, 300, 760}, // Equal totals can still be a proven fresh counter.
-				{"nine", 300, 300, 1060},
+				{"nine", 300, 300, 760},  // The same request over again is only a repeated snapshot,
+				{"ten", 300, 300, 760},   // in every turn that repeats it,
+				{"ten", 320, 320, 1080},  // and leaves open whether the turn's counter is fresh.
+				{"eleven", 320, 320, 1080},
+				{"eleven", 330, 10, 1090},
 			}
 			for _, step := range steps {
 				appendAccounting(t, path, accountingTurn(step.turn)+accountingToken(step.total, step.last))
@@ -128,7 +132,7 @@ func TestMixedCounterBoundariesReevaluateEachTurn(t *testing.T) {
 				if _, err := (&Scanner{Store: st}).Scan(ctx, []string{home}, false); err != nil {
 					t.Fatal(err)
 				}
-				accountingTotal(t, st, 1060)
+				accountingTotal(t, st, 1090)
 			}
 			if warnings, err := st.Warnings(ctx, 100); err != nil || len(warnings) != 0 {
 				t.Fatalf("unexpected warnings: %v, %v", warnings, err)
@@ -234,7 +238,7 @@ func TestIngestFailureRollsBackEventModesAndCursor(t *testing.T) {
 			if _, err = db.Exec(`CREATE TRIGGER fail_ingest BEFORE ` + failure.target + ` BEGIN SELECT RAISE(FAIL,'injected disk error'); END`); err != nil {
 				t.Fatal(err)
 			}
-			appendAccounting(t, path, accountingTurn("two")+accountingToken(100, 100))
+			appendAccounting(t, path, accountingTurn("two")+accountingToken(90, 90))
 			if _, err = scan.Scan(ctx, []string{home}, false); err == nil {
 				t.Fatal("storage error was swallowed")
 			}
@@ -253,7 +257,7 @@ func TestIngestFailureRollsBackEventModesAndCursor(t *testing.T) {
 			if _, err = scan.Scan(ctx, []string{home}, false); err != nil {
 				t.Fatal(err)
 			}
-			accountingTotal(t, st, 200)
+			accountingTotal(t, st, 190)
 		})
 	}
 }

@@ -47,8 +47,9 @@ const providerBackfillVersion = "2"
 // with no usage names no plan. Version 4 reads them again because a turn's
 // start moves the file to it too: a compaction's token count can follow
 // before the turn's own context. Version 5 reads them again from a fork's
-// first turn on, and without the turns a rewrite adds.
-const planBackfillVersion = "5"
+// first turn on, and without the turns a rewrite adds. Version 6 drops the
+// plans a fork was given for its parent's turns.
+const planBackfillVersion = "6"
 
 func migrateProviders(ctx context.Context, tx *sql.Tx) error {
 	if err := execMigration(ctx, tx,
@@ -161,6 +162,16 @@ func (s *Store) ReplaceTurnPlans(ctx context.Context, session string, turns []st
 		}
 	}
 	return commit()
+}
+
+// DeleteTurnPlans removes the plans of turns that are not the session's own.
+func (s *Store) DeleteTurnPlans(ctx context.Context, session string, turns map[string]bool) error {
+	for turn := range turns {
+		if _, err := s.writer().ExecContext(ctx, `DELETE FROM turn_plans WHERE session_id=? AND turn_id=?`, session, turn); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) PlanFileChecked(ctx context.Context, path string) (bool, error) {

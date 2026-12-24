@@ -59,8 +59,9 @@
   }
 
   async function action(endpoint, body) {
+    // status is null until the service has answered once.
     const previousAutoCheck = status?.auto_check;
-    if (endpoint === "preferences" && Object.hasOwn(body, "auto_check")) status.auto_check = body.auto_check;
+    if (status && endpoint === "preferences" && Object.hasOwn(body, "auto_check")) status.auto_check = body.auto_check;
     generation++;
     pending = true;
     render();
@@ -68,16 +69,16 @@
       status = await api(`/api/v1/updates/${endpoint}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       if (endpoint === "preferences" && Object.hasOwn(body, "download_dir")) { directoryDirty = false; toast(t("update.directorySaved")); }
     } catch (error) {
-      if (endpoint === "preferences") status.auto_check = previousAutoCheck;
+      if (status && endpoint === "preferences") status.auto_check = previousAutoCheck;
       // Installing stops the service, which can cut the answer off; an answer
       // that refuses starts nothing.
-      if (endpoint === "install" && !error.status) status.phase = "installing";
+      if (status && endpoint === "install" && !error.status) status.phase = "installing";
       toast(error.message, true);
     } finally { pending = false; render(); schedule(); }
   }
 
   ["#updateButton", "#reviewUpdate"].forEach((id) => $(id).addEventListener("click", () => { openDialog(dialog); refresh(); }));
-  $("#dismissUpdate").addEventListener("click", () => { writeStorage("token-usage-update-dismissed", status.latest_version); render(); });
+  $("#dismissUpdate").addEventListener("click", () => { if (!status) return; writeStorage("token-usage-update-dismissed", status.latest_version); render(); });
   $("#checkUpdates").addEventListener("click", () => action("check", {}));
   $("#autoCheckUpdates").addEventListener("change", (event) => action("preferences", { auto_check: event.target.checked }));
   $("#updateDownloadDir").addEventListener("input", () => { directoryDirty = true; render(); });
@@ -86,6 +87,7 @@
   $("#resetUpdateDirectory").addEventListener("click", () => action("preferences", {download_dir: ""}));
   $("#openUpdateDirectory").addEventListener("click", () => action("open-directory", {}));
   $("#copyUpdateDirectory").addEventListener("click", async () => {
+    if (!status) return;
     try { await navigator.clipboard.writeText(status.download_dir); toast(t("update.directoryCopied")); }
     catch { toast(t("update.copyFailed"), true); }
   });

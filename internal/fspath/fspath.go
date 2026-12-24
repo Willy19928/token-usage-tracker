@@ -35,6 +35,16 @@ func Key(path string) string {
 // Same reports whether two paths name the same location.
 func Same(a, b string) bool { return Key(a) == Key(b) }
 
+// SplitList is the folders a comma-separated setting names, without the blanks.
+func SplitList(value string) (paths []string) {
+	for _, path := range strings.Split(value, ",") {
+		if path = strings.TrimSpace(path); path != "" {
+			paths = append(paths, path)
+		}
+	}
+	return paths
+}
+
 // SQLiteURI names a database file as a file: URI with the given query,
 // including drive-letter and UNC paths on Windows.
 func SQLiteURI(path, rawQuery string) string {

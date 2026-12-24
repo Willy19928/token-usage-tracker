@@ -477,6 +477,16 @@ func TestParseFilterDateUsesOneLocalNaturalDay(t *testing.T) {
 	if _, err := parseFilterIn(url.Values{"date": {"2026-07-40"}}, time.Local); err == nil {
 		t.Fatal("expected invalid date error")
 	}
+	// A range the date is not in is an error, not a day without use.
+	for _, values := range []url.Values{
+		{"date": {"2026-07-30"}, "since": {"2026-07-29T12:00:00+08:00"}, "until": {"2026-07-29T13:00:00+08:00"}},
+		{"date": {"2026-07-30"}, "since": {"2026-07-01"}, "until": {"2026-07-30"}},
+		{"date": {"2026-07-30"}, "since": {"2026-07-31"}},
+	} {
+		if filter, err := parseFilterIn(values, time.Local); err == nil {
+			t.Errorf("%v gives %v to %v", values, filter.Since, filter.Until)
+		}
+	}
 }
 
 func TestCSVTextNeutralizesSpreadsheetFormulas(t *testing.T) {

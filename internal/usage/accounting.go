@@ -5,7 +5,6 @@ import (
 	"errors"
 	"maps"
 	"os"
-	"time"
 
 	"tokenusage/internal/model"
 	"tokenusage/internal/store"
@@ -16,13 +15,9 @@ type recordError struct{ error }
 func (s *Scanner) scanFile(ctx context.Context, home, path string, meta model.SessionInfo, info os.FileInfo) (fileScanResult, error) {
 	var result fileScanResult
 	var unreadable map[string]bool
-	var turnStarts map[string]time.Time
 	err := s.Store.Ingest(ctx, func(tx *store.Store) error {
-		// A turn's start can be read in one scan and its completion in a
-		// later one, so the starts outlive the file transaction.
 		worker := &Scanner{Store: tx, MaxRelevantRecord: s.MaxRelevantRecord, Now: s.Now,
-			rolloutHome: s.rolloutHome, rollouts: s.rollouts, pointsUnreadable: maps.Clone(s.pointsUnreadable),
-			turnStarts: maps.Clone(s.turnStarts)}
+			rolloutHome: s.rolloutHome, rollouts: s.rollouts, pointsUnreadable: maps.Clone(s.pointsUnreadable)}
 		if worker.pointsUnreadable == nil {
 			worker.pointsUnreadable = map[string]bool{}
 		}
@@ -33,14 +28,13 @@ func (s *Scanner) scanFile(ctx context.Context, home, path string, meta model.Se
 			return err
 		}
 		result, err = worker.scanFileTransaction(ctx, home, path, meta, info)
-		turnStarts = worker.turnStarts
 		return err
 	})
 	if err != nil {
 		return fileScanResult{}, err
 	}
 	// Kept only once the transaction that looked for the files commits.
-	s.pointsUnreadable, s.turnStarts = unreadable, turnStarts
+	s.pointsUnreadable = unreadable
 	return result, nil
 }
 
@@ -73,6 +67,20 @@ func selectCounterScope(cursor *store.FileCursor, info tokenInfo) (unverified bo
 	}
 	cursor.Accounting.LastTurnID = cursor.TurnID
 	return unverified
+}
+
+// oneRequest reports a snapshot whose counter holds only its last request.
+func (i tokenInfo) oneRequest() bool { return i.Total.usage().Equal(i.Last.usage()) }
+
+// resentSnapshot reports a new turn's token count that only repeats the last
+// snapshot, of a counter that holds one request. A turn can write it before its
+// first request, or without making one, as at a usage limit. A new request of
+// the thread has more to read than the one before it, so it cannot have the
+// same counts.
+func resentSnapshot(cursor *store.FileCursor, info tokenInfo) bool {
+	last := cursor.Accounting
+	return last.LastTurnID != "" && last.LastTurnID != cursor.TurnID && last.OneRequest && info.oneRequest() &&
+		!cursor.Cumulative.IsZero() && info.Total.usage().Equal(cursor.Cumulative)
 }
 
 func isRecordError(err error) bool {

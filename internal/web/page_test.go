@@ -17,7 +17,7 @@ func pageSource(t *testing.T, names ...string) string {
 	source := strings.ReplaceAll(string(data), "\r\n", "\n")
 	var out strings.Builder
 	for _, name := range names {
-		pattern := `(?ms)^(?:function ` + name + `\(.*?^\}$|(?:const|let) ` + name + ` = (?:[^\n]*;$|.*?^\};$))`
+		pattern := `(?ms)^(?:(?:async )?function ` + name + `\(.*?^\}$|(?:const|let) ` + name + ` = (?:[^\n]*;$|.*?^\};$))`
 		match := regexp.MustCompile(pattern).FindString(source)
 		if match == "" {
 			t.Fatalf("app.js has no %s", name)
@@ -76,5 +76,72 @@ func TestPageLimitSegments(t *testing.T) {
 	check("without a reset", segments([{ t: at(1) }, { t: at(2) }, { t: at(3), resets_at: at(8) }, { t: at(9) }]),
 		[[2, at(1), at(3)], [1, at(3), at(8)], [1, at(9), at(23)]]);
 	check("drifting resets, out of order", segments([{ t: at(4), resets_at: at(8, 1) }, { t: at(3), resets_at: at(8) }]), [[2, at(3), at(8)]]);
+	`)
+}
+
+// The hour and the day looked at have their own time: the date chosen in the
+// filters does not narrow what is asked about them. The other filters do.
+func TestPageChosenDateLeavesOtherDaysAlone(t *testing.T) {
+	runPage(t, pageSource(t, "pad2", "dateKey", "dateFromKey", "addDays", "monthStart", "monthBounds", "emptyUsage", "usageTotal",
+		"filterQuery", "apiURL", "scheduleHourlyContext", "loadDaily", "loadDailySelection")+`
+	const asked = [];
+	const api = async (url) => { asked.push(url.replace(/^.*\?/, "")); return { points: [] }; };
+	const node = { setAttribute() {}, removeAttribute() {}, classList: { add() {} } };
+	const $ = () => node, t = (key) => key, escapeHTML = t, i18n = { formatDate: () => "" };
+	const renderHourlyContext = () => {}, renderDayDetail = () => {}, renderCalendar = () => {}, chooseDailySelection = () => {}, syncDailyNavigator = () => {};
+	let hourlyContextTimer;
+	const state = { provider: "codex", requestSerial: { hourlyContext: 0, daily: 0, day: 0 }, filters: { date: "2026-12-20", model: "m" },
+		hourlyPointDate: "", monthCursor: dateFromKey("2026-12-01"), selectedDate: "", dailyInitialSelection: true };
+	const last = () => Object.fromEntries(new URLSearchParams(asked.at(-1)));
+	const common = { provider: "codex", model: "m" }, priced = { ...common, cost_basis: "codex_fast_weighted" };
+	(async () => {
+		scheduleHourlyContext({ start: new Date("2026-12-19T03:00:00Z"), date: "x", usage: { input: 5, output: 1 } }, { immediate: true });
+		check("hour", last(), { model: "m", since: "2026-12-19T03:00:00.000Z", until: "2026-12-19T04:00:00.000Z", provider: "codex", cost_basis: "codex_fast_weighted" });
+		await loadDailySelection("2026-12-19");
+		check("day", last(), { model: "m", since: "2026-12-19", until: "2026-12-20", bucket: "day", provider: "codex", cost_basis: "codex_fast_weighted" });
+		await loadDaily();
+		check("month and history", asked.slice(-2).map((query) => new URLSearchParams(query).get("since") + " " + new URLSearchParams(query).get("date")), ["2026-12-01 null", "null null"]);
+		check("other views", filterQuery({ since: "2026-12-01", until: "2026-12-31" }), "date=2026-12-20&model=m");
+	})();
+	`)
+}
+
+// The selected range button is the range on screen.
+func TestPageSelectedLimitsRange(t *testing.T) {
+	runPage(t, pageSource(t, "chooseLimitsRange")+`
+	const buttons = ["1", "7", "custom"].map((limitsDays) => ({ dataset: { limitsDays }, on: false, classList: { toggle(_, on) { this.owner.on = on; } } }));
+	buttons.forEach((button) => { button.classList.owner = button; });
+	const $$ = () => buttons, state = {};
+	let loads = 0;
+	const loadLimits = () => { loads++; };
+	for (const days of ["1", "custom"]) {
+		chooseLimitsRange(days);
+		check(days, buttons.filter((button) => button.on).map((button) => button.dataset.limitsDays), [state.limitsDays]);
+	}
+	check("loads", loads, 2);
+	`)
+}
+
+// The update dialog can be used before the service has answered once.
+func TestPageUpdatesBeforeTheFirstAnswer(t *testing.T) {
+	data, err := assets.ReadFile("static/updates.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runPage(t, `
+	const nodes = {}, posted = [], written = [];
+	const $ = (id) => nodes[id] ||= { on: {}, target: {}, value: "", addEventListener(type, handler) { this.on[type] = handler; }, classList: { toggle() {} } };
+	const document = { hidden: true, addEventListener() {} }, window = document;
+	const api = async (path, options) => { if (options) posted.push(path); throw new Error("offline"); };
+	const t = (key) => key, toast = () => {}, openDialog = () => {}, serverText = t, readStorage = () => "", writeStorage = (...entry) => written.push(entry);
+	const wait = setTimeout;
+	globalThis.setTimeout = () => 0;
+	globalThis.navigator = { clipboard: { writeText: (text) => written.push(text) } };
+	`+string(data)+`
+	wait(async () => {
+		$("#autoCheckUpdates").on.change({ target: { checked: true } });
+		for (const id of ["checkUpdates", "saveUpdateDirectory", "resetUpdateDirectory", "openUpdateDirectory", "copyUpdateDirectory", "dismissUpdate", "installUpdate"]) await $("#" + id).on.click();
+		wait(() => check("asked and written", [posted.length, written], [5, []]), 20);
+	}, 20);
 	`)
 }

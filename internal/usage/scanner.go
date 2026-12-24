@@ -39,14 +39,13 @@ type Scanner struct {
 	Now               func() time.Time
 	mu                sync.Mutex
 	busy              atomic.Bool
-	turnBaselines     map[string]bool      // private to one file transaction
-	pointsReady       map[string]bool      // sessions whose earlier points are recorded
-	pointsUnreadable  map[string]bool      // sessions with a read file found nowhere in this process
-	rolloutHome       string               // the home being scanned
-	rollouts          map[string][]string  // its rollouts by file name
-	lastPlan          string               // the turn plan recorded last, to skip repeats
-	lastTurnMode      string               // the turn and tier recorded last, to skip repeats
-	turnStarts        map[string]time.Time // inner start times of a rewritten rollout's turns
+	turnBaselines     map[string]bool     // private to one file transaction
+	pointsReady       map[string]bool     // sessions whose earlier points are recorded
+	pointsUnreadable  map[string]bool     // sessions with a read file found nowhere in this process
+	rolloutHome       string              // the home being scanned
+	rollouts          map[string][]string // its rollouts by file name
+	lastPlan          string              // the turn plan recorded last, to skip repeats
+	lastTurnMode      string              // the turn and tier recorded last, to skip repeats
 }
 
 type ScanResult struct {
@@ -90,7 +89,7 @@ func (s *Scanner) Scan(ctx context.Context, homes []string, rebuild bool) (ScanR
 			return ScanResult{}, err
 		}
 		// Everything is read again from the start.
-		s.pointsUnreadable, s.turnStarts = nil, nil
+		s.pointsUnreadable = nil
 	} else if reason, required, err := s.Store.HistoricalRebuildReason(ctx); err != nil {
 		return ScanResult{}, err
 	} else if required {
@@ -720,7 +719,7 @@ func (s *Scanner) processRecord(
 			return &recordError{err}
 		}
 		switch payload.Type {
-		case "task_started", "task_complete":
+		case "task_started", "task_complete", "turn_aborted":
 			// The turn's start, once known, times the tier applied at it.
 			if rewriteTurn(payload.TurnID) {
 				return nil
@@ -751,7 +750,10 @@ func (s *Scanner) processRecord(
 			return err
 		}
 		cursor.Rewrite.Opening = false
-		settleTimes(cursor, env.Timestamp)
+		// The counter a thread opens on is copied with it, not a request.
+		if inherited := cursor.Rewrite.Inherited; inherited == nil || !info.Total.usage().Equal(*inherited) {
+			settleTimes(cursor, env.Timestamp)
+		}
 		trimmed, trimmedID := cursor.Rewrite.Trimmed, cursor.Rewrite.TrimmedID
 		cursor.Rewrite.Trimmed, cursor.Rewrite.TrimmedID = nil, ""
 		enterTurn(cursor, payload.TurnID)
@@ -762,24 +764,12 @@ func (s *Scanner) processRecord(
 		if err := s.recordPlan(ctx, cursor.SessionID, cursor.TurnID, payload.RateLimits); err != nil {
 			return err
 		}
-		// A new context can resend the preceding response's unchanged snapshot
-		// before its own first response. Do not interpret that mirror as a turn
-		// counter reset. Independent response identities still count a genuinely
-		// new request with the same vector; legacy-only resets remain unchanged.
-		previousTurn := cursor.Accounting.LastTurnID
-		if previousTurn != "" && previousTurn != cursor.TurnID &&
-			info.Total.usage().Equal(cursor.Cumulative) && info.Last.usage().Equal(cursor.Cumulative) {
-			known, err := s.Store.ResponseUsageKnown(ctx, cursor.SessionID, previousTurn, info.Last.usage())
-			if err != nil {
-				return err
-			}
-			if known {
-				cursor.Accounting.Scope = "session"
-				cursor.Accounting.LastTurnID = cursor.TurnID
-				result.Duplicates++
-				return s.Store.PutSessionProgress(ctx, cursor.SessionID, cursor.Segment, cursor.Cumulative, cursor.Accounting)
-			}
+		// The turn's first request still tells whether its counter restarted.
+		if resentSnapshot(cursor, info) {
+			result.Duplicates++
+			return nil
 		}
+		cursor.Accounting.OneRequest = info.oneRequest()
 		unverifiedBoundary := selectCounterScope(cursor, info)
 		if detailed, err := s.Store.ResponseTurn(ctx, cursor.SessionID, cursor.TurnID); err != nil {
 			return err
@@ -1029,9 +1019,10 @@ type rolloutInspection struct {
 	// settings are the owner's own thread settings, which a fork can write
 	// before the copied parent history it replays.
 	settings []ownedSettings
-	// replayed are the parent's turns whose own start says they ran before the
-	// fork opened.
-	replayed []string
+	// replayed is set once a turn that began before the fork opened was read,
+	// and copied holds every turn named before the fork's own records.
+	replayed bool
+	copied   map[string]bool
 }
 
 type ownedSettings struct {
@@ -1095,6 +1086,7 @@ func (s *Scanner) inspectRollout(ctx context.Context, path string) (rolloutInspe
 					var payload turnContextPayload
 					if json.Unmarshal(env.Payload, &payload) == nil {
 						contextTurn, contextOffset = payload.TurnID, recordStart
+						out.copiedTurn(payload.TurnID)
 					}
 				case "token_usage_record":
 					var payload responseUsageRecord
@@ -1107,6 +1099,7 @@ func (s *Scanner) inspectRollout(ctx context.Context, path string) (rolloutInspe
 						if contextTurn == payload.TurnID {
 							out.ReplayOffset = contextOffset
 						}
+						delete(out.copied, payload.TurnID)
 						return out, nil
 					}
 				case "session_meta":
@@ -1147,15 +1140,16 @@ func (s *Scanner) inspectRollout(ctx context.Context, path string) (rolloutInspe
 						}
 						if parsed && payload.Type == "task_started" && !rewriteTurn(payload.TurnID) {
 							opened, _ := parseTimestamp(out.MetaAt)
-							early := payload.StartedAt < opened.Unix()
+							// A turn that does not tell its start is the parent's.
+							started := payload.StartedAt > 0 && payload.StartedAt >= opened.Unix()
 							if uuidV7AtOrAfter(payload.TurnID, out.OwnerID) ||
-								(!early && len(out.replayed) > 0 && out.legacyOffset == 0) {
+								(started && (out.replayed || out.modernPrefix) && out.legacyOffset == 0) {
 								out.ReplayOffset = recordStart
+								delete(out.copied, payload.TurnID)
 								return out, nil
 							}
-							if early && payload.StartedAt > 0 {
-								out.replayed = append(out.replayed, payload.TurnID)
-							}
+							out.replayed = out.replayed || (payload.StartedAt > 0 && !started)
+							out.copiedTurn(payload.TurnID)
 						}
 						if payload.Type == "token_count" && len(payload.Info) > 0 {
 							var info tokenInfo
@@ -1200,8 +1194,20 @@ func (in rolloutInspection) finalize() rolloutInspection {
 		in.ReplayOffset = in.implicitOffset
 		in.Baseline = in.implicitBaseline
 		in.Implicit = true
+		in.copied = nil
 	}
 	return in
+}
+
+// copiedTurn notes a turn named before the fork's own records.
+func (in *rolloutInspection) copiedTurn(turn string) {
+	if turn == "" || in.legacyOffset > 0 {
+		return
+	}
+	if in.copied == nil {
+		in.copied = map[string]bool{}
+	}
+	in.copied[turn] = true
 }
 
 func uuidV7AtOrAfter(candidate, owner string) bool {
@@ -1739,6 +1745,7 @@ func interestingProbe(probe []byte) bool {
 		bytes.Contains(probe, []byte(`"turn_context"`)) ||
 		bytes.Contains(probe, []byte(`"task_started"`)) ||
 		bytes.Contains(probe, []byte(`"task_complete"`)) ||
+		bytes.Contains(probe, []byte(`"turn_aborted"`)) ||
 		bytes.Contains(probe, []byte(`"thread_settings_applied"`)) ||
 		bytes.Contains(probe, []byte(`"token_usage_record"`)) ||
 		bytes.Contains(probe, []byte(`"token_count"`))

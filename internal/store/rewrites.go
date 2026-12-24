@@ -18,6 +18,9 @@ type RolloutRewrite struct {
 	MetaAt string `json:"meta_at,omitempty"`
 	// Flat is set when it does: the turns' own times then tell when.
 	Flat bool `json:"flat,omitempty"`
+	// TurnStarts are the starts, in Unix seconds, of its turns that have not
+	// ended.
+	TurnStarts map[string]int64 `json:"turn_starts,omitempty"`
 	// Opening is set while nothing but metadata has been read.
 	Opening bool `json:"opening,omitempty"`
 	// Rewritten marks a file that opened with a later compaction window.
@@ -36,7 +39,8 @@ func migrateRewrites(ctx context.Context, tx *sql.Tx) error {
 }
 
 // RetimeTurnEvents moves a turn's events that are still at one of the times
-// from, the flattened time or the turn's start, to the turn's own time to.
+// from, the flattened time or the turn's start, to the turn's own time to,
+// and with them the time its thread settings were applied.
 func (s *Store) RetimeTurnEvents(ctx context.Context, sessionID, turnID string, to time.Time, from ...time.Time) (int64, error) {
 	if sessionID == "" || turnID == "" || to.IsZero() {
 		return 0, nil
@@ -56,6 +60,10 @@ func (s *Store) RetimeTurnEvents(ctx context.Context, sessionID, turnID string, 
 		}
 		n, _ := result.RowsAffected()
 		moved += n
+		if _, err := s.writer().ExecContext(ctx, `UPDATE turn_service_modes SET since=? WHERE session_id=? AND turn_id=?
+			AND mode_source='jsonl_thread_settings' AND since=?`, to.Unix(), sessionID, turnID, at.Unix()); err != nil {
+			return moved, err
+		}
 	}
 	return moved, nil
 }

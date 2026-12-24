@@ -58,13 +58,14 @@ func (s *Scanner) recordPlan(ctx context.Context, session, turn string, raw json
 
 // backfillPlans records the turn plans of the part of a file read before
 // plans were kept. A fork's own records start after the parent history it
-// replays, whose plans are the parent's.
+// replays, whose plans are the parent's; earlier versions could give those to
+// the fork.
 func (s *Scanner) backfillPlans(ctx context.Context, path string, cursor store.FileCursor) error {
 	checked, err := s.Store.PlanFileChecked(ctx, path)
 	if err != nil || checked || cursor.SessionID == "" {
 		return err
 	}
-	start := int64(0)
+	start, copied := int64(0), map[string]bool(nil)
 	if cursor.ForkedFromID != "" {
 		inspection, err := s.inspectRollout(ctx, path)
 		if err != nil {
@@ -74,6 +75,7 @@ func (s *Scanner) backfillPlans(ctx context.Context, path string, cursor store.F
 			// The fork's boundary is not known yet.
 			return nil
 		}
+		copied = inspection.copied
 	}
 	if cursor.Offset > start {
 		f, err := openRolloutAt(path, start)
@@ -161,6 +163,12 @@ func (s *Scanner) backfillPlans(ctx context.Context, path string, cursor store.F
 		// The file's turns are read again in full, so what they say replaces
 		// a "no plan" recorded for them by earlier rules.
 		if err := s.Store.ReplaceTurnPlans(ctx, cursor.SessionID, seen, items); err != nil {
+			return err
+		}
+		for _, turn := range seen {
+			delete(copied, turn)
+		}
+		if err := s.Store.DeleteTurnPlans(ctx, cursor.SessionID, copied); err != nil {
 			return err
 		}
 	}

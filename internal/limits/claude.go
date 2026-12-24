@@ -66,12 +66,7 @@ var claudeLimits = []struct {
 // claudeConfigDir is the configuration folder CLAUDE_CONFIG_DIR sets, or "".
 // Of several, which only this program takes, it is the first with a login.
 func claudeConfigDir() string {
-	var dirs []string
-	for _, dir := range strings.Split(os.Getenv("CLAUDE_CONFIG_DIR"), ",") {
-		if dir = strings.TrimSpace(dir); dir != "" {
-			dirs = append(dirs, dir)
-		}
-	}
+	dirs := fspath.SplitList(os.Getenv("CLAUDE_CONFIG_DIR"))
 	for _, dir := range dirs {
 		if _, err := os.Stat(filepath.Join(dir, claudeCredentials)); err == nil {
 			return dir

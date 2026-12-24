@@ -83,7 +83,10 @@ func migrateServiceModes(ctx context.Context, tx *sql.Tx) error {
 // reads them again to move the requests a turn made before its turn_context to
 // that turn and its model, to time every rollout Codex rewrote with one time on
 // every record by its turns, and to count forks from their own first turn.
-const modeBackfillVersion = "9"
+// Version 10 reads them again to end such a rollout's interrupted turns when
+// they were, to remove a snapshot a new turn repeated and was counted for, and
+// to find the first turn of a fork whose parent's turns do not tell their start.
+const modeBackfillVersion = "10"
 
 // SessionFileBefore returns the turn and the thread's service tier where the
 // session's file read just before path left off: the one whose name sorts

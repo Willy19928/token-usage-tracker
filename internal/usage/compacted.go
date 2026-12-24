@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"time"
 
 	"tokenusage/internal/model"
@@ -309,8 +310,8 @@ func (s *Scanner) processCompacted(ctx context.Context, env envelope, path, home
 
 // settleTimes tells from the file's first request, written at, whether Codex
 // rewrote the file with its session_meta time on every record: no request is
-// that quick. Another thread's compacted context, which a new guardian opens
-// on, is written at once and tells nothing.
+// that quick. Another thread's compacted context and counter, which a new
+// guardian opens on, are written at once and tell nothing.
 func settleTimes(cursor *store.FileCursor, at string) {
 	if cursor.Rewrite.MetaAt == "" || cursor.Rewrite.Flat {
 		return
@@ -318,7 +319,7 @@ func settleTimes(cursor *store.FileCursor, at string) {
 	if at == cursor.Rewrite.MetaAt {
 		cursor.Rewrite.Flat = true
 	} else {
-		cursor.Rewrite.MetaAt = ""
+		cursor.Rewrite.MetaAt, cursor.Rewrite.TurnStarts = "", nil
 	}
 }
 
@@ -352,18 +353,33 @@ func (s *Scanner) recordTime(cursor *store.FileCursor, turnID string, at time.Ti
 	if err != nil || !at.Equal(flat) {
 		return at
 	}
-	if started, ok := s.turnStarts[turnID]; ok && started.After(flat) {
+	if started := time.Unix(cursor.Rewrite.TurnStarts[turnID], 0).UTC(); started.After(flat) {
 		return started
 	}
 	return at
 }
 
+// withTurnStart returns starts with the turn's start, or without the turn at 0.
+// The map given stays as it is: a record that fails takes its cursor back.
+func withTurnStart(starts map[string]int64, turn string, at int64) map[string]int64 {
+	starts = maps.Clone(starts)
+	if at <= 0 {
+		delete(starts, turn)
+		return starts
+	}
+	if starts == nil {
+		starts = map[string]int64{}
+	}
+	starts[turn] = at
+	return starts
+}
+
 // observeTurnTime keeps the inner times of a rewritten rollout's turns. A
 // record takes its turn's start time when that is known, and every event of
-// the turn moves to its completion time once task_complete is read. A turn cut
+// the turn moves to its end once task_complete or turn_aborted is read. A turn cut
 // by the rewrite has no task_started, so only the second step applies to it.
-// A task_complete that leaves out its start has it from the turn's
-// task_started, read earlier in the file.
+// An end that leaves out the start has it from the turn's task_started, read
+// earlier in the file.
 func (s *Scanner) observeTurnTime(ctx context.Context, payload eventPayload, at string, cursor *store.FileCursor, result *fileScanResult) error {
 	turn := payload.TurnID
 	if cursor.Rewrite.MetaAt == "" || turn == "" {
@@ -379,23 +395,20 @@ func (s *Scanner) observeTurnTime(ctx context.Context, payload eventPayload, at 
 		if at != cursor.Rewrite.MetaAt {
 			return nil
 		}
-		if started := time.Unix(payload.StartedAt, 0).UTC(); payload.StartedAt > 0 && started.After(flat) {
-			if s.turnStarts == nil {
-				s.turnStarts = map[string]time.Time{}
-			}
-			s.turnStarts[turn] = started
+		if payload.StartedAt > flat.Unix() {
+			cursor.Rewrite.TurnStarts = withTurnStart(cursor.Rewrite.TurnStarts, turn, payload.StartedAt)
 		}
-	case "task_complete":
+	case "task_complete", "turn_aborted":
 		if !cursor.Rewrite.Flat {
 			return nil
 		}
 		// The turn's events end at its completion, whether they were read
 		// before its start was known (flattened) or after (at its start).
 		started := payload.StartedAt
-		if known, ok := s.turnStarts[turn]; ok && started <= 0 {
-			started = known.Unix()
+		if started <= 0 {
+			started = cursor.Rewrite.TurnStarts[turn]
 		}
-		delete(s.turnStarts, turn)
+		cursor.Rewrite.TurnStarts = withTurnStart(cursor.Rewrite.TurnStarts, turn, 0)
 		at := payload.CompletedAt
 		if at <= 0 {
 			at = started

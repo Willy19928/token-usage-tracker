@@ -408,7 +408,7 @@ function invalidateDataCache() {
 function filterQuery(extra = {}, filters = state.filters) {
   const query = new URLSearchParams();
   const values = { ...filters, ...extra };
-  if (filters.date) {
+  if (values.date) {
     if (/^\d{4}-\d{2}-\d{2}$/.test(String(values.since || ""))) delete values.since;
     if (/^\d{4}-\d{2}-\d{2}$/.test(String(values.until || ""))) delete values.until;
   }
@@ -885,7 +885,8 @@ function scheduleHourlyContext(point, { immediate = false } = {}) {
     try {
       const report = await api(apiURL("/api/v1/cost-estimate", {
         since: point.start.toISOString(),
-        until: end.toISOString()
+        until: end.toISOString(),
+        date: ""
       }));
       if (serial !== state.requestSerial.hourlyContext || state.hourlyPointDate !== point.date) return;
       renderHourlyContext(report, point);
@@ -1135,6 +1136,8 @@ function renderOverviewModels(models) {
   }).join("");
 }
 
+// The calendar has its own month and day: every request here leaves out the
+// date chosen in the filters.
 async function loadDaily({ preserve = false } = {}) {
   const serial = ++state.requestSerial.daily;
   const bounds = monthBounds();
@@ -1143,12 +1146,12 @@ async function loadDaily({ preserve = false } = {}) {
   if (!preserve) $("#calendarGrid").innerHTML = `<div class="empty-state">${escapeHTML(t("dynamic.monthLoading"))}</div>`;
   $("#view-daily").setAttribute("aria-busy", "true");
   try {
-    const report = await api(apiURL("/api/v1/cost-estimate", { ...bounds, bucket: "day" }));
+    const report = await api(apiURL("/api/v1/cost-estimate", { ...bounds, bucket: "day", date: "" }));
     if (serial !== state.requestSerial.daily) return;
     if (state.dailyInitialSelection && !(report.points || []).some((point) => usageTotal(point.usage) > 0)) {
       // Finding the latest active day only needs the lightweight token series;
       // an all-history cost estimate would unnecessarily price every event.
-      const history = await api(apiURL("/api/v1/timeseries", { bucket: "day" }));
+      const history = await api(apiURL("/api/v1/timeseries", { bucket: "day", date: "" }));
       if (serial !== state.requestSerial.daily) return;
       const latestPoint = [...(history.points || [])].reverse().find((point) => usageTotal(point.usage) > 0);
       const latest = latestPoint && (latestPoint.date || dateKey(new Date(latestPoint.time)));
@@ -1300,7 +1303,7 @@ async function loadDailySelection(date) {
   const point = state.monthReport?.points?.find((item) => item.date === date) || { date, usage: emptyUsage(), estimate: {} };
   renderDayDetail(point, null, true);
   try {
-    const report = await api(apiURL("/api/v1/cost-estimate", { since: date, until: dateKey(addDays(date, 1)), bucket: "day" }));
+    const report = await api(apiURL("/api/v1/cost-estimate", { since: date, until: dateKey(addDays(date, 1)), bucket: "day", date: "" }));
     if (serial !== state.requestSerial.day || date !== state.selectedDate) return;
     renderDayDetail(report.points?.find((item) => item.date === date) || point, report);
   } catch (error) {
@@ -2249,6 +2252,13 @@ function openLimitsRange() {
   $("#limitsRangeStart").focus();
 }
 
+// The selected button is the range on screen: a custom one once it is sent.
+function chooseLimitsRange(days) {
+  state.limitsDays = days;
+  $$("[data-limits-days]").forEach((button) => button.classList.toggle("selected", button.dataset.limitsDays === days));
+  loadLimits();
+}
+
 async function loadLimitsOverview({ preserve = false } = {}) {
   const serial = ++state.requestSerial.limits;
   if (!preserve) {
@@ -2844,11 +2854,9 @@ function setupEvents() {
   $("#brandButton").addEventListener("click", () => switchView("overview"));
   $$("[data-limits-days]").forEach((button) => button.addEventListener("click", () => {
     const value = button.dataset.limitsDays;
-    $$("[data-limits-days]").forEach((item) => item.classList.toggle("selected", item === button));
     if (value === "custom") return openLimitsRange();
-    state.limitsDays = Number(value);
     $("#limitsRangeForm").hidden = true;
-    loadLimits();
+    chooseLimitsRange(value);
   }));
   $("#limitsRangeNow").addEventListener("click", () => { $("#limitsRangeEnd").value = measuredMinute(new Date()); });
   $("#limitsRangeForm").addEventListener("submit", (event) => {
@@ -2861,8 +2869,7 @@ function setupEvents() {
     $("#limitsRangeError").hidden = !error;
     if (error) return $("#limitsRangeEnd").focus();
     state.limitsCustom = { since, until };
-    state.limitsDays = "custom";
-    loadLimits();
+    chooseLimitsRange("custom");
   });
   $("#limitsAccount").addEventListener("change", (event) => {
     const value = event.target.value;

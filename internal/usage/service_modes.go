@@ -49,10 +49,10 @@ func recordMode(cursor *store.FileCursor) model.ServiceMode {
 // offset, and brings what that version recorded to the current rules: the
 // turns' service modes, the turn and model of the requests a turn made before
 // its turn_context, the times of a file Codex rewrote with one time on every
-// record, and the file's state at the offset. It also removes the copy of
-// another thread's counter that versions before 1.1.19 counted for a thread
-// opening on that thread's compacted context. The existing fork inspector
-// supplies the physical child boundary; where that moved, so does what the
+// record, and the file's state at the offset. It also removes the copies that
+// earlier versions counted: before 1.1.19 another thread's counter, for a thread
+// opening on that thread's compacted context, and before 1.1.27 the last turn's,
+// repeated by a new turn. The existing fork inspector supplies the physical child boundary; where that moved, so does what the
 // fork counted. It reports whether it read the file.
 func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, meta model.SessionInfo,
 	cursor *store.FileCursor, result *fileScanResult) (bool, error) {
@@ -60,7 +60,8 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, met
 		return false, nil
 	}
 	start, tier := int64(0), ""
-	// state follows the live scan's turn, models and times.
+	// state follows the live scan's turn, models, times and counter, whose
+	// categories a token count that leaves some out keeps.
 	var state store.FileCursor
 	// A turn that goes on from the session's earlier file keeps the tier
 	// that file applied to it until this one applies another.
@@ -112,7 +113,6 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, met
 	// before are the turns earlier versions were in: until 1.1.24 a turn's
 	// start did not enter it, and 1.1.25 also entered the turns a rewrite adds.
 	var before [2]string
-	countTurn := ""
 	add := func(turn, tier, source string) {
 		if turn == "" {
 			return
@@ -185,9 +185,6 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, met
 			counted(id, turn)
 		}
 	}
-	// counter is the last token count, whose categories a later one that
-	// leaves some out keeps.
-	var counter model.TokenUsage
 	enter := func(turn string, named bool) {
 		enterTurn(&state, turn)
 		if turn != "" && named {
@@ -255,6 +252,9 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, met
 			opening = false
 			if !p.Record.foreignTo(cursor.SessionID) {
 				settleTimes(&state, env.Timestamp)
+				if p.Record != nil {
+					add(p.Record.TurnID, inEffect(p.Record.TurnID), "jsonl_thread_settings")
+				}
 			}
 			state.Model = firstNonEmpty(state.Model, p.previousModel())
 			request(p.Record)
@@ -292,14 +292,25 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, met
 					continue
 				}
 				opening = false
-				settleTimes(&state, env.Timestamp)
-				enter(e.TurnID, true)
-				countTurn = state.TurnID
-				add(state.TurnID, inEffect(state.TurnID), "jsonl_thread_settings")
 				total := info.Total.usage()
-				counter = info.Total.withMissingSubsets(counter)
+				if inherited == nil || !total.Equal(*inherited) {
+					settleTimes(&state, env.Timestamp)
+				}
+				enter(e.TurnID, true)
+				add(state.TurnID, inEffect(state.TurnID), "jsonl_thread_settings")
+				if resentSnapshot(&state, info) {
+					for _, turn := range append(before[:], state.TurnID) {
+						id := scopedEventID(cursor.SessionID, &store.FileCursor{TurnID: turn}, total)
+						if turn != "" && turn != state.Accounting.LastTurnID && !known[id] {
+							copies[id] = total
+						}
+					}
+					continue
+				}
+				state.Accounting.LastTurnID, state.Accounting.OneRequest = state.TurnID, info.oneRequest()
+				state.Cumulative = info.Total.withMissingSubsets(state.Cumulative)
 				if state.TurnID != "" {
-					count(total, counter, info.Last.usage())
+					count(total, state.Cumulative, info.Last.usage())
 				}
 				if inherited != nil && total.Equal(*inherited) {
 					copies[scopedEventID(cursor.SessionID, &state, total)] = total
@@ -324,7 +335,7 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, met
 		if flat, err = parseTimestamp(state.Rewrite.MetaAt); err != nil {
 			return false, err
 		}
-		if err := s.retimeTurns(ctx, cursor.SessionID, &clock, flat); err != nil {
+		if state.Rewrite.TurnStarts, err = s.retimeTurns(ctx, cursor.SessionID, &clock, flat); err != nil {
 			return false, err
 		}
 	}
@@ -344,8 +355,10 @@ func (s *Scanner) backfillJSONLModes(ctx context.Context, home, path string, met
 	}
 	cursor.ServiceTier, cursor.SettingsModel, cursor.ContextTurn = tier, state.SettingsModel, state.ContextTurn
 	cursor.TurnID = firstNonEmpty(state.TurnID, cursor.TurnID)
-	cursor.Accounting.LastTurnID = firstNonEmpty(countTurn, cursor.Accounting.LastTurnID)
-	cursor.Rewrite.MetaAt, cursor.Rewrite.Flat = state.Rewrite.MetaAt, state.Rewrite.Flat
+	if last := state.Accounting; last.LastTurnID != "" {
+		cursor.Accounting.LastTurnID, cursor.Accounting.OneRequest = last.LastTurnID, last.OneRequest
+	}
+	cursor.Rewrite.MetaAt, cursor.Rewrite.Flat, cursor.Rewrite.TurnStarts = state.Rewrite.MetaAt, state.Rewrite.Flat, state.Rewrite.TurnStarts
 	return true, s.Store.MarkModeFileChecked(ctx, path)
 }
 
@@ -357,7 +370,18 @@ func (s *Scanner) moveReplayBoundary(ctx context.Context, home, path string, met
 	cursor store.FileCursor, inspection rolloutInspection, result *fileScanResult) error {
 	before, start := cursor.ReplayOffset, inspection.ReplayOffset
 	if before == implicitForkReplayOffset && !inspection.Implicit {
-		return s.Store.DeleteTurnEvents(ctx, path, cursor.SessionID, inspection.replayed)
+		if err := s.Store.DeleteTurnEvents(ctx, path, cursor.SessionID, inspection.copied); err != nil {
+			return err
+		}
+		// The first request's base is a state of both.
+		if err := s.eachFilePoint(ctx, path, 0, start, func(state, last model.TokenUsage) error {
+			return s.Store.ForgetSessionPoint(ctx, cursor.SessionID, state, last)
+		}); err != nil {
+			return err
+		}
+		return s.eachFilePoint(ctx, path, start, cursor.Offset, func(state, last model.TokenUsage) error {
+			return s.Store.RecordSessionPoint(ctx, cursor.SessionID, state, last)
+		})
 	}
 	if before <= start || cursor.Offset < before {
 		return nil
@@ -414,19 +438,17 @@ func (s *Scanner) moveReplayBoundary(ctx context.Context, home, path string, met
 
 // retimeTurns moves the events an earlier version left at a rewritten file's
 // one time to the times its turns report, as observeTurnTime does while
-// reading, and keeps the starts of the turns that have not ended.
-func (s *Scanner) retimeTurns(ctx context.Context, sessionID string, clock *TurnClock, flat time.Time) error {
+// reading, and returns the starts of the turns that have not ended.
+func (s *Scanner) retimeTurns(ctx context.Context, sessionID string, clock *TurnClock, flat time.Time) (map[string]int64, error) {
+	open := map[string]int64{}
 	for turn, unix := range clock.started {
 		started := time.Unix(unix, 0).UTC()
 		if clock.completed[turn] > 0 || !started.After(flat) {
 			continue
 		}
-		if s.turnStarts == nil {
-			s.turnStarts = map[string]time.Time{}
-		}
-		s.turnStarts[turn] = started
+		open[turn] = unix
 		if _, err := s.Store.RetimeTurnEvents(ctx, sessionID, turn, started, flat); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	for turn, unix := range clock.completed {
@@ -436,11 +458,11 @@ func (s *Scanner) retimeTurns(ctx context.Context, sessionID string, clock *Turn
 				from = append(from, time.Unix(started, 0).UTC())
 			}
 			if _, err := s.Store.RetimeTurnEvents(ctx, sessionID, turn, completed, from...); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
-	return nil
+	return open, nil
 }
 
 type debugToken struct {

@@ -96,6 +96,8 @@ type AccountingState struct {
 	LegacyHistory bool   `json:"legacy_history,omitempty"`
 	Scope         string `json:"scope,omitempty"`
 	LastTurnID    string `json:"last_turn_id,omitempty"`
+	// OneRequest is set while the counter holds just one request.
+	OneRequest bool `json:"one_request,omitempty"`
 }
 
 type Status struct {
@@ -629,8 +631,9 @@ func (s *Store) InsertEvent(ctx context.Context, event model.UsageEvent, originP
 	return n > 0, nil
 }
 
-// DeleteCopiedEvent removes a session's legacy event that holds exactly
-// another thread's counter, copied into the session's opening.
+// DeleteCopiedEvent removes a session's legacy event that holds exactly a
+// counter that was only copied: another thread's, into the session's opening,
+// or the last turn's, into the next.
 func (s *Store) DeleteCopiedEvent(ctx context.Context, id, session string, usage model.TokenUsage) error {
 	u := usage.Compatible()
 	_, err := s.writer().ExecContext(ctx, `DELETE FROM usage_events WHERE id=? AND id LIKE 'jsonl:%' AND session_id=?
@@ -641,8 +644,8 @@ func (s *Store) DeleteCopiedEvent(ctx context.Context, id, session string, usage
 }
 
 // DeleteTurnEvents removes the events a session counted from path in turns.
-func (s *Store) DeleteTurnEvents(ctx context.Context, path, session string, turns []string) error {
-	for _, turn := range turns {
+func (s *Store) DeleteTurnEvents(ctx context.Context, path, session string, turns map[string]bool) error {
+	for turn := range turns {
 		if _, err := s.writer().ExecContext(ctx, `DELETE FROM usage_events WHERE session_id=? AND turn_id=? AND origin_path=?`,
 			session, turn, path); err != nil {
 			return err
