@@ -9,15 +9,27 @@ import (
 	"time"
 )
 
-// startNamed runs a copy of sleep under name and records it as the service of
-// stateDir.
+const helperEnvironment = "TOKEN_USAGE_SERVICE_HELPER"
+
+// TestMain lets a copy of this program stand in for a service: it runs until
+// it is stopped.
+func TestMain(m *testing.M) {
+	if os.Getenv(helperEnvironment) == "1" {
+		time.Sleep(time.Minute)
+		return
+	}
+	os.Exit(m.Run())
+}
+
+// startNamed runs a copy of this program under name and records it as the
+// service of stateDir.
 func startNamed(t *testing.T, stateDir, name string) (executable string, done chan struct{}) {
 	t.Helper()
-	sleep, err := exec.LookPath("sleep")
+	self, err := os.Executable()
 	if err != nil {
-		t.Skip(err)
+		t.Fatal(err)
 	}
-	data, err := os.ReadFile(sleep)
+	data, err := os.ReadFile(self)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,9 +37,10 @@ func startNamed(t *testing.T, stateDir, name string) (executable string, done ch
 	if err := os.WriteFile(executable, data, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	command := exec.Command(executable, "60")
+	command := exec.Command(executable)
+	command.Env = append(os.Environ(), helperEnvironment+"=1")
 	if err := command.Start(); err != nil {
-		t.Skip(err)
+		t.Fatal(err)
 	}
 	done = make(chan struct{})
 	go func() { _ = command.Wait(); close(done) }()
