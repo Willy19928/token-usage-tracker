@@ -2,6 +2,7 @@ package usage
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"testing"
@@ -88,5 +89,53 @@ func TestPlainRolloutWinsOverCompressedCopy(t *testing.T) {
 	}
 	if info, err := StatRollout(plain); err != nil || IsCompressedRollout(info) {
 		t.Fatalf("stat = %v, %v", info, err)
+	}
+}
+
+// Codex's state database can name the compressed copy, and its old folder. The
+// session is still the rollout's own, and stays archived once the database no
+// longer tells of it.
+func TestStateDatabaseNamesTheCompressedCopy(t *testing.T) {
+	ctx := context.Background()
+	for _, folder := range []string{"sessions", "archived_sessions"} {
+		t.Run(folder, func(t *testing.T) {
+			st, home, _ := accountingFixture(t)
+			plain := filepath.Join(home, folder, "rollout-a.jsonl")
+			if err := os.MkdirAll(filepath.Dir(plain), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeZstd(t, plain+".zst", accountingMeta+accountingToken(100, 100))
+			db, err := sql.Open("sqlite", filepath.Join(home, "state_5.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.Exec(`CREATE TABLE threads(id TEXT, rollout_path TEXT, title TEXT, archived INTEGER);
+				INSERT INTO threads VALUES(?,?,'title',1)`, "scope-test", filepath.Join(home, "sessions", "rollout-a.jsonl.zst")); err != nil {
+				t.Fatal(err)
+			}
+			check := func(when string, archived bool) {
+				t.Helper()
+				scanResponses(t, st, home)
+				session, err := st.Session(ctx, "scope-test")
+				if err != nil || session.RolloutPath != plain || session.Title != "title" || session.Archived != archived {
+					t.Fatalf("%s: session %+v, %v", when, session, err)
+				}
+				if warnings, err := st.Warnings(ctx, 10); err != nil || len(warnings) != 0 {
+					t.Fatalf("%s: warnings %+v, %v", when, warnings, err)
+				}
+			}
+			check("first scan", true)
+			if _, err := db.Exec(`DELETE FROM threads`); err != nil {
+				t.Fatal(err)
+			}
+			writeZstd(t, plain+".zst", accountingMeta+accountingToken(100, 100)+accountingToken(130, 30))
+			check("without the database", true)
+			accountingTotal(t, st, 130)
+			if _, err := db.Exec(`INSERT INTO threads VALUES(?,?,'title',0)`, "scope-test", plain+".zst"); err != nil {
+				t.Fatal(err)
+			}
+			check("taken out of the archive", false)
+		})
 	}
 }

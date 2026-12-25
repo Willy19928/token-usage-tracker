@@ -65,17 +65,20 @@ type UnpricedModel struct {
 
 // PricingInfo is a ledger's rate catalog, user overrides and unpriced usage.
 type PricingInfo struct {
-	Provider      string                `json:"provider"`
-	Label         string                `json:"label"`
-	Currency      string                `json:"currency"`
-	Separate1h    bool                  `json:"separate_1h_cache_write"`
-	Catalog       []RateCard            `json:"catalog"`
-	Overrides     []DatedOverride       `json:"overrides"`
-	Unpriced      []UnpricedModel       `json:"unpriced_models"`
-	AutoMapped    []pricing.AutoMapping `json:"auto_mapped"`
-	Notes         []string              `json:"notes"`
-	PricedTokens  int64                 `json:"priced_tokens"`
-	UnpricedTotal int64                 `json:"unpriced_tokens"`
+	Provider   string                `json:"provider"`
+	Label      string                `json:"label"`
+	Currency   string                `json:"currency"`
+	Separate1h bool                  `json:"separate_1h_cache_write"`
+	Catalog    []RateCard            `json:"catalog"`
+	Overrides  []DatedOverride       `json:"overrides"`
+	Unpriced   []UnpricedModel       `json:"unpriced_models"`
+	AutoMapped []pricing.AutoMapping `json:"auto_mapped"`
+	// ModelKeys has the model of every name, in lower case, that is spelled
+	// otherwise.
+	ModelKeys     map[string]string `json:"model_keys"`
+	Notes         []string          `json:"notes"`
+	PricedTokens  int64             `json:"priced_tokens"`
+	UnpricedTotal int64             `json:"unpriced_tokens"`
 }
 
 // catalog lists the built-in rates as the pricing dialog shows them.
@@ -118,13 +121,21 @@ func (p *Provider) Pricing(ctx context.Context) (PricingInfo, error) {
 	info := PricingInfo{
 		Provider: p.Name, Label: p.Label, Currency: "USD", Overrides: overrides,
 		Separate1h: p.separate1h, Catalog: p.rules.catalog(p.separate1h), Notes: p.notes,
+		ModelKeys: map[string]string{},
 	}
 	// The names of one model add up under the first of them by the alphabet.
 	rules := p.rules
+	keyOf := func(name string) string {
+		key := rules.canonical(name)
+		if spelled := strings.ToLower(strings.TrimSpace(name)); spelled != key {
+			info.ModelKeys[spelled] = key
+		}
+		return key
+	}
 	groups := map[[2]string]*UnpricedModel{}
 	models := map[string]*pricing.AutoMapping{}
 	for _, e := range p.Entries() {
-		name := rules.canonical(e.Model)
+		name := keyOf(e.Model)
 		row := models[name]
 		if row == nil {
 			row = &pricing.AutoMapping{Model: e.Model}
@@ -158,7 +169,7 @@ func (p *Provider) Pricing(ctx context.Context) (PricingInfo, error) {
 	// Saved rows for models with no usage yet can still restore their
 	// automatic mapping.
 	for _, row := range info.Overrides {
-		if name := rules.canonical(row.Model); models[name] == nil {
+		if name := keyOf(row.Model); models[name] == nil {
 			models[name] = &pricing.AutoMapping{Model: row.Model}
 		}
 	}

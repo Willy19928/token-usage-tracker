@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -565,6 +566,11 @@ func TestClaudeCollectorReadsServerLimitRows(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, ".credentials.json"), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	reply := `{"five_hour":{"utilization":1,"resets_at":"2026-11-08T09:00:00Z"},"limits":[
+		{"kind":"session","group":"session","percent":35,"resets_at":"2026-11-08T10:20:00Z","scope":null},
+		{"kind":"weekly_all","group":"weekly","percent":82,"resets_at":"2026-11-14T07:00:00Z","scope":null},
+		{"kind":"weekly_scoped","group":"weekly","percent":40,"resets_at":"2026-11-14T07:00:00Z","scope":{"model":{"id":null,"display_name":"Fable"},"surface":null}},
+		{"kind":"weekly_scoped","group":"weekly","percent":null,"resets_at":null,"scope":{"model":null,"surface":{"id":"cowork","display_name":"Cowork"}}}]}`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/profile" {
 			fmt.Fprint(w, `{"account":{"uuid":"u1","has_claude_max":true},"organization":{"uuid":"o1"}}`)
@@ -574,11 +580,7 @@ func TestClaudeCollectorReadsServerLimitRows(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		fmt.Fprint(w, `{"five_hour":{"utilization":1,"resets_at":"2026-11-08T09:00:00Z"},"limits":[
-			{"kind":"session","group":"session","percent":35,"resets_at":"2026-11-08T10:20:00Z","scope":null},
-			{"kind":"weekly_all","group":"weekly","percent":82,"resets_at":"2026-11-14T07:00:00Z","scope":null},
-			{"kind":"weekly_scoped","group":"weekly","percent":40,"resets_at":"2026-11-14T07:00:00Z","scope":{"model":{"id":null,"display_name":"Fable"},"surface":null}},
-			{"kind":"weekly_scoped","group":"weekly","percent":null,"resets_at":null,"scope":{"model":null,"surface":{"id":"cowork","display_name":"Cowork"}}}]}`)
+		fmt.Fprint(w, reply)
 	}))
 	defer server.Close()
 	collector := &ClaudeCollector{Store: st, ConfigDir: dir, Now: func() time.Time { return now },
@@ -594,6 +596,47 @@ func TestClaudeCollectorReadsServerLimitRows(t *testing.T) {
 	if len(latest) != 3 || got["five_hour"].LastPercent != 35 || got["seven_day"].LastPercent != 82 ||
 		got["weekly_scoped:fable"].Label != "Fable" || got["weekly_scoped:fable"].WindowMinutes != 10080 || got["weekly_scoped:fable"].LastPercent != 40 {
 		t.Fatalf("latest = %+v", latest)
+	}
+	// A meter the reply leaves out is gone at once; one that is there with
+	// nothing to tell for now is not, and its window stays recorded.
+	reply = `{"limits":[{"kind":"session","group":"session","percent":null,"resets_at":null},
+		{"kind":"weekly_all","group":"weekly","percent":83,"resets_at":"2026-11-14T07:00:00Z"}]}`
+	now = now.Add(time.Hour)
+	if err := collector.Collect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	latest, _ = st.Latest(context.Background(), Claude, now)
+	keys := []string{}
+	for _, w := range latest {
+		keys = append(keys, w.Key)
+	}
+	if slices.Sort(keys); strings.Join(keys, " ") != "five_hour seven_day" {
+		t.Fatalf("latest keys = %v", keys)
+	}
+	if windows, err := st.Windows(context.Background(), Claude); err != nil || len(windows) != 3 {
+		t.Fatalf("windows = %+v, %v", windows, err)
+	}
+	// A reply that names no meter at all tells nothing of them.
+	reply = `{"limits":[]}`
+	if err := collector.Collect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if latest, _ := st.Latest(context.Background(), Claude, now); len(latest) != 2 {
+		t.Fatalf("latest after an empty reply = %+v", latest)
+	}
+}
+
+func TestClaudeMinutes(t *testing.T) {
+	for _, c := range []struct {
+		group, kind string
+		want        int
+	}{
+		{"session", "session", 300}, {"weekly", "weekly_all", 10080}, {"", "weekly_scoped", 10080}, {"", "session_scoped", 300},
+		{"other", "weekly_scoped", 10080}, {"monthly", "monthly_all", 0}, {"", "sessions", 0},
+	} {
+		if got := claudeMinutes(c.group, c.kind); got != c.want {
+			t.Errorf("minutes of %q/%q = %d, want %d", c.group, c.kind, got, c.want)
+		}
 	}
 }
 

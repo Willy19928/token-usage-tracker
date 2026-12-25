@@ -92,21 +92,19 @@ func parseUSDPerMillion(value string) (int64, error) {
 	if errors.Is(err, strconv.ErrSyntax) {
 		return 0, fmt.Errorf("必須是非負十進位字串")
 	}
-	if err != nil || whole > 1_000_000 {
-		return 0, fmt.Errorf("數值超出範圍")
-	}
 	fraction := ""
 	if len(parts) == 2 {
 		fraction = parts[1]
-		if fraction == "" || len(fraction) > 3 {
-			return 0, fmt.Errorf("最多保留三位小數")
+		if fraction == "" || strings.Trim(fraction, "0123456789") != "" {
+			return 0, fmt.Errorf("必須是非負十進位字串")
 		}
-		for _, char := range fraction {
-			if char < '0' || char > '9' {
-				return 0, fmt.Errorf("必須是非負十進位字串")
-			}
+		if len(fraction) > 3 {
+			return 0, fmt.Errorf("最多保留三位小數")
 		}
 	}
 	thousandths, _ := strconv.ParseInt(fraction+strings.Repeat("0", 3-len(fraction)), 10, 64)
+	if err != nil || whole > 1_000_000 || whole == 1_000_000 && thousandths > 0 {
+		return 0, fmt.Errorf("數值超出範圍")
+	}
 	return whole*1000 + thousandths, nil
 }

@@ -12,6 +12,7 @@ const (
 
 	ConfidenceExact       = "exact"
 	ConfidenceGapFallback = "gap_fallback"
+	ConfidenceEstimated   = "estimated"
 )
 
 // TokenUsage keeps overlapping token categories separate. CachedInput is a
@@ -135,6 +136,8 @@ type SessionInfo struct {
 	CreatedAt       time.Time `json:"created_at,omitempty"`
 	UpdatedAt       time.Time `json:"updated_at,omitempty"`
 	Archived        bool      `json:"archived"`
+	// ArchivedKnown is set when Codex's state database said whether it is.
+	ArchivedKnown bool `json:"-"`
 }
 
 type Machine struct {

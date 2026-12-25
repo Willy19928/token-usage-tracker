@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +27,10 @@ var ErrAntigravityClosed = errors.New("antigravity is not running")
 // so its readings would belong to no one.
 var ErrAntigravitySignedOut = errors.New("antigravity is not signed in")
 
+// errAntigravityUnsupported means the language server has no such method: it
+// is older than the method.
+var errAntigravityUnsupported = errors.New("antigravity does not support this request")
+
 const (
 	antigravityStatusPath  = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
 	antigravitySummaryPath = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
@@ -35,7 +40,7 @@ const (
 var antigravityWindows = map[string]int{"5h": 300, "weekly": 10080}
 
 // Effort and variant suffixes of one model share its quota.
-var antigravityVariant = regexp.MustCompile(`-(high|medium|low|extra-low|tiered|thinking)$`)
+var antigravityVariant = regexp.MustCompile(`-(xhigh|high|medium|low|extra-low|tiered|thinking)$`)
 var antigravityLabelVariant = regexp.MustCompile(`\s*\([^)]*\)$`)
 
 // AntigravityCollector asks a running Antigravity for its quotas through the
@@ -159,9 +164,23 @@ func (c *AntigravityCollector) Collect(ctx context.Context) error {
 	}
 	// The quota summary reports each model group's weekly and 5-hour limits
 	// together, exactly as Antigravity shows them. Older versions without it
-	// fall back to the per-model quota, which names only the binding limit.
-	if summaries := c.summaries(ctx, hub, user.Email); len(summaries) > 0 {
-		return c.observeSummary(ctx, account, summaries, now)
+	// report the quota per model, which names only the binding limit. Those
+	// readings are the same limits under other names, so an account that has
+	// had a summary takes them only from a server that cannot give one: a
+	// summary that failed is asked for again next pass.
+	buckets, err := c.summary(ctx, hub, user.Email)
+	if err == nil {
+		return c.observeSummary(ctx, account, buckets, now)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if !errors.Is(err, errAntigravityUnsupported) {
+		if had, readErr := c.Store.hasSummaryLimits(ctx, account.ID); readErr != nil {
+			return readErr
+		} else if had {
+			return err
+		}
 	}
 	return c.observeModels(ctx, account, user.CascadeModelConfigData.ClientModelConfigs, now)
 }
@@ -187,10 +206,20 @@ func (c *AntigravityCollector) signedIn(ctx context.Context) (antigravityHub, an
 	return antigravityHub{}, antigravityStatus{}, result
 }
 
-// summaries asks every running language server signed in to email for its
-// quota summary, starting with hub.
-func (c *AntigravityCollector) summaries(ctx context.Context, hub antigravityHub, email string) []antigravitySummary {
-	var out []antigravitySummary
+// antigravityReading is a bucket with the name of its model group.
+type antigravityReading struct {
+	label  string
+	bucket antigravityBucket
+}
+
+// summary asks every running language server signed in to email for its quota
+// summary, starting with hub, and returns the buckets they name. Antigravity
+// regroups its models from time to time, so a bucket is whatever the summary
+// names now; the freshest server's reading wins. The error, when none names a
+// bucket, is errAntigravityUnsupported only when every server lacks the method.
+func (c *AntigravityCollector) summary(ctx context.Context, hub antigravityHub, email string) ([]antigravityReading, error) {
+	var buckets []antigravityReading
+	failed := errAntigravityUnsupported
 	asked := map[int]bool{}
 	for _, candidate := range append([]antigravityHub{hub}, c.hubs()...) {
 		if asked[candidate.HTTPPort] {
@@ -205,45 +234,43 @@ func (c *AntigravityCollector) summaries(ctx context.Context, hub antigravityHub
 			}
 		}
 		var summary antigravitySummary
-		if err := c.query(ctx, candidate, antigravitySummaryPath, &summary); err == nil && len(summary.Response.Groups) > 0 {
-			out = append(out, summary)
+		switch err := c.query(ctx, candidate, antigravitySummaryPath, &summary); {
+		case errors.Is(err, errAntigravityUnsupported):
+			continue
+		case errors.Is(err, ErrAntigravityClosed):
+			// It has just told its status, so it runs.
+			failed = errors.New("antigravity quota summary: no answer")
+			continue
+		case err != nil:
+			failed = err
+			continue
 		}
-	}
-	return out
-}
-
-func (c *AntigravityCollector) observeSummary(ctx context.Context, account Account, summaries []antigravitySummary, now time.Time) error {
-	type reading struct {
-		label  string
-		bucket antigravityBucket
-	}
-	// Antigravity regroups its models from time to time, so a bucket is
-	// whatever the summary names now; the freshest server's reading wins.
-	buckets := map[string]reading{}
-	var order []string
-	for _, summary := range summaries {
+		failed = errors.New("antigravity quota summary: no limits")
 		for _, group := range summary.Response.Groups {
 			for _, bucket := range group.Buckets {
 				// A disabled bucket may report no reset; it is still there.
 				if _, ok := antigravityWindows[bucket.Window]; !ok || bucket.BucketID == "" || (bucket.ResetTime == "" && !bucket.Disabled) {
 					continue
 				}
-				previous, seen := buckets[bucket.BucketID]
-				if !seen {
-					order = append(order, bucket.BucketID)
-				}
-				if !seen || bucket.fresher(previous.bucket) {
-					buckets[bucket.BucketID] = reading{label: group.DisplayName, bucket: bucket}
+				r := antigravityReading{label: group.DisplayName, bucket: bucket}
+				if i := slices.IndexFunc(buckets, func(b antigravityReading) bool { return b.bucket.BucketID == bucket.BucketID }); i < 0 {
+					buckets = append(buckets, r)
+				} else if bucket.fresher(buckets[i].bucket) {
+					buckets[i] = r
 				}
 			}
 		}
 	}
 	if len(buckets) == 0 {
-		return nil
+		return nil, failed
 	}
+	return buckets, nil
+}
+
+func (c *AntigravityCollector) observeSummary(ctx context.Context, account Account, buckets []antigravityReading, now time.Time) error {
 	current := map[string]bool{}
-	for _, key := range order {
-		r := buckets[key]
+	for _, r := range buckets {
+		key := r.bucket.BucketID
 		current[key] = true
 		resets, err := time.Parse(time.RFC3339Nano, r.bucket.ResetTime)
 		if err != nil || r.bucket.Disabled {
@@ -273,11 +300,11 @@ func (c *AntigravityCollector) observeModels(ctx context.Context, account Accoun
 		if seen[key] {
 			continue
 		}
-		seen[key] = true
 		resets, err := time.Parse(time.RFC3339Nano, quota.ResetTime)
 		if err != nil {
 			continue
 		}
+		seen[key] = true
 		// Only the binding limit is reported here: the 5-hour window, or the
 		// weekly one once that runs out. Each length keeps its own key, and a
 		// weekly window in its last five hours is still weekly.
@@ -296,6 +323,9 @@ func (c *AntigravityCollector) observeModels(ctx context.Context, account Accoun
 		}); err != nil {
 			return err
 		}
+	}
+	if len(seen) == 0 {
+		return errors.New("antigravity reported no quota")
 	}
 	return nil
 }
@@ -327,6 +357,9 @@ func (c *AntigravityCollector) query(ctx context.Context, hub antigravityHub, pa
 	}
 	defer res.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
+	if res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusNotImplemented {
+		return errAntigravityUnsupported
+	}
 	if res.StatusCode != http.StatusOK || err != nil {
 		return fmt.Errorf("antigravity %s: HTTP %d", path[strings.LastIndex(path, "/")+1:], res.StatusCode)
 	}

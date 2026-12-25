@@ -251,9 +251,8 @@ func parseClaudeEntry(e jsValue, file string, line int64) ([]ClaudeRecord, error
 		mu, _ := m.get("usage")
 		webSearch := int64(0)
 		if tools, ok := u.get("server_tool_use"); ok && tools.kind == 'o' {
-			if value, ok := tools.get("web_search_requests"); ok && value.truthy() && value.kind == 'f' {
-				webSearch = int64(value.f)
-			}
+			// Anything but a count of searches is none.
+			webSearch, _ = claudeCount(tools.get("web_search_requests"))
 		}
 		pick := func(key, fallback string) string {
 			a, _ := u.get(key)

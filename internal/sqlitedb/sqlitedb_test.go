@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -85,5 +86,38 @@ func TestDatabase(t *testing.T) {
 	}
 	if err := SetMeta(ctx, reader, "key", "three"); err == nil {
 		t.Fatal("a read-only database was written to")
+	}
+}
+
+// A large transaction does not leave its write-ahead log at its size.
+func TestWriteAheadLogIsCutDown(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.sqlite")
+	db, err := Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	size := func() int64 {
+		info, err := os.Stat(path + "-wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Size()
+	}
+	if _, err := db.Exec(`CREATE TABLE data(value BLOB); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<16)
+		INSERT INTO data SELECT randomblob(1<<20) FROM n`); err != nil {
+		t.Fatal(err)
+	}
+	if size() <= 2*keptWAL {
+		t.Fatalf("fixture left %d bytes", size())
+	}
+	// The next transactions start the log over once it is in the database.
+	for range 2 {
+		if _, err := db.Exec(`INSERT INTO data VALUES('x')`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if size() > keptWAL {
+		t.Fatalf("the log keeps %d bytes", size())
 	}
 }

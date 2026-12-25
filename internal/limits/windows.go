@@ -6,17 +6,24 @@ import (
 	"database/sql"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"tokenusage/internal/sqlitedb"
 )
 
-// resetDrop is how many points a Claude limit has to fall, to a fifth or less,
-// for a used reading to follow an early reset. Usage only grows within a
-// window: smaller falls are corrections or a raised limit, and a change of
-// plan moves the percentage without a reset.
+// resetDrop is how many points a limit has to fall, to a fifth or less, for a
+// used reading to follow an early reset. Smaller falls within a window are
+// corrections, a raised limit or, with Antigravity, use it gives back bit by
+// bit, and a change of plan moves the percentage without a reset.
 const resetDrop = 10
+
+// fellFar reports whether a limit read at percent, last read at before, was
+// reset in between.
+func fellFar(before, percent float64) bool {
+	return before-percent >= resetDrop && percent*5 <= before
+}
 
 // readingColumns are the columns of a reading, in the chart's table readings
 // and in latest.
@@ -28,7 +35,14 @@ var joins = map[string]string{
 		window_minutes=excluded.window_minutes,used_percent=excluded.used_percent,resets_at=excluded.resets_at WHERE ` + wins("readings"),
 	"latest": ` ON CONFLICT(provider,account,limit_key) DO UPDATE SET plan=excluded.plan,label=excluded.label,
 		window_minutes=excluded.window_minutes,used_percent=excluded.used_percent,resets_at=excluded.resets_at,observed_at=excluded.observed_at
-		WHERE excluded.observed_at>latest.observed_at OR (excluded.observed_at=latest.observed_at AND ` + wins("latest") + `)`,
+		WHERE (excluded.observed_at>latest.observed_at OR (excluded.observed_at=latest.observed_at AND ` + wins("latest") + `))
+		AND NOT (` + late("excluded") + ` AND latest.resets_at>excluded.resets_at+` + strconv.FormatInt(toleranceSeconds, 10) + `)`,
+}
+
+// late is the condition for a reading of table to have been made after its
+// own window's reset: a window that is over, still reported for a while.
+func late(table string) string {
+	return fmt.Sprintf(`%[1]s.observed_at>%[1]s.resets_at+%[2]d`, table, toleranceSeconds)
 }
 
 // wins is the condition for a new reading to take the place of the one table
@@ -56,10 +70,22 @@ func (s *Store) Observe(ctx context.Context, o Observation) error {
 		if err := put(ctx, tx, "latest", o); err != nil {
 			return err
 		}
-		if o.Provider == Claude {
-			if err := endAtReset(ctx, tx, o); err != nil {
+		if o.ObservedAt.Unix() > o.ResetsAt.Unix()+toleranceSeconds {
+			// It says how far the window got, not that the window was still
+			// counting. When nothing else tells of the window, it is known as
+			// of its reset.
+			id, _, found, err := windowOf(ctx, tx, o)
+			if err != nil {
 				return err
 			}
+			if found {
+				_, err = tx.ExecContext(ctx, `UPDATE windows SET max_percent=MAX(max_percent,?) WHERE id=?`, o.UsedPercent, id)
+				return err
+			}
+			o.ObservedAt = o.ResetsAt
+		}
+		if err := endAtReset(ctx, tx, o); err != nil {
+			return err
 		}
 		// An untouched quota reports a reset one window from now, which slides
 		// with every reading; a window only exists once something used it.
@@ -77,32 +103,40 @@ func (s *Store) Observe(ctx context.Context, o Observation) error {
 	})
 }
 
-// endAtReset ends a Claude window at an early reset (a reset card), which
-// zeroes the limits but keeps their reset times: a used window ends once it is
-// read at 0%, or far below its last reading when the limit was already used
-// again by then.
+// endAtReset ends a window at an early reset that zeroes the limit but keeps
+// its reset time, as Claude's reset cards do and Antigravity can: a used window
+// ends once it is read far below its last reading, and a Claude one also once
+// it is read at 0%. Codex moves the reset time, and its conversations can
+// report an older percentage at any time.
 func endAtReset(ctx context.Context, tx *sql.Tx, o Observation) error {
+	if o.Provider == Codex {
+		return nil
+	}
 	resets, observed := o.ResetsAt.Unix(), o.ObservedAt.Unix()
 	var id, seen int64
 	var percent float64
 	var plan string
 	open, err := sqlitedb.Row(ctx, tx, []any{&id, &percent, &seen, &plan}, `SELECT id,last_percent,last_seen,plan FROM windows
-		WHERE provider=? AND account=? AND limit_key=? AND resets_at BETWEEN ? AND ? AND ended_at=0 ORDER BY started_at DESC LIMIT 1`,
+		WHERE provider=? AND account=? AND limit_key=? AND resets_at BETWEEN ? AND ? AND NOT reset_early ORDER BY started_at DESC LIMIT 1`,
 		o.Provider, o.Account, o.Key, resets-toleranceSeconds, resets+toleranceSeconds)
 	if err != nil || !open || observed <= seen {
 		return err
 	}
 	ended := observed
 	switch {
-	case o.UsedPercent <= 0 && percent > 0:
-	case plan == o.Plan && percent-o.UsedPercent >= resetDrop && o.UsedPercent*5 <= percent:
+	case o.Provider == Claude && o.UsedPercent <= 0 && percent > 0:
+	case plan != o.Plan || !fellFar(percent, o.UsedPercent):
+		return nil
+	case o.Provider == Antigravity:
+		// It can only be used while its language server runs, which is read
+		// all the while, so nothing it counted came after the last reading.
+		ended = seen
+	default:
 		// The use read now came after the reset, some time since the last
 		// reading; the reading interval bounds how long before.
 		ended = max(seen, observed-int64(claudeInterval.Seconds()))
-	default:
-		return nil
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE windows SET ended_at=? WHERE id=?`, ended, id)
+	_, err = tx.ExecContext(ctx, `UPDATE windows SET ended_at=?,reset_early=1 WHERE id=?`, ended, id)
 	return err
 }
 
@@ -134,17 +168,22 @@ func thinChart(ctx context.Context, tx *sql.Tx, o Observation) error {
 	return err
 }
 
+// windowOf finds the window a reading is of. One that ended without an early
+// reset is a limit that left the readings for a while; back with the same
+// reset, it is the same window going on.
+func windowOf(ctx context.Context, tx *sql.Tx, o Observation) (id, ended int64, found bool, err error) {
+	resets := o.ResetsAt.Unix()
+	found, err = sqlitedb.Row(ctx, tx, []any{&id, &ended}, `SELECT id,ended_at FROM windows
+		WHERE provider=? AND account=? AND limit_key=? AND resets_at BETWEEN ? AND ? AND NOT reset_early
+		ORDER BY ended_at>0, ended_at DESC, ABS(resets_at-?) LIMIT 1`,
+		o.Provider, o.Account, o.Key, resets-toleranceSeconds, resets+toleranceSeconds, resets)
+	return id, ended, found, err
+}
+
 // foldIntoWindow brings the window of a used reading up to date.
 func foldIntoWindow(ctx context.Context, tx *sql.Tx, o Observation) error {
 	resets, observed := o.ResetsAt.Unix(), o.ObservedAt.Unix()
-	// Only Claude ends a window at an early reset. Any other window that ended
-	// was a limit that left the readings for a while; back with the same
-	// reset, it is the same window going on.
-	var id, ended int64
-	found, err := sqlitedb.Row(ctx, tx, []any{&id, &ended}, `SELECT id,ended_at FROM windows
-		WHERE provider=? AND account=? AND limit_key=? AND resets_at BETWEEN ? AND ? AND (ended_at=0 OR provider<>?)
-		ORDER BY ended_at>0, ended_at DESC, ABS(resets_at-?) LIMIT 1`,
-		o.Provider, o.Account, o.Key, resets-toleranceSeconds, resets+toleranceSeconds, Claude, resets)
+	id, ended, found, err := windowOf(ctx, tx, o)
 	if err != nil {
 		return err
 	}
@@ -152,7 +191,7 @@ func foldIntoWindow(ctx context.Context, tx *sql.Tx, o Observation) error {
 		// After an early reset the window goes on from where the last one ended.
 		_, err := tx.ExecContext(ctx, `INSERT INTO windows(provider,account,plan,limit_key,label,window_minutes,
 			resets_at,first_seen,last_seen,max_percent,last_percent,started_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,
-			(SELECT COALESCE(MAX(ended_at),0) FROM windows WHERE provider=? AND account=? AND limit_key=? AND resets_at BETWEEN ? AND ?))`,
+			(SELECT COALESCE(MAX(ended_at),0) FROM windows WHERE provider=? AND account=? AND limit_key=? AND resets_at BETWEEN ? AND ? AND reset_early))`,
 			o.Provider, o.Account, o.Plan, o.Key, o.Label, o.WindowMinutes, resets, observed, observed, o.UsedPercent, o.UsedPercent,
 			o.Provider, o.Account, o.Key, resets-toleranceSeconds, resets+toleranceSeconds)
 		return err
@@ -195,6 +234,15 @@ type reading struct {
 	key        string
 	percent    float64
 	resets, at int64
+}
+
+// recorded is the reading as Observe records one made after its own window's
+// reset: as of that reset.
+func (r reading) recorded() reading {
+	if r.at > r.resets+toleranceSeconds {
+		r.at = r.resets
+	}
+	return r
 }
 
 // dropLatest removes the latest readings of a provider that pick names. pick
@@ -269,8 +317,10 @@ func correctLimit(ctx context.Context, tx *sql.Tx, provider, account, key string
 		plan, label             string
 		minutes                 int
 		// had are its readings, wrong the mistaken ones among them, and told
-		// what else tells of it.
+		// what else tells of it; late is the most a reading after its reset
+		// says it got to.
 		had, wrong, told []Observation
+		late             float64
 	}
 	var windows []*window
 	if err := sqlitedb.Each(ctx, tx, func(rows *sql.Rows) error {
@@ -282,7 +332,7 @@ func correctLimit(ctx context.Context, tx *sql.Tx, provider, account, key string
 		return err
 	}
 	// The window a reset belongs to, or nil.
-	windowOf := func(resets int64) *window {
+	nearest := func(resets int64) *window {
 		var found *window
 		for _, w := range windows {
 			if off := abs64(w.resets - resets); off <= toleranceSeconds && (found == nil || off < abs64(found.resets-resets)) {
@@ -301,7 +351,7 @@ func correctLimit(ctx context.Context, tx *sql.Tx, provider, account, key string
 		return slices.ContainsFunc(wrongAt[at], func(r reading) bool { return r.percent == percent && sameReset(r.resets, w.resets) })
 	}
 	if err := eachReading(ctx, tx, func(o Observation) {
-		if w := windowOf(o.ResetsAt.Unix()); w == nil {
+		if w := nearest(o.ResetsAt.Unix()); w == nil {
 			return
 		} else if isWrong(w, o.UsedPercent, o.ObservedAt.Unix()) {
 			w.wrong = append(w.wrong, o)
@@ -312,7 +362,11 @@ func correctLimit(ctx context.Context, tx *sql.Tx, provider, account, key string
 		return err
 	}
 	for _, o := range real {
-		if w := windowOf(o.ResetsAt.Unix()); w != nil {
+		if w := nearest(o.ResetsAt.Unix()); w == nil {
+			continue
+		} else if o.ObservedAt.Unix() > o.ResetsAt.Unix()+toleranceSeconds {
+			w.late = max(w.late, o.UsedPercent)
+		} else {
 			w.told = append(w.told, o)
 		}
 	}
@@ -336,7 +390,7 @@ func correctLimit(ctx context.Context, tx *sql.Tx, provider, account, key string
 				return err
 			}
 		}
-		resets, first, peak, last := w.resets, all[0].ObservedAt.Unix(), 0.0, all[0]
+		resets, first, peak, last := w.resets, all[0].ObservedAt.Unix(), w.late, all[0]
 		for _, o := range all {
 			resets, first, peak = min(resets, o.ResetsAt.Unix()), min(first, o.ObservedAt.Unix()), max(peak, o.UsedPercent)
 			// Of one second the highest, like Observe.

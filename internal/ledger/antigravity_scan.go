@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"tokenusage/internal/fspath"
 	"tokenusage/internal/sqlitedb"
 )
 
@@ -44,7 +45,7 @@ func listAntigravitySources(geminiHome string) (sources []agSource) {
 		for _, entry := range entries {
 			id := entry.Name()
 			transcript := filepath.Join(brain, id, ".system_generated", "logs", "transcript.jsonl")
-			if st, err := os.Stat(transcript); !entry.IsDir() || err != nil || !st.Mode().IsRegular() {
+			if st, err := os.Stat(transcript); err != nil || !st.Mode().IsRegular() {
 				continue
 			}
 			withTranscript[id] = true
@@ -53,10 +54,10 @@ func listAntigravitySources(geminiHome string) (sources []agSource) {
 		entries, _ = os.ReadDir(conversations)
 		for _, entry := range entries {
 			id, isDB := strings.CutSuffix(entry.Name(), ".db")
-			if !isDB || id == "" || strings.HasPrefix(id, ".") || !entry.Type().IsRegular() || withTranscript[id] {
+			db := filepath.Join(conversations, entry.Name())
+			if !isDB || id == "" || strings.HasPrefix(id, ".") || !fspath.IsFile(db, entry) || withTranscript[id] {
 				continue
 			}
-			db := filepath.Join(conversations, entry.Name())
 			found = append(found, agSource{ID: id, Path: db, DB: db})
 		}
 		slices.SortFunc(found, func(a, b agSource) int { return strings.Compare(a.Path, b.Path) })

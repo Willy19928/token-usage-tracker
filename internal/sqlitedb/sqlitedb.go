@@ -33,8 +33,14 @@ func Create(path string) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	return open(path, 1, "_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)")
+	return open(path, 1, "_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"+
+		"&_pragma=journal_size_limit("+strconv.Itoa(keptWAL)+")")
 }
+
+// keptWAL is how much of the write-ahead log stays on disk once its content is
+// in the database: SQLite empties it at about this size, and a large
+// transaction would leave it at its own.
+const keptWAL = 4 << 20
 
 // OpenReadOnly opens an existing database without ever writing to it, on up to
 // connections at once, waiting at most busy for a writer.

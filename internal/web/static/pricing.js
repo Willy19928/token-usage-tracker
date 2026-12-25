@@ -47,7 +47,7 @@ function renderLedgerPricing(payload) {
     const card = document.createElement("article");
     card.className = "override-card unpriced-card";
     card.innerHTML = `<div class="override-card-head"><div><strong>${escapeHTML(item.model || t("pricing.unknownName"))}</strong><small>${escapeHTML(t("pricing.unpricedRequests", { requests: i18n.formatNumber(item.requests), tokens: fullToken(item.tokens) }))}</small></div>${item.model && item.reason_kind === "unverified_rate" ? `<button class="text-button copper pressable" type="button">${escapeHTML(t("pricing.setRate"))}</button>` : ""}</div><p class="override-hint">${escapeHTML(reasonText(item.reason_kind, item.reason))}</p>`;
-    $("button", card)?.addEventListener("click", () => { appendLedgerOverrideCard({ model: item.model }); renderAutoMap(); });
+    $("button", card)?.addEventListener("click", () => { appendLedgerOverrideCard({ model: item.model }).focus(); renderAutoMap(); });
     list.appendChild(card);
   }
   for (const row of payload.overrides || []) appendLedgerOverrideCard(row);
@@ -64,6 +64,7 @@ function renderLedgerCatalog(payload) {
   $("#pricingCatalog").innerHTML = head + rows;
 }
 
+// appendLedgerOverrideCard returns the card's model field.
 function appendLedgerOverrideCard(row) {
   const list = $("#pricingOverrideList");
   if ($(".empty-state", list)) list.innerHTML = "";
@@ -119,7 +120,7 @@ function appendLedgerOverrideCard(row) {
   });
   updateRemove();
   updateMode();
-  modelInput.focus();
+  return modelInput;
 }
 
 function collectLedgerOverrides() {
@@ -148,7 +149,7 @@ function collectLedgerOverrides() {
     for (const key of required) {
       const rate = $(`[data-rate=${key}]`, card).value.trim();
       if (!rate) throw new Error(t("pricing.rateMissing", { model, rate: key }));
-      if (!decimal.test(rate)) throw new Error(t("pricing.rateInvalid", { model }));
+      if (!decimal.test(rate)) throw new Error(t("pricing.rateInvalid", { model, places: 4 }));
       row[key] = Number(rate);
     }
     return row;
@@ -177,8 +178,12 @@ function renderPricing(payload) {
   renderAutoMap();
 }
 
-// modelKey is what tells the models of prices apart, as the server does.
-const modelKey = (name) => String(name || "").trim().toLowerCase();
+// modelKey is what tells the models of prices apart, as the server does: it
+// gives the key of a name whose spelling is not it, such as one with a date.
+const modelKey = (name) => {
+  const key = String(name || "").trim().toLowerCase();
+  return state.pricing?.model_keys?.[key] || key;
+};
 
 // autoTargetOf returns the built-in model a model name maps to automatically,
 // or "" when it has none.
@@ -240,7 +245,7 @@ function renderAutoMap() {
     button.addEventListener("click", () => {
       const model = button.dataset.removeAuto;
       const row = rows.find((item) => item.model === model);
-      if (ledger) appendLedgerOverrideCard({ model, unpriced: true });
+      if (ledger) appendLedgerOverrideCard({ model, unpriced: true }).focus();
       else appendOverrideCard(model, { unpriced: true }, row?.tokens ?? null);
       renderAutoMap();
     });
@@ -310,7 +315,7 @@ function collectPricingOverrides() {
     for (const [name] of CODEX_RATES) {
       const rate = $(`[data-rate=${name}_usd_per_million]`, card).value.trim();
       if (!rate) throw new Error(t("pricing.rateMissing", { model, rate: name }));
-      if (!decimal.test(rate)) throw new Error(t("pricing.rateInvalid", { model }));
+      if (!decimal.test(rate)) throw new Error(t("pricing.rateInvalid", { model, places: 3 }));
       overrides[model][`${name}_usd_per_million`] = rate;
     }
   }
@@ -342,9 +347,9 @@ function setupPricing() {
   $("#pricingButton").addEventListener("click", openPricingDialog);
   $("#addOverride").addEventListener("click", () => {
     const input = $("#newOverrideModel");
-    const model = modelKey(input.value);
+    const model = input.value.trim();
     if (!model) { toast(t("pricing.modelRequired"), true); return; }
-    if (state.pricingProvider !== "codex") appendLedgerOverrideCard({ model });
+    if (state.pricingProvider !== "codex") appendLedgerOverrideCard({ model }).focus();
     else appendOverrideCard(model);
     renderAutoMap();
     input.value = "";

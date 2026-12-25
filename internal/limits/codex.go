@@ -6,9 +6,10 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
-	"slices"
+	"strings"
 	"time"
 
+	"tokenusage/internal/fspath"
 	"tokenusage/internal/sqlitedb"
 	"tokenusage/internal/usage"
 )
@@ -25,9 +26,12 @@ type CodexCollector struct {
 	Now   func() time.Time
 
 	// unstarted are the forks that held nothing of their own when last read,
-	// as large as they were then.
-	unstarted map[string]int64
+	// as they were then.
+	unstarted map[string]fileState
 }
+
+// fileState is the size and modification time of a file.
+type fileState struct{ size, modified int64 }
 
 func (c *CodexCollector) now() time.Time {
 	if c.Now != nil {
@@ -106,10 +110,10 @@ func (c *CodexCollector) collectFile(ctx context.Context, home, path string, log
 		return nil
 	}
 	if cursor.offset == 0 {
-		if c.unstarted[path] == size {
+		if c.unstarted[path] == (fileState{size, modified}) {
 			return nil
 		}
-		if cursor, err = c.movedCursor(ctx, path, size); err != nil {
+		if cursor, err = c.movedCursor(ctx, home, path); err != nil {
 			return err
 		}
 	}
@@ -135,9 +139,9 @@ func (c *CodexCollector) collectFile(ctx context.Context, home, path string, log
 	}
 	if read.unstarted {
 		if c.unstarted == nil {
-			c.unstarted = map[string]int64{}
+			c.unstarted = map[string]fileState{}
 		}
-		c.unstarted[path] = size
+		c.unstarted[path] = fileState{size, modified}
 		return nil
 	}
 	delete(c.unstarted, path)
@@ -145,19 +149,21 @@ func (c *CodexCollector) collectFile(ctx context.Context, home, path string, log
 	if err != nil {
 		return err
 	}
-	retimed := false
+	// The turns whose end the part read before could not tell; nil when that
+	// part itself is not the same any more, so they may be any.
+	var ended map[string]bool
 	if from.offset > 0 && (read.partial || !complete) {
-		ended := read.ended
-		from = fileCursor{}
+		ended, from = read.ended, fileCursor{}
 		if read, err = readRollout(ctx, path, from); err != nil {
 			return err
 		}
 		if times, committed, _, err = c.usageTimes(ctx, read, log, now); err != nil {
 			return err
 		}
-		retimed = slices.ContainsFunc(read.points, func(p usagePoint) bool {
-			return p.start < cursor.offset && ended[p.turn] && !p.at.Equal(p.written)
-		})
+	}
+	retimed, err := c.retimed(ctx, home, read.points, cursor, from, ended)
+	if err != nil {
+		return err
 	}
 	if err := c.Store.putUsageAccounts(ctx, home, times); err != nil {
 		return err
@@ -178,16 +184,44 @@ func (c *CodexCollector) collectFile(ctx context.Context, home, path string, log
 		flat: read.flat || from.flat, counter: read.counterAt(committed)})
 }
 
+// retimed reports whether an earlier pass took part of a rewritten rollout as
+// used when its turn began, which its end, told since, has now moved. from is
+// where the rollout was read from now, and ended are the turns that ended since
+// the earlier pass, or nil when that is not known.
+func (c *CodexCollector) retimed(ctx context.Context, home string, points []usagePoint, cursor, from fileCursor, ended map[string]bool) (bool, error) {
+	if !cursor.flat || from.offset > 0 {
+		return false, nil
+	}
+	for _, p := range points {
+		if p.start >= cursor.offset || p.begun.IsZero() || p.at.Equal(p.begun) || (ended != nil && !ended[p.turn]) {
+			continue
+		}
+		if found, err := c.Store.usedAt(ctx, home, p.begun); found || err != nil {
+			return found, err
+		}
+	}
+	return false, nil
+}
+
 // movedCursor gives a rollout found at a new path the cursor of the one that
-// moved there, if there is one.
-func (c *CodexCollector) movedCursor(ctx context.Context, path string, size int64) (fileCursor, error) {
+// moved there within its home, if there is one. A rollout from another home is
+// read from its start: its times there are that home's.
+func (c *CodexCollector) movedCursor(ctx context.Context, home, path string) (fileCursor, error) {
+	info, err := usage.StatRollout(path)
+	if err != nil {
+		return fileCursor{}, err
+	}
+	name := filepath.Base(path)
 	paths, err := sqlitedb.Column[string](ctx, c.Store.db, `SELECT path FROM file_cursors
 		WHERE path<>?1 AND lower(substr(path,-length(?2)))=lower(?2) AND offset BETWEEN 1 AND ?3 AND boundary<>'' ORDER BY offset DESC`,
-		path, filepath.Base(path), size)
+		path, name, info.Size())
 	if err != nil {
 		return fileCursor{}, err
 	}
 	for _, old := range paths {
+		if !strings.EqualFold(filepath.Base(old), name) || !fspath.Within(home, old) {
+			continue
+		}
 		if _, err := usage.StatRollout(old); !errors.Is(err, fs.ErrNotExist) {
 			continue
 		}

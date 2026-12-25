@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"tokenusage/internal/fspath"
 	"tokenusage/internal/model"
+	"tokenusage/internal/store"
 )
 
 // A conversation spread over files whose counter restarted in the first: each
@@ -158,6 +160,9 @@ func TestCutRolloutIsReadOnFromWhatWasCountedLast(t *testing.T) {
 				}
 			}
 			cursor, _, err := st.GetCursor(ctx, path)
+			if cursor.Rewrite.MetaAt != "" {
+				t.Fatalf("a file whose records tell their times is kept as %+v", cursor.Rewrite)
+			}
 			if err != nil || cursor.ReplayOffset != 0 || cursor.ForkedFromID != "" || cursor.Offset != int64(len(cut+tc.tail)) {
 				t.Fatalf("cursor %+v, %v", cursor, err)
 			}
@@ -216,7 +221,7 @@ func TestCutRolloutThatProvesNothingNeedsARebuild(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if scanner.refused[path] != versionOf(info) {
+			if scanner.refused[fspath.Key(path)] != versionOf(info) {
 				t.Fatalf("refused %+v", scanner.refused)
 			}
 			// Put back, it is checked again.
@@ -227,6 +232,9 @@ func TestCutRolloutThatProvesNothingNeedsARebuild(t *testing.T) {
 				t.Fatal(err)
 			}
 			accountingTotal(t, st, 205)
+			if len(scanner.refused) != 0 {
+				t.Fatalf("still refused: %+v", scanner.refused)
+			}
 		})
 	}
 }
@@ -265,5 +273,60 @@ func TestForkWithNothingOfItsOwnDropsTheParentsPlans(t *testing.T) {
 	scanResponses(t, st, home)
 	if n := countRows(t, st, "turn_plans"); n != 0 {
 		t.Fatalf("%d plans kept", n)
+	}
+}
+
+// A cut fork can keep the parent's history it opens with, whose records all
+// have the time the fork opened: they tell nothing of the fork's own.
+func TestCutForkThatKeepsItsParentsHistory(t *testing.T) {
+	st, home, path := accountingFixture(t)
+	whole, _ := cutRollout(true)
+	const opened, at = "2026-09-08T00:00:00Z", "2026-09-08T01:00:00Z"
+	parents := newerTurnContext("parents", "gpt-5.4") + tokenLine(opened, usage(500, 0, 0, 0, 0, 500), usage(500, 0, 0, 0, 0, 500)) + "\n"
+	one := strings.Index(whole, `{"timestamp":"`+at+`","type":"event_msg","payload":{"type":"task_started"`)
+	two := strings.Index(whole, `{"timestamp":"`+at+`","type":"event_msg","payload":{"type":"task_started","turn_id":"two"`)
+	history := strings.Replace(whole[:one], accountingToken(500, 500), parents, 1)
+	appendAccounting(t, path, history+whole[one:])
+	scanResponses(t, st, home)
+	accountingTotal(t, st, 205)
+	next := responseLine("child", "three", "three-b", at, usage(7, 0, 0, 0, 0, 7), usage(12, 0, 0, 0, 0, 12))
+	if err := os.WriteFile(path, []byte(history+whole[two:]+next), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		scanResponses(t, st, home)
+		accountingTotal(t, st, 212)
+	}
+	cursor, _, err := st.GetCursor(context.Background(), path)
+	if err != nil || cursor.ReplayOffset != int64(len(history)) || cursor.ForkedFromID != "parent" {
+		t.Fatalf("cursor %+v, %v", cursor, err)
+	}
+}
+
+// What an upgrade reads again of a file whose time alone changed, it reads in
+// the scan that finds so.
+func TestTouchedFileIsBroughtToTheCurrentRules(t *testing.T) {
+	st, home, path := accountingFixture(t)
+	appendAccounting(t, path, accountingMeta+accountingTurn("one")+accountingToken(100, 100))
+	scanResponses(t, st, home)
+	execLedger(t, st, `DELETE FROM mode_file_backfills`)
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(path, later, later); err != nil {
+		t.Fatal(err)
+	}
+	scanResponses(t, st, home)
+	if n := countRows(t, st, "mode_file_backfills"); n != 1 {
+		t.Fatalf("%d files done", n)
+	}
+	accountingTotal(t, st, 100)
+}
+
+// A compaction names the model of the turn before it, which a file cut to
+// start there has nowhere else.
+func TestCutFileTakesItsModelFromTheCompaction(t *testing.T) {
+	state := store.FileCursor{}
+	line := `{"window_number":2,"resume_metadata":{"previous_turn_settings":{"model":"gpt-6.3-astra"}}}`
+	if counts := follow(&state, envelope{Type: "compacted", Payload: []byte(line)}, "child"); counts || state.Model != "gpt-6.3-astra" {
+		t.Fatalf("counts=%v model=%q", counts, state.Model)
 	}
 }

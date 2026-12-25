@@ -764,6 +764,8 @@ async function loadLimits({ preserve = false } = {}) {
   $("#limitsRange").hidden = !overview;
   $(".limits-account").hidden = overview;
   if (overview) return loadLimitsOverview({ preserve });
+  // A range asked for but not shown yet is dropped with the overview.
+  state.limitsRequested = null;
   const serial = ++state.requestSerial.limits;
   renderLimitsNote(provider);
   const keepVisible = preserve && state.limits?.provider === provider;

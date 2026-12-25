@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS windows (
 	max_percent REAL NOT NULL DEFAULT 0,
 	last_percent REAL NOT NULL DEFAULT 0,
 	started_at INTEGER NOT NULL DEFAULT 0,
-	ended_at INTEGER NOT NULL DEFAULT 0
+	ended_at INTEGER NOT NULL DEFAULT 0,
+	reset_early INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS windows_lookup ON windows(provider, account, limit_key, resets_at);
 CREATE TABLE IF NOT EXISTS readings (
@@ -75,7 +76,9 @@ CREATE TABLE IF NOT EXISTS file_cursors (
 	flat INTEGER NOT NULL DEFAULT 0,
 	counter_input INTEGER NOT NULL DEFAULT 0,
 	counter_output INTEGER NOT NULL DEFAULT 0,
-	counter_told INTEGER NOT NULL DEFAULT 0
+	counter_told INTEGER NOT NULL DEFAULT 0,
+	copied_input INTEGER NOT NULL DEFAULT 0,
+	copied_output INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS meta (
 	key TEXT PRIMARY KEY,
@@ -112,7 +115,13 @@ func prepare(ctx context.Context, db *sql.DB) error {
 			} else if done != "" {
 				continue
 			}
-			if _, err := tx.ExecContext(ctx, r.stmt, r.args...); err != nil {
+			var err error
+			if r.run != nil {
+				err = r.run(ctx, tx)
+			} else {
+				_, err = tx.ExecContext(ctx, r.stmt, r.args...)
+			}
+			if err != nil {
 				return err
 			}
 			if err := sqlitedb.SetMeta(ctx, tx, r.key, "1"); err != nil {
@@ -136,18 +145,21 @@ func migrateColumns(ctx context.Context, tx *sql.Tx) error {
 			return err
 		}
 	}
-	cursors, err := sqlitedb.Columns(ctx, tx, "file_cursors")
-	if err != nil || len(cursors) == 0 {
-		return err
-	}
-	for _, column := range []struct{ name, definition string }{
-		{"boundary", `TEXT NOT NULL DEFAULT ''`}, {"modified", `INTEGER NOT NULL DEFAULT 0`}, {"flat", `INTEGER NOT NULL DEFAULT 0`},
-		{"counter_input", `INTEGER NOT NULL DEFAULT 0`}, {"counter_output", `INTEGER NOT NULL DEFAULT 0`}, {"counter_told", `INTEGER NOT NULL DEFAULT 0`},
+	const number, text = `INTEGER NOT NULL DEFAULT 0`, `TEXT NOT NULL DEFAULT ''`
+	for _, column := range []struct{ table, name, definition string }{
+		{"windows", "reset_early", number},
+		{"file_cursors", "boundary", text}, {"file_cursors", "modified", number}, {"file_cursors", "flat", number},
+		{"file_cursors", "counter_input", number}, {"file_cursors", "counter_output", number}, {"file_cursors", "counter_told", number},
+		{"file_cursors", "copied_input", number}, {"file_cursors", "copied_output", number},
 	} {
-		if cursors[column.name] {
+		columns, err := sqlitedb.Columns(ctx, tx, column.table)
+		if err != nil {
+			return err
+		}
+		if len(columns) == 0 || columns[column.name] {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `ALTER TABLE file_cursors ADD COLUMN `+column.name+` `+column.definition); err != nil {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE `+column.table+` ADD COLUMN `+column.name+` `+column.definition); err != nil {
 			return err
 		}
 	}
@@ -155,15 +167,16 @@ func migrateColumns(ctx context.Context, tx *sql.Tx) error {
 }
 
 // repairs run once each, in order, on an existing database. Each is named by
-// the meta key that marks it done.
+// the meta key that marks it done, and is a statement or a function.
 var repairs = []struct {
 	key  string
 	stmt string
 	args []any
+	run  func(ctx context.Context, tx *sql.Tx) error
 }{
 	// Only a Claude early reset starts a window; 1.1.16 and 1.1.17 also took a
 	// start from a limit that briefly left another provider's readings.
-	{"window_starts_claude_only", `UPDATE windows SET started_at=0 WHERE provider<>? AND started_at<>0`, []any{Claude}},
+	{"window_starts_claude_only", `UPDATE windows SET started_at=0 WHERE provider<>? AND started_at<>0`, []any{Claude}, nil},
 	// Before 1.1.20 an Antigravity window ended at its last reading whenever
 	// its bucket was missing from a summary: while a disabled bucket reported
 	// no reset, or once the bucket left after its reset. A bucket read again
@@ -173,7 +186,7 @@ var repairs = []struct {
 		AND (EXISTS (SELECT 1 FROM readings AS r WHERE r.provider=windows.provider AND r.account=windows.account
 			AND r.limit_key=windows.limit_key AND r.observed_at>windows.ended_at)
 		OR EXISTS (SELECT 1 FROM latest AS l WHERE l.provider=windows.provider AND l.account=windows.account
-			AND l.limit_key=windows.limit_key AND l.observed_at>windows.ended_at))`, []any{Antigravity}},
+			AND l.limit_key=windows.limit_key AND l.observed_at>windows.ended_at))`, []any{Antigravity}, nil},
 	// Before 1.1.24 a window kept the reset of its first reading, which can
 	// be rounded up a second; the earliest reading of the window is its reset.
 	{"window_resets_earliest", `UPDATE windows SET resets_at=(SELECT MIN(r.resets_at) FROM readings AS r
@@ -181,5 +194,94 @@ var repairs = []struct {
 		AND r.resets_at BETWEEN windows.resets_at-? AND windows.resets_at)
 		WHERE EXISTS (SELECT 1 FROM readings AS r WHERE r.provider=windows.provider AND r.account=windows.account
 		AND r.limit_key=windows.limit_key AND r.resets_at BETWEEN windows.resets_at-? AND windows.resets_at-1)`,
-		[]any{toleranceSeconds, toleranceSeconds}},
+		[]any{toleranceSeconds, toleranceSeconds}, nil},
+	// Until 1.2.2 a model's xhigh variant had a limit of its own next to the
+	// one its other variants share.
+	{"antigravity_xhigh_shared", `DELETE FROM windows AS x WHERE provider=?1 AND limit_key LIKE '%-xhigh:%' AND EXISTS (SELECT 1 FROM windows AS w
+			WHERE w.provider=x.provider AND w.account=x.account AND w.limit_key=replace(x.limit_key,'-xhigh:',':') AND ABS(w.resets_at-x.resets_at)<=?2);
+		UPDATE windows SET limit_key=replace(limit_key,'-xhigh:',':') WHERE provider=?1 AND limit_key LIKE '%-xhigh:%';
+		UPDATE OR IGNORE readings SET limit_key=replace(limit_key,'-xhigh:',':') WHERE provider=?1 AND limit_key LIKE '%-xhigh:%';
+		DELETE FROM readings WHERE provider=?1 AND limit_key LIKE '%-xhigh:%';
+		UPDATE OR IGNORE latest SET limit_key=replace(limit_key,'-xhigh:',':') WHERE provider=?1 AND limit_key LIKE '%-xhigh:%';
+		DELETE FROM latest WHERE provider=?1 AND limit_key LIKE '%-xhigh:%'`, []any{Antigravity, toleranceSeconds}, nil},
+	// Until 1.2.2 a quota summary that failed had the quota per model recorded
+	// in its place: the same limits again, under other names. Those windows
+	// were first read while a summary's window ran; the ones reported before
+	// Antigravity had a summary were not.
+	{"antigravity_summary_stand_ins_dropped", `DELETE FROM readings AS r WHERE provider=?1 AND EXISTS (SELECT 1 FROM ` + summaryStandIns + ` AS g
+			WHERE g.account=r.account AND g.limit_key=r.limit_key AND ABS(g.resets_at-r.resets_at)<=?2);
+		DELETE FROM latest AS r WHERE provider=?1 AND ` + modelKey("limit_key") + ` AND (EXISTS (SELECT 1 FROM ` + summaryStandIns + ` AS g
+			WHERE g.account=r.account AND g.limit_key=r.limit_key AND ABS(g.resets_at-r.resets_at)<=?2)
+			OR EXISTS (SELECT 1 FROM windows AS s WHERE s.provider=r.provider AND s.account=r.account AND NOT ` + modelKey("s.limit_key") + `
+			AND r.observed_at BETWEEN s.first_seen AND ` + summaryEnd + `));
+		DELETE FROM windows WHERE id IN (SELECT id FROM ` + summaryStandIns + `)`, []any{Antigravity, toleranceSeconds}, nil},
+	// Until 1.2.2 a window still reported after its reset was read past it.
+	{"windows_read_until_their_reset", `UPDATE OR IGNORE readings SET observed_at=resets_at WHERE observed_at>resets_at+?1;
+		DELETE FROM readings WHERE observed_at>resets_at+?1;
+		UPDATE windows SET first_seen=MIN(first_seen,resets_at),last_seen=MIN(last_seen,resets_at) WHERE last_seen>resets_at+?1`,
+		[]any{toleranceSeconds}, nil},
+	// Until 1.2.2 only Claude's windows ended at an early reset that kept the
+	// reset time, and one of Antigravity's ran on through it.
+	{"windows_reset_early", `UPDATE windows SET reset_early=1 WHERE provider=? AND ended_at>0`, []any{Claude}, nil},
+	{"antigravity_early_resets_split", "", nil, splitAtEarlyResets},
 }
+
+// splitAtEarlyResets ends the Antigravity windows whose readings fell far with
+// the same reset time there, and gives what was read since a window of its own.
+func splitAtEarlyResets(ctx context.Context, tx *sql.Tx) error {
+	type window struct {
+		id, resets, first, last int64
+		account, key            string
+	}
+	windows, err := sqlitedb.Collect(ctx, tx, func(rows *sql.Rows, w *window) error {
+		return rows.Scan(&w.id, &w.account, &w.key, &w.resets, &w.first, &w.last)
+	}, `SELECT id,account,limit_key,resets_at,first_seen,last_seen FROM windows WHERE provider=?`, Antigravity)
+	if err != nil {
+		return err
+	}
+	for _, w := range windows {
+		var readings []Observation
+		if err := eachReading(ctx, tx, func(o Observation) { readings = append(readings, o) },
+			`provider=? AND account=? AND limit_key=? AND observed_at BETWEEN ? AND ? AND resets_at BETWEEN ? AND ? ORDER BY observed_at`,
+			Antigravity, w.account, w.key, w.first, w.last, w.resets-toleranceSeconds, w.resets+toleranceSeconds); err != nil {
+			return err
+		}
+		id, peak := w.id, 0.0
+		for i, o := range readings {
+			if i > 0 && readings[i-1].Plan == o.Plan && fellFar(readings[i-1].UsedPercent, o.UsedPercent) {
+				before := readings[i-1]
+				at := before.ObservedAt.Unix()
+				added, err := tx.ExecContext(ctx, `INSERT INTO windows(provider,account,plan,limit_key,label,window_minutes,resets_at,first_seen,
+					last_seen,max_percent,last_percent,started_at,ended_at) SELECT provider,account,plan,limit_key,label,window_minutes,resets_at,?,
+					last_seen,?,last_percent,?,ended_at FROM windows WHERE id=?`, o.ObservedAt.Unix(), o.UsedPercent, at, id)
+				if err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE windows SET last_seen=?,last_percent=?,max_percent=?,ended_at=?,reset_early=1 WHERE id=?`,
+					at, before.UsedPercent, peak, at, id); err != nil {
+					return err
+				}
+				if id, err = added.LastInsertId(); err != nil {
+					return err
+				}
+				peak = 0
+			}
+			peak = max(peak, o.UsedPercent)
+			if id != w.id {
+				if _, err := tx.ExecContext(ctx, `UPDATE windows SET max_percent=MAX(max_percent,?) WHERE id=?`, o.UsedPercent, id); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// summaryEnd is when the summary window s stopped counting.
+const summaryEnd = `(CASE WHEN s.ended_at>0 THEN s.ended_at ELSE s.resets_at END)`
+
+// summaryStandIns are the per-model Antigravity windows first read while a
+// window of the same account's quota summary ran.
+var summaryStandIns = `(SELECT m.id,m.account,m.limit_key,m.resets_at FROM windows AS m WHERE m.provider=?1 AND ` + modelKey("m.limit_key") + `
+	AND EXISTS (SELECT 1 FROM windows AS s WHERE s.provider=m.provider AND s.account=m.account AND NOT ` + modelKey("s.limit_key") + `
+	AND m.first_seen BETWEEN s.first_seen AND ` + summaryEnd + `))`

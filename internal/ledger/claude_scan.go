@@ -87,8 +87,8 @@ func (r *claudeRead) findTranscripts(homes []string) (files []string) {
 				if d != nil && d.IsDir() {
 					return fs.SkipDir
 				}
-			case d.Type().IsRegular() && strings.HasSuffix(path, ".jsonl") && !seen[path]:
-				seen[path] = true
+			case strings.HasSuffix(path, ".jsonl") && fspath.IsFile(path, d) && !seen[fspath.Key(path)]:
+				seen[fspath.Key(path)] = true
 				files = append(files, path)
 			}
 			return nil

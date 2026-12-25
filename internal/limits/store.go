@@ -58,8 +58,9 @@ type Window struct {
 	LastSeen      time.Time `json:"last_seen"`
 	MaxPercent    float64   `json:"max_percent"`
 	LastPercent   float64   `json:"last_percent"`
-	// StartedAt is set when the window began at an early reset rather than a
-	// full window before ResetsAt; EndedAt when an early reset cut it short.
+	// StartedAt is set when the window began at an early reset that kept the
+	// reset time, rather than a full window before ResetsAt; EndedAt when it
+	// ended before ResetsAt.
 	StartedAt time.Time `json:"started_at,omitzero"`
 	EndedAt   time.Time `json:"ended_at,omitzero"`
 	// GrewAt is when the window's highest usage was first read: every request
@@ -122,15 +123,17 @@ type fileCursor struct {
 
 func (s *Store) cursor(ctx context.Context, path string) (fileCursor, error) {
 	var c fileCursor
-	_, err := sqlitedb.Row(ctx, s.db, []any{&c.offset, &c.size, &c.modified, &c.boundary, &c.flat, &c.counter.Input, &c.counter.Output, &c.counter.told},
-		`SELECT offset,size,modified,boundary,flat,counter_input,counter_output,counter_told FROM file_cursors WHERE path=?`, path)
+	_, err := sqlitedb.Row(ctx, s.db, []any{&c.offset, &c.size, &c.modified, &c.boundary, &c.flat, &c.counter.Input, &c.counter.Output, &c.counter.told,
+		&c.counter.copied.Input, &c.counter.copied.Output},
+		`SELECT offset,size,modified,boundary,flat,counter_input,counter_output,counter_told,copied_input,copied_output FROM file_cursors WHERE path=?`, path)
 	return c, err
 }
 
 func (s *Store) putCursor(ctx context.Context, path string, c fileCursor) error {
-	_, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO file_cursors(path,offset,size,modified,boundary,flat,counter_input,counter_output,counter_told)
-		VALUES(?,?,?,?,?,?,?,?,?)`,
-		path, c.offset, c.size, c.modified, c.boundary, c.flat, c.counter.Input, c.counter.Output, c.counter.told)
+	_, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO file_cursors(path,offset,size,modified,boundary,flat,counter_input,counter_output,counter_told,
+		copied_input,copied_output) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		path, c.offset, c.size, c.modified, c.boundary, c.flat, c.counter.Input, c.counter.Output, c.counter.told,
+		c.counter.copied.Input, c.counter.copied.Output)
 	return err
 }
 

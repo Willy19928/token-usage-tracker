@@ -45,10 +45,10 @@ func (s *Store) Windows(ctx context.Context, provider string) ([]Window, error) 
 // past its reset stays at 0% while it was part of the account's most recent
 // reading, and goes once a newer reading no longer has it. Accounts removed
 // from the current view are left out until a reading newer than their removal.
-// A Claude limit that reset early starts where the window before it ended:
-// Claude keeps the reset time then, so the window length alone would reach back
-// into usage the reset already cleared. Other providers end windows only when a
-// limit leaves the readings, which starts nothing. A limit resets when its
+// A limit that reset early and kept its reset time starts where the window
+// before it ended: the window length alone would reach back into usage the
+// reset already cleared. A window that ended because its limit left the
+// readings starts nothing. A limit resets when its
 // running window does, whatever second the last reading rounded that to.
 func (s *Store) Latest(ctx context.Context, provider string, now time.Time) ([]Window, error) {
 	return sqlitedb.Collect(ctx, s.db, func(rows *sql.Rows, w *Window) error {
@@ -64,12 +64,12 @@ func (s *Store) Latest(ctx context.Context, provider string, now time.Time) ([]W
 			COALESCE((SELECT w.resets_at FROM windows AS w WHERE w.provider=l.provider AND w.account=l.account AND w.limit_key=l.limit_key
 				AND w.resets_at BETWEEN l.resets_at-? AND l.resets_at+? AND w.ended_at=0 ORDER BY ABS(w.resets_at-l.resets_at) LIMIT 1),l.resets_at),
 			l.observed_at,l.used_percent,
-			COALESCE((SELECT MAX(MAX(w.started_at,w.ended_at)) FROM windows AS w WHERE w.provider=? AND w.provider=l.provider
+			COALESCE((SELECT MAX(CASE WHEN w.reset_early THEN w.ended_at ELSE w.started_at END) FROM windows AS w WHERE w.provider=l.provider
 				AND w.account=l.account AND w.limit_key=l.limit_key AND w.resets_at BETWEEN l.resets_at-? AND l.resets_at+?),0)
 		FROM latest AS l JOIN newest AS n ON n.account=l.account
 		WHERE l.provider=? AND (l.resets_at>? OR l.observed_at>=n.at-?) AND NOT EXISTS (SELECT 1 FROM hidden_accounts AS h
 			WHERE h.provider=l.provider AND h.account=l.account AND h.hidden_at>=n.at)
-		ORDER BY l.account, l.resets_at, l.limit_key`, provider, toleranceSeconds, toleranceSeconds, Claude, toleranceSeconds, toleranceSeconds, provider, now.Unix(), toleranceSeconds)
+		ORDER BY l.account, l.resets_at, l.limit_key`, provider, toleranceSeconds, toleranceSeconds, toleranceSeconds, toleranceSeconds, provider, now.Unix(), toleranceSeconds)
 }
 
 // Readings lists the readings observed from since through until, oldest first.
@@ -98,6 +98,18 @@ func (s *Store) hasWindow(ctx context.Context, provider, account, key string, re
 	r := reset.Unix()
 	return sqlitedb.Exists(ctx, s.db, `SELECT 1 FROM windows WHERE provider=? AND account=? AND limit_key=?
 		AND resets_at BETWEEN ? AND ?`, provider, account, key, r-toleranceSeconds, r+toleranceSeconds)
+}
+
+// hasSummaryLimits reports whether an Antigravity account has had limits of the
+// quota summary, whose keys do not name a window length as those of a model do.
+func (s *Store) hasSummaryLimits(ctx context.Context, account string) (bool, error) {
+	return sqlitedb.Exists(ctx, s.db, `SELECT 1 FROM windows WHERE provider=?1 AND account=?2 AND NOT `+modelKey("limit_key")+`
+		UNION ALL SELECT 1 FROM latest WHERE provider=?1 AND account=?2 AND NOT `+modelKey("limit_key"), Antigravity, account)
+}
+
+// modelKey is the condition for column to be the key of one model's limit.
+func modelKey(column string) string {
+	return `(` + column + ` LIKE '%:300' OR ` + column + ` LIKE '%:10080')`
 }
 
 // ownsReset reports whether account has used a window of key that resets at

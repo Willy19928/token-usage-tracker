@@ -91,7 +91,9 @@ func (s *Server) rescan(w http.ResponseWriter, r *http.Request) (any, error) {
 	defer s.scanning.Store(false)
 	allowLongResponse(w)
 	// Codex limits come from the same rollouts; read them again alongside.
-	s.Limits.Wake(limits.Codex)
+	if s.Limits != nil {
+		s.Limits.Wake(limits.Codex)
+	}
 	// A ledger's problem shows in the status and holds up nothing else.
 	if err := s.ScanLedgers(r.Context()); err != nil {
 		log.Printf("ledger scan: %v", err)

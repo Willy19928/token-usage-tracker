@@ -158,9 +158,9 @@ func sameWindow(a, b limits.Window) bool {
 // Antigravity window takes in the requests written up to windowLead before its
 // start, back to where the same limit's previous window ended. One that ended
 // in an early reset did so with the request that started this window, so it
-// keeps what was written until it last grew. A window that starts within
-// another one, or at an early reset Claude reported, counts exactly from its
-// start, so no request counts twice.
+// keeps what was written until then (see countedUntil). A window that starts
+// within another one, or at an early reset that kept the reset time, counts
+// exactly from its start, so no request counts twice.
 func (ix windowIndex) usageSince(w limits.Window) time.Time {
 	start := windowStart(w)
 	if !w.StartedAt.IsZero() || start.IsZero() || (w.Provider != limits.Codex && w.Provider != limits.Antigravity) {
@@ -173,8 +173,8 @@ func (ix windowIndex) usageSince(w limits.Window) time.Time {
 		}
 		end := windowEnd(p.Window)
 		if end.Before(p.ResetsAt) && nearby(end, start) {
-			// GrewAt is the second of a reading that counts whole.
-			end = minTime(p.GrewAt.Add(time.Second), start)
+			// The second of the reading counts whole.
+			end = minTime(countedUntil(p.Window, w).Add(time.Second), start)
 		}
 		if !end.Before(start) {
 			return start
@@ -184,6 +184,22 @@ func (ix windowIndex) usageSince(w limits.Window) time.Time {
 		}
 	}
 	return since
+}
+
+// countedUntil is the last reading of a window that shows what it counted
+// before an early reset led into next. An Antigravity window takes in nothing
+// after it last grew, as its percentage tells every request apart, while a
+// language server can go on reporting it for minutes. Codex rounds to whole
+// percents, so a window goes on counting without growing, and each reading
+// comes with a request it counted: the last one does, unless next was read by
+// then or it came too long after the reset to tell of it.
+func countedUntil(w, next limits.Window) time.Time {
+	start := windowStart(next)
+	if w.Provider == limits.Codex && w.LastSeen.After(w.GrewAt) && w.LastSeen.Before(next.FirstSeen) &&
+		(w.LastSeen.Before(start) || nearby(w.LastSeen, start)) {
+		return w.LastSeen
+	}
+	return w.GrewAt
 }
 
 // span is the usage that counts toward a window on the page: that of its

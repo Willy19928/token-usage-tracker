@@ -63,6 +63,22 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
+// OpenReadOnly opens a ledger to look at, and leaves it as it is.
+func OpenReadOnly(path string) (*Store, error) {
+	db, err := sqlitedb.OpenReadOnly(path, 1, 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	s := &Store{db: db}
+	raw, err := sqlitedb.Meta(context.Background(), db, "machine")
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(raw), &s.machine)
+	return s, nil
+}
+
 // prepare brings the database to the current schema and opens the read pool.
 func (s *Store) prepare(path string) (err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)

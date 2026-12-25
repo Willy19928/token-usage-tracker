@@ -95,30 +95,28 @@ const codexAuthCheck = 5 * time.Second
 func (m *Manager) watchCodexAuth(ctx context.Context) {
 	ticker := time.NewTicker(codexAuthCheck)
 	defer ticker.Stop()
-	seen := map[string]time.Time{}
+	// The time each home's auth.json was written, zero for one without it;
+	// nil until the first look, which only the pass at start needs.
+	var seen map[string]time.Time
 	for {
+		if homes, err := m.Codex.Homes(); err == nil {
+			now := map[string]time.Time{}
+			changed := false
+			for _, home := range homes {
+				if info, err := os.Stat(filepath.Join(home, "auth.json")); err == nil {
+					now[home] = info.ModTime()
+					changed = changed || !seen[home].Equal(now[home])
+				}
+			}
+			if changed && seen != nil {
+				m.Wake(Codex)
+			}
+			seen = now
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-		}
-		homes, err := m.Codex.Homes()
-		if err != nil {
-			continue
-		}
-		changed := false
-		for _, home := range homes {
-			info, err := os.Stat(filepath.Join(home, "auth.json"))
-			if err != nil {
-				continue
-			}
-			if last, ok := seen[home]; ok && !last.Equal(info.ModTime()) {
-				changed = true
-			}
-			seen[home] = info.ModTime()
-		}
-		if changed {
-			m.Wake(Codex)
 		}
 	}
 }
@@ -144,10 +142,6 @@ func (m *Manager) Collect(ctx context.Context, provider string) {
 			c = m.Codex
 		}
 	case Claude:
-		if m.ClaudeEnabled != nil && !m.ClaudeEnabled() {
-			m.setStatus(provider, func(s *Status) { s.State, s.Error = StateDisabled, "" })
-			return
-		}
 		if m.Claude != nil {
 			c = m.Claude
 		}
@@ -164,6 +158,16 @@ func (m *Manager) Collect(ctx context.Context, provider string) {
 		return
 	}
 	defer lock.Unlock()
+	disabled := func() bool {
+		if provider != Claude || m.ClaudeEnabled == nil || m.ClaudeEnabled() {
+			return false
+		}
+		m.setStatus(provider, func(s *Status) { s.State, s.Error = StateDisabled, "" })
+		return true
+	}
+	if disabled() {
+		return
+	}
 	started := time.Now().UTC()
 	// The first pass can take minutes, for example a Codex backfill.
 	m.setStatus(provider, func(s *Status) {
@@ -172,7 +176,8 @@ func (m *Manager) Collect(ctx context.Context, provider string) {
 		}
 	})
 	err := c.Collect(ctx)
-	if errors.Is(err, context.Canceled) {
+	// It can be turned off while a pass runs, which then does not say so.
+	if errors.Is(err, context.Canceled) || disabled() {
 		return
 	}
 	m.setStatus(provider, func(s *Status) {

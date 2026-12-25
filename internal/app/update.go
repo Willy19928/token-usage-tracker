@@ -102,7 +102,7 @@ func readUpdateJob(paths config.Paths, path, helper string) (updateJob, error) {
 	root := updater.WorkDir(paths.StateDir)
 	// The helper's own path has symlinks resolved, the job's may not (a
 	// symlinked state folder), so the folders are compared as files.
-	if filepath.Base(path) != "job.json" || filepath.Dir(dir) != root || !strings.HasPrefix(filepath.Base(dir), "run-") || !sameFile(filepath.Dir(helper), dir) {
+	if filepath.Base(path) != "job.json" || !fspath.Same(filepath.Dir(dir), root) || !strings.HasPrefix(filepath.Base(dir), "run-") || !sameFile(filepath.Dir(helper), dir) {
 		return updateJob{}, fmt.Errorf("更新工作檔的位置無效")
 	}
 	// Reject symlinked directories before touching the installed binary or data.
@@ -248,7 +248,11 @@ func runUpdate(paths config.Paths, dir string, job updateJob) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, candidate, "--version").Output()
+	var output []byte
+	err := fspath.WhileHeld(func() (err error) {
+		output, err = exec.CommandContext(ctx, candidate, "--version").Output()
+		return err
+	})
 	if err != nil || !strings.HasPrefix(string(output), "token-usage "+job.Version+" ") {
 		return "failed", fmt.Errorf("下載的新版無法執行，或版本與預期不符")
 	}

@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"tokenusage/internal/fspath"
 )
 
 // Transaction runs in a separate process, after the user approved this version.
@@ -20,7 +22,7 @@ type Transaction struct {
 
 // Digest is the SHA256 of a file.
 func Digest(path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := fspath.OpenHeld(path)
 	if err != nil {
 		return "", err
 	}

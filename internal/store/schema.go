@@ -260,8 +260,15 @@ func (s *Store) migrate(ctx context.Context) error {
 				return err
 			}
 		}
-		// Earlier versions gave events without a time an hour far in the past.
-		if _, err := tx.ExecContext(ctx, `UPDATE usage_events SET hour_start=0 WHERE usage_at=0 AND hour_start<>0`); err != nil {
+		if err := run([]string{
+			// Earlier versions gave events without a time an hour far in the past.
+			`UPDATE usage_events SET hour_start=0 WHERE usage_at=0 AND hour_start<>0`,
+			// They kept the paths of Codex's state database as it writes them: of
+			// a rollout's compressed copy, and with the extended-length prefix.
+			`UPDATE sessions SET rollout_path=substr(rollout_path,1,length(rollout_path)-4) WHERE rollout_path LIKE '%.jsonl.zst'`,
+			`UPDATE sessions SET project_path='\\'||substr(project_path,9) WHERE project_path LIKE '\\?\UNC\%'`,
+			`UPDATE sessions SET project_path=substr(project_path,5) WHERE project_path LIKE '\\?\%'`,
+		}); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO meta VALUES('data_revision','1')`); err != nil {

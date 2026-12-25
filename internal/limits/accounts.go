@@ -157,6 +157,12 @@ func (s *Store) putUsageAccounts(ctx context.Context, home string, times map[int
 	})
 }
 
+// usedAt reports whether an account is recorded to have used Codex in home at
+// the second of at.
+func (s *Store) usedAt(ctx context.Context, home string, at time.Time) (bool, error) {
+	return sqlitedb.Exists(ctx, s.db, `SELECT 1 FROM codex_usage_accounts WHERE home=? AND at=?`, home, at.Unix())
+}
+
 // dropUsageAccounts removes the times of a home that its rollouts, read again,
 // do not have: those in wrong, and a minute written before 1.1.24 that times
 // or wrong now tell to the second. Those in times stay, and so do those in

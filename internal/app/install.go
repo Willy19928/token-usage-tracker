@@ -191,7 +191,7 @@ func sameFile(a, b string) bool {
 }
 
 func copyExecutable(source, destination string) error {
-	input, err := os.Open(source)
+	input, err := fspath.OpenHeld(source)
 	if err != nil {
 		return err
 	}

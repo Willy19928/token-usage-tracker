@@ -366,7 +366,18 @@ func TestCodexUnreadableRolloutHoldsNothingBack(t *testing.T) {
 	if got := readingTimes(t, r.st); got != "00:01:05=20 01:00:05=30 " {
 		t.Fatalf("readings = %s", got)
 	}
-	if done, err := sqlitedb.Meta(ctx, r.st.db, codexReadingsRebuilt); err != nil || done != codexReadingsRules {
-		t.Fatalf("rebuild done = %q, %v", done, err)
+	// It is tried again for a few passes, as it may only be held by another
+	// program for now, and then left.
+	for pass := 1; pass <= maxReadingsRetries; pass++ {
+		done, err := sqlitedb.Meta(ctx, r.st.db, codexReadingsRebuilt)
+		if err != nil || (done == codexReadingsRules) != (pass == maxReadingsRetries) {
+			t.Fatalf("rebuild done after pass %d = %q, %v", pass, done, err)
+		}
+		if err := r.collector.Collect(ctx); err == nil {
+			t.Fatal("the unreadable rollout was not reported")
+		}
+	}
+	if got := readingTimes(t, r.st); got != "00:01:05=20 01:00:05=30 " {
+		t.Fatalf("readings after the last try = %s", got)
 	}
 }

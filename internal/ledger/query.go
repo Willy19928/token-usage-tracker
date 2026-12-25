@@ -17,7 +17,7 @@ func confidenceOf(e Entry) string {
 	if e.Precision == "recorded" {
 		return model.ConfidenceExact
 	}
-	return "estimated"
+	return model.ConfidenceEstimated
 }
 
 // Select returns the entries matching filter, oldest first.

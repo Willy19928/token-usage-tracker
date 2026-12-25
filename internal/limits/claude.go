@@ -27,6 +27,7 @@ const (
 	claudeOAuthBeta  = "oauth-2025-04-20"
 	// Refresh this long before expiry so a poll never uses a dying token.
 	claudeRefreshMargin = 10 * time.Minute
+	claudeTimeout       = 20 * time.Second
 )
 
 // ErrClaudeSignedOut means Claude Code has no saved login on this computer.
@@ -89,7 +90,7 @@ func (c *ClaudeCollector) client() *http.Client {
 	if c.Client != nil {
 		return c.Client
 	}
-	return &http.Client{Timeout: 20 * time.Second}
+	return &http.Client{Timeout: claudeTimeout}
 }
 
 // configFile is a file Claude Code keeps in its configuration folder when one
@@ -172,13 +173,19 @@ func (c *ClaudeCollector) Collect(ctx context.Context) error {
 	if observations == nil {
 		observations = claudeNamedLimits(body)
 	}
+	if len(observations) == 0 {
+		return nil
+	}
+	current := map[string]bool{}
 	for _, o := range observations {
+		current[o.Key] = true
 		o.Provider, o.Account, o.Plan, o.ObservedAt = Claude, c.account.ID, c.account.Plan, now
 		if err := c.Store.Observe(ctx, o); err != nil {
 			return err
 		}
 	}
-	return nil
+	// A reply lists every meter the account has, so one it leaves out is gone.
+	return c.Store.retireLatest(ctx, Claude, c.account.ID, "", current, now)
 }
 
 // claudeRow is one meter of the usage endpoint's limits[]: the server decides
@@ -192,6 +199,32 @@ type claudeRow struct {
 	Scope    json.RawMessage `json:"scope"`
 }
 
+// claudeReading is what the endpoint tells of the limit key. One that has no
+// percentage or no reset for now, as before its first use, is still a limit of
+// the account, and its observation has no reset.
+func claudeReading(key, label string, minutes int, percent *float64, resetsAt *string) Observation {
+	o := Observation{Key: key, Label: label, WindowMinutes: minutes}
+	if percent != nil && resetsAt != nil {
+		o.UsedPercent = *percent
+		o.ResetsAt, _ = time.Parse(time.RFC3339Nano, *resetsAt)
+	}
+	return o
+}
+
+// claudeMinutes is the length of a meter's window, or 0 when neither its group
+// nor its kind names it.
+func claudeMinutes(group, kind string) int {
+	for _, name := range []string{group, kind} {
+		switch {
+		case name == "session" || strings.HasPrefix(name, "session_"):
+			return 300
+		case name == "weekly" || strings.HasPrefix(name, "weekly_"):
+			return 10080
+		}
+	}
+	return 0
+}
+
 // claudeRows reads limits[]; nil when the reply has no such list.
 func claudeRows(body map[string]json.RawMessage) []Observation {
 	raw, ok := body["limits"]
@@ -201,14 +234,9 @@ func claudeRows(body map[string]json.RawMessage) []Observation {
 	}
 	out := []Observation{}
 	for _, row := range rows {
-		if row.Percent == nil || row.ResetsAt == nil || row.Kind == "" {
+		if row.Kind == "" {
 			continue
 		}
-		resets, err := time.Parse(time.RFC3339Nano, *row.ResetsAt)
-		if err != nil {
-			continue
-		}
-		minutes := map[string]int{"session": 300, "weekly": 10080}[row.Group]
 		// The two plan-wide meters keep the names of the endpoint's fields.
 		key, label := row.Kind, row.Kind
 		switch row.Kind {
@@ -221,7 +249,7 @@ func claudeRows(body map[string]json.RawMessage) []Observation {
 				key, label = row.Kind+":"+id, cmp.Or(name, id)
 			}
 		}
-		out = append(out, Observation{Key: key, Label: label, WindowMinutes: minutes, UsedPercent: *row.Percent, ResetsAt: resets})
+		out = append(out, claudeReading(key, label, claudeMinutes(row.Group, row.Kind), row.Percent, row.ResetsAt))
 	}
 	return out
 }
@@ -266,14 +294,10 @@ func claudeNamedLimits(body map[string]json.RawMessage) []Observation {
 	var out []Observation
 	for _, limit := range claudeLimits {
 		var value claudeLimit
-		if raw, ok := body[limit.key]; !ok || json.Unmarshal(raw, &value) != nil || value.Utilization == nil || value.ResetsAt == nil {
+		if raw, ok := body[limit.key]; !ok || json.Unmarshal(raw, &value) != nil || value.Utilization == nil {
 			continue
 		}
-		resets, err := time.Parse(time.RFC3339Nano, *value.ResetsAt)
-		if err != nil {
-			continue
-		}
-		out = append(out, Observation{Key: limit.key, Label: limit.key, WindowMinutes: limit.minutes, UsedPercent: *value.Utilization, ResetsAt: resets})
+		out = append(out, claudeReading(limit.key, limit.key, limit.minutes, value.Utilization, value.ResetsAt))
 	}
 	return out
 }
@@ -335,6 +359,9 @@ func (c *ClaudeCollector) accessToken(ctx context.Context, rejected string) (str
 	if refresh == "" {
 		return "", fmt.Errorf("claude login expired and has no refresh token")
 	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	request := map[string]any{"grant_type": "refresh_token", "refresh_token": refresh, "client_id": claudeClientID}
 	if scopes, ok := oauth["scopes"].([]any); ok && len(scopes) > 0 {
 		names := make([]string, 0, len(scopes))
@@ -345,6 +372,10 @@ func (c *ClaudeCollector) accessToken(ctx context.Context, rejected string) (str
 		}
 		request["scope"] = strings.Join(names, " ")
 	}
+	// Once sent, the refresh uses up the old refresh token, so stopping does
+	// not end it before the new login is saved.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claudeTimeout)
+	defer cancel()
 	payload, _ := json.Marshal(request)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cmp.Or(c.TokenURL, claudeTokenURL), strings.NewReader(string(payload)))
 	if err != nil {

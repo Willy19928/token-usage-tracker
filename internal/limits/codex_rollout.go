@@ -51,6 +51,9 @@ type tokenTotals struct {
 type tokenCounter struct {
 	tokenTotals
 	told bool
+	// copied is another thread's total, whose token count may follow the copy
+	// of its request, until a request of this thread.
+	copied tokenTotals
 }
 
 type codexWindow struct {
@@ -247,7 +250,6 @@ func readRecords(ctx context.Context, path string, opening usage.RolloutOpening,
 	defer records.Close()
 	counter := from.counter
 	out := rolloutRead{counters: []counterFrom{{from.offset, counter}}, ended: map[string]bool{}}
-	var copied tokenTotals // another thread's counter, until a request of this one
 	var clock usage.TurnClock
 	for records.Next() {
 		ended := clock.Observe(records.Line)
@@ -262,14 +264,14 @@ func readRecords(ctx context.Context, path string, opening usage.RolloutOpening,
 		// has no record of its own, which comes first, and its total is not
 		// repeated.
 		news := request != nil || (total != tokenTotals{} && total != counter.tokenTotals && !counter.told)
-		own := records.Start >= start && (total == tokenTotals{} || total != copied)
+		own := records.Start >= start && (total == tokenTotals{} || total != counter.copied)
 		if request != nil {
 			point.turn = cmp.Or(request.TurnID, point.turn)
 			if foreign := opening.Owner != "" && request.ThreadID != "" && request.ThreadID != opening.Owner; !foreign {
-				counter.told, copied = true, tokenTotals{}
+				counter.told, counter.copied = true, tokenTotals{}
 			} else if own = false; request.Thread != (tokenTotals{}) {
 				// The token count that repeats it may be left out.
-				counter.tokenTotals, copied = request.Thread, request.Thread
+				counter.tokenTotals, counter.copied = request.Thread, request.Thread
 			} else {
 				counter.told = true
 			}
@@ -285,7 +287,7 @@ func readRecords(ctx context.Context, path string, opening usage.RolloutOpening,
 			out.foreign = append(out.foreign, point)
 		}
 		if total != (tokenTotals{}) {
-			counter = tokenCounter{tokenTotals: total}
+			counter.tokenTotals, counter.told = total, false
 		}
 		if counter != out.counters[len(out.counters)-1].counter {
 			out.counters = append(out.counters, counterFrom{records.Offset, counter})

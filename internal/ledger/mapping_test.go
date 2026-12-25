@@ -65,6 +65,19 @@ func TestClaudeRelayNamesPriceAsTheBuiltInModel(t *testing.T) {
 	}
 }
 
+// The names of one model share its key, by which the page tells its cards.
+func TestPricingTellsTheKeyOfEveryName(t *testing.T) {
+	ctx := context.Background()
+	p := openClaudeFixture(t, claudeModelLine("1", "relay/claude-opus-5-5"))
+	if err := p.SetOverrides(ctx, []DatedOverride{{Model: "Relay/Claude-Opus-5-5-20261001", Unpriced: true}}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := p.Pricing(ctx)
+	if err != nil || len(info.AutoMapped) != 1 || info.ModelKeys["relay/claude-opus-5-5-20261001"] != "relay/claude-opus-5-5" || info.ModelKeys["relay/claude-opus-5-5"] != "" {
+		t.Fatalf("keys %v of %+v, %v", info.ModelKeys, info.AutoMapped, err)
+	}
+}
+
 func TestClaudeManualMappingOverridesAutoMapping(t *testing.T) {
 	ctx := context.Background()
 	p := openClaudeFixture(t, claudeModelLine("1", "relay/claude-opus-5.5:thinking"), claudeModelLine("2", "claude-sonnet-5-5"))

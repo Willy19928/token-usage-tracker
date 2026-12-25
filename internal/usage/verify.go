@@ -137,11 +137,10 @@ func (f *fileScan) checkRead(ctx context.Context) (done bool, err error) {
 		// counters already recorded; anything else stays a rebuild decision.
 		// An unread file has counted nothing yet and is inspected again
 		// from the start, so a new time alone needs no decision.
-		holds := []proof{f.countersUnchanged, f.reanchor}
-		if cursor.PrefixHash == "" {
-			holds = holds[1:]
+		if err := f.accept(ctx, "rollout_rewritten", "檔案大小未變但修改時間變化", f.countersUnchanged, f.reanchor); err != nil || cursor.Offset < size {
+			return false, err
 		}
-		if err := f.accept(ctx, "rollout_rewritten", "檔案大小未變但修改時間變化", holds...); err != nil || cursor.Offset < size {
+		if _, err := f.backfillModes(ctx); err != nil {
 			return false, err
 		}
 		return true, f.saveCursor(ctx)
@@ -218,6 +217,20 @@ func (f *fileScan) saveUnchanged(ctx context.Context) error {
 	return f.store.ClearResolvedFileWarnings(ctx, f.path)
 }
 
+// ownStart is where a file's own records begin, past the parent's history a fork
+// replays, and the state its counting opens with there.
+func (f *fileScan) ownStart(ctx context.Context) (in *rolloutInspection, state store.FileCursor, err error) {
+	if in, err = f.inspect(ctx); err != nil {
+		return nil, state, err
+	}
+	state.Rewrite.MetaAt = in.MetaAt
+	if in.ReplayOffset > 0 {
+		state.Cumulative = in.Baseline
+		state.ServiceTier, state.SettingsModel = in.settingsBefore(in.ReplayOffset)
+	}
+	return in, state, nil
+}
+
 // countersUnchanged reports whether the part of a file already scanned still
 // yields the recorded counters although its bytes changed. Codex rewrites
 // metadata in place, for example the model provider in every rollout's first
@@ -228,12 +241,15 @@ func (f *fileScan) saveUnchanged(ctx context.Context) error {
 // reflects the file. Anything else stays a rebuild decision.
 func (f *fileScan) countersUnchanged(ctx context.Context) (bool, error) {
 	cursor := f.cursor
-	records, err := OpenRecords(ctx, f.path, 0, cursor.Offset)
+	in, state, err := f.ownStart(ctx)
+	if err != nil || cursor.SessionID != "" && in.OwnerID != "" && in.OwnerID != cursor.SessionID {
+		return false, err
+	}
+	records, err := OpenRecords(ctx, f.path, in.ReplayOffset, cursor.Offset)
 	if err != nil {
 		return false, err
 	}
 	defer records.Close()
-	var state store.FileCursor
 	for records.Next() {
 		env, ok := records.envelope()
 		if records.TooLarge {
@@ -242,11 +258,6 @@ func (f *fileScan) countersUnchanged(ctx context.Context) (bool, error) {
 		}
 		if !ok {
 			continue
-		}
-		var meta sessionMetaPayload
-		if env.Type == "session_meta" && records.Start == 0 && cursor.SessionID != "" && json.Unmarshal(env.Payload, &meta) == nil &&
-			meta.thread() != "" && meta.thread() != cursor.SessionID {
-			return false, nil
 		}
 		follow(&state, env, cursor.SessionID)
 		if same, err := f.responseUnchanged(ctx, env.request()); err != nil || !same {
@@ -291,16 +302,15 @@ func (f *fileScan) reanchor(ctx context.Context) (bool, error) {
 			return false, err
 		}
 	}
-	in, err := f.inspect(ctx)
+	in, state, err := f.ownStart(ctx)
 	if err != nil || in.OwnerID != cursor.SessionID {
 		return false, err
 	}
-	records, err := OpenRecords(ctx, f.path, 0, -1)
+	records, err := OpenRecords(ctx, f.path, in.ReplayOffset, -1)
 	if err != nil {
 		return false, err
 	}
 	defer records.Close()
-	state := store.FileCursor{Rewrite: store.RolloutRewrite{MetaAt: in.MetaAt}}
 	for records.Next() {
 		env, ok := records.envelope()
 		if records.TooLarge {
@@ -314,7 +324,7 @@ func (f *fileScan) reanchor(ctx context.Context) (bool, error) {
 		if same, err := f.responseUnchanged(ctx, request); err != nil || !same {
 			return false, err
 		}
-		if counts || env.Type == "token_usage_record" {
+		if counts || request != nil && request.ThreadID == cursor.SessionID {
 			settleTimes(&state, env.Timestamp)
 		}
 		if state.Rewrite.Flat {
@@ -327,6 +337,8 @@ func (f *fileScan) reanchor(ctx context.Context) (bool, error) {
 			f.cursor.TurnID, f.cursor.ContextTurn = state.TurnID, state.ContextTurn
 			f.cursor.Model = firstNonEmpty(state.Model, cursor.Model)
 			f.cursor.ServiceTier, f.cursor.SettingsModel = state.ServiceTier, state.SettingsModel
+			// The rest of what is known of a rewrite is of the part cut away.
+			f.cursor.Rewrite.MetaAt = state.Rewrite.MetaAt
 			return true, nil
 		}
 	}
@@ -341,6 +353,11 @@ func follow(state *store.FileCursor, env envelope, thread string) (counts bool) 
 		var p turnContextPayload
 		if json.Unmarshal(env.Payload, &p) == nil {
 			enterContext(state, p)
+		}
+	case "compacted":
+		var p compactedPayload
+		if json.Unmarshal(env.Payload, &p) == nil {
+			state.Model = firstNonEmpty(state.Model, p.previousModel())
 		}
 	case "token_usage_record":
 		// A request record moves the file to the turn it names.

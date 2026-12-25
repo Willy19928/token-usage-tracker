@@ -58,7 +58,7 @@ func ReadStateThreads(ctx context.Context, path, codexHome string) ([]model.Sess
 			return err
 		}
 		item.CodexHome = codexHome
-		item.RolloutPath, item.ProjectPath = fspath.StripExtended(item.RolloutPath), fspath.StripExtended(item.ProjectPath)
+		item.RolloutPath, item.ProjectPath = logicalRollout(item.RolloutPath), fspath.StripExtended(item.ProjectPath)
 		item.ParentSessionID = cmp.Or(model.SpawnParent(json.RawMessage(source)), parents[item.SessionID])
 		item.Source = strings.TrimSpace(source)
 		if strings.HasPrefix(item.Source, "{") {
@@ -67,9 +67,19 @@ func ReadStateThreads(ctx context.Context, path, codexHome string) ([]model.Sess
 		item.AgentType = model.ClassifyAgent(item.Source, item.ThreadSource, agentRole)
 		item.CreatedAt = flexibleEpoch(created)
 		item.UpdatedAt = flexibleEpoch(updated)
-		item.Archived = archived != 0
+		item.Archived, item.ArchivedKnown = archived != 0, columns["archived"]
 		return nil
 	}, "SELECT "+strings.Join(fields, ",")+" FROM threads")
+}
+
+// logicalRollout is the path a rollout is known by. Codex can name the
+// compressed copy that replaced it, which goes by the name of the original.
+func logicalRollout(path string) string {
+	path = fspath.StripExtended(path)
+	if name, compressed := strings.CutSuffix(path, ".jsonl.zst"); compressed {
+		return name + ".jsonl"
+	}
+	return path
 }
 
 // spawnParents names the parent of every thread that was spawned by one only.

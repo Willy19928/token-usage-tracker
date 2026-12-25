@@ -213,6 +213,94 @@ func TestCodexEarlyResetCountsTheOpeningRequest(t *testing.T) {
 	}
 }
 
+// Codex tells whole percents, so a window goes on counting after it last grew:
+// a request read with the same percentage before an early reset counts toward
+// it, even when that reading came seconds after the start Codex reports for
+// the next window. Once the next window was read, it no longer does.
+func TestCodexPlateauCountsUntilTheLastReading(t *testing.T) {
+	for _, c := range []struct {
+		name            string
+		last, nextFirst time.Duration // from the next window's start
+		first, second   int64
+	}{
+		{"before the start", -20 * time.Second, 5 * time.Minute, 111, 11000},
+		{"just after the start", 2 * time.Second, 36 * time.Minute, 1111, 10000},
+		{"after the next window was read", 40 * time.Second, 30 * time.Second, 1, 11110},
+		{"long after the start", 3 * time.Minute, 36 * time.Minute, 1, 11110},
+	} {
+		s, use, read := codexLimits(t)
+		now := time.Now().UTC().Truncate(time.Second)
+		first, second := now.Add(-4*time.Hour), now.Add(-2*time.Hour)
+		grew := second.Add(-60 * time.Second)
+		use("1", grew, 1)
+		read(first, grew, 35)
+		use("2", second.Add(-40*time.Second), 10)
+		use("3", second.Add(-20*time.Second), 100)
+		use("4", second.Add(-2*time.Second), 1000)
+		read(first, second.Add(c.last), 35)
+		use("5", second.Add(7*time.Second), 10000)
+		read(second, second.Add(c.nextFirst), 1)
+		got := windowTotals(getLimits(t, s, "provider=codex").Windows)
+		if got["codex:300@"+first.Format("15:04:05")] != c.first || got["codex:300@"+second.Format("15:04:05")] != c.second {
+			t.Errorf("%s: windows = %v, want %d and %d", c.name, got, c.first, c.second)
+		}
+	}
+}
+
+// After an early reset that keeps the reset time, the running window counts
+// only what came after it.
+func TestAntigravityEarlyResetCountsEachRequestOnce(t *testing.T) {
+	start := time.Now().UTC().Truncate(time.Hour).Add(-48 * time.Hour)
+	st, err := limits.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for _, r := range []struct {
+		hour    int
+		percent float64
+	}{{1, 50}, {2, 99}, {20, 1}, {21, 20}} {
+		if err := st.Observe(context.Background(), limits.Observation{Provider: limits.Antigravity, Account: "a", Key: "gemini-weekly",
+			WindowMinutes: 10080, UsedPercent: r.percent, ResetsAt: start.Add(7 * 24 * time.Hour), ObservedAt: start.Add(time.Duration(r.hour) * time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	windows, err := st.Windows(context.Background(), limits.Antigravity)
+	if err != nil || len(windows) != 2 {
+		t.Fatalf("windows = %+v, %v", windows, err)
+	}
+	ix := indexWindows(windows)
+	cut := start.Add(2 * time.Hour)
+	latest, err := st.Latest(context.Background(), limits.Antigravity, time.Now())
+	if err != nil || len(latest) != 1 {
+		t.Fatalf("latest = %+v, %v", latest, err)
+	}
+	current := foldLimitWindows(latest, time.Now())
+	if since, until := ix.span(&current[0]); !since.Equal(cut) || !until.Equal(start.Add(7*24*time.Hour)) {
+		t.Errorf("the running window counts %v to %v, want from %v", since, until, cut)
+	}
+	past := foldLimitWindows(windows[1:], time.Now())
+	if _, until := ix.span(&past[0]); !until.Equal(cut) || past[0].Active {
+		t.Errorf("the ended window counts until %v, want %v", until, cut)
+	}
+}
+
+// An Antigravity language server can report a window for minutes after it
+// ended, so only what it counted says how long it did.
+func TestAntigravityPlateauCountsUntilItGrew(t *testing.T) {
+	start := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
+	grew := start.Add(-time.Minute)
+	window := limits.Window{Provider: limits.Antigravity, WindowMinutes: 10080, GrewAt: grew, LastSeen: start.Add(-10 * time.Second)}
+	next := limits.Window{Provider: limits.Antigravity, WindowMinutes: 10080, ResetsAt: start.Add(7 * 24 * time.Hour), FirstSeen: start.Add(5 * time.Minute)}
+	if got := countedUntil(window, next); !got.Equal(grew) {
+		t.Fatalf("Antigravity counted until %v, want %v", got, grew)
+	}
+	window.Provider, next.Provider = limits.Codex, limits.Codex
+	if got := countedUntil(window, next); !got.Equal(window.LastSeen) {
+		t.Fatalf("Codex counted until %v, want %v", got, window.LastSeen)
+	}
+}
+
 // An ended window's total stays cached while other hours gain usage, and is
 // counted again once its own hours change.
 func TestEndedWindowTotalsOutliveOtherUsage(t *testing.T) {

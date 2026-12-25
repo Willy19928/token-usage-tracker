@@ -1777,6 +1777,7 @@ function setupEvents() {
     syncSettingsForm();
     renderFilterOptions();
     renderFilterChips();
+    showLimitsRangeError("");
     try {
       await Promise.all([loadStatus(), loadCurrentView({ preserve: false })]);
     } catch (error) {

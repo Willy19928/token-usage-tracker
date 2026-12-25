@@ -115,6 +115,32 @@ func LockDown(path string) error {
 	return nil
 }
 
+// Private reports whether only the current user has access to a folder.
+func Private(path string) (bool, error) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return false, err
+	}
+	descriptor, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return false, err
+	}
+	list, _, err := descriptor.DACL()
+	if err != nil || list == nil {
+		return false, err
+	}
+	for i := range uint32(list.AceCount) {
+		var entry *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(list, i, &entry); err != nil {
+			return false, err
+		}
+		if entry.Header.AceType == windows.ACCESS_ALLOWED_ACE_TYPE && !(*windows.SID)(unsafe.Pointer(&entry.SidStart)).Equals(user.User.Sid) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func SetPrivateUmask() {}
 
 func UninstallService(executable, stateDir string) error {
@@ -132,6 +158,56 @@ func UninstallService(executable, stateDir string) error {
 		}
 	}
 	return nil
+}
+
+// stopWait is how long a service asked to stop is waited for. It ends on its
+// own in less.
+const stopWait = 25 * time.Second
+
+func stopEventName(pid uint32) (*uint16, error) {
+	return windows.UTF16PtrFromString(fmt.Sprintf(`Local\token-usage-stop-%d`, pid))
+}
+
+// OnStopRequest calls stop once the program is to end: Windows has no signal
+// for one without a console, so whoever stops it sets an event of its name.
+func OnStopRequest(stop func()) {
+	name, err := stopEventName(uint32(os.Getpid()))
+	if err != nil {
+		return
+	}
+	event, _ := windows.CreateEvent(nil, 1, 0, name)
+	if event == 0 {
+		return
+	}
+	go func() {
+		if result, err := windows.WaitForSingleObject(event, windows.INFINITE); err == nil && result == windows.WAIT_OBJECT_0 {
+			stop()
+		}
+	}()
+}
+
+// endWindowsProcess asks a process to end and reports whether it did. Versions
+// before 1.2.2 do not listen.
+func endWindowsProcess(pid uint32) bool {
+	name, err := stopEventName(pid)
+	if err != nil {
+		return false
+	}
+	event, err := windows.OpenEvent(windows.EVENT_MODIFY_STATE, false, name)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(event)
+	process, err := windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(process)
+	if err := windows.SetEvent(event); err != nil {
+		return false
+	}
+	result, err := windows.WaitForSingleObject(process, uint32(stopWait.Milliseconds()))
+	return err == nil && result == windows.WAIT_OBJECT_0
 }
 
 var terminateWindowsProcessByPID = terminateWindowsProcess
@@ -160,8 +236,10 @@ func stopWindowsExecutable(executable string) error {
 		if pid != 0 && pid != uint32(os.Getpid()) {
 			processPath, queryErr := windowsProcessExecutable(pid)
 			if queryErr == nil && strings.EqualFold(filepath.Clean(processPath), target) {
-				if err := terminateWindowsProcessByPID(pid); err != nil {
-					return stopError(pid, err)
+				if !endWindowsProcess(pid) {
+					if err := terminateWindowsProcessByPID(pid); err != nil {
+						return stopError(pid, err)
+					}
 				}
 			}
 		}
@@ -234,12 +312,14 @@ func stopError(pid uint32, err error) error {
 }
 
 func StartDetached(executable string, args ...string) error {
-	command := exec.Command(executable, args...)
-	command.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: detachedProcess | createNewProcessGroup,
-	}
-	return command.Start()
+	return fspath.WhileHeld(func() error {
+		command := exec.Command(executable, args...)
+		command.SysProcAttr = &syscall.SysProcAttr{
+			HideWindow:    true,
+			CreationFlags: detachedProcess | createNewProcessGroup,
+		}
+		return command.Start()
+	})
 }
 
 func HideConsole() {
@@ -293,6 +373,12 @@ func RemoveInstalledExecutable(executable, stateDir string, purge bool) error {
 	if err := os.WriteFile(helper, []byte(strings.Join(lines, "\r\n")+"\r\n"), 0o600); err != nil {
 		return err
 	}
+	// cmd gives up on a script it cannot read at once.
+	script, err := fspath.OpenHeld(helper)
+	if err != nil {
+		return err
+	}
+	script.Close()
 	command := exec.Command(system32("cmd.exe"), "/c", helper)
 	command.Env = append(os.Environ(), "TOKEN_USAGE_PROGRAM="+exeAbs,
 		"TOKEN_USAGE_PROGRAM_DIR="+filepath.Dir(exeAbs), "TOKEN_USAGE_STATE="+stateAbs)

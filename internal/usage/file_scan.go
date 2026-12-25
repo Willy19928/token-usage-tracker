@@ -70,23 +70,25 @@ func (s *Scanner) scanFile(ctx context.Context, home scannedHome, path string, m
 	f := &fileScan{now: s.Now, home: home, path: path, meta: meta, turnBaselines: map[string]bool{},
 		pointsReady: map[string]bool{}, pointsUnreadable: map[string]bool{}}
 	maps.Copy(f.pointsUnreadable, s.pointsUnreadable)
+	key := fspath.Key(path)
 	err := s.Store.Ingest(ctx, func(tx *store.Store) (err error) {
 		f.store = tx
 		if f.info, err = StatRollout(path); err != nil {
 			return err
 		}
-		f.refused = s.refused[path] == versionOf(f.info)
+		f.refused = s.refused[key] == versionOf(f.info)
 		return f.scan(ctx)
 	})
 	if _, asked := isRebuildRequired(err); asked {
 		if s.refused == nil {
 			s.refused = map[string]fileVersion{}
 		}
-		s.refused[path] = versionOf(f.info)
+		s.refused[key] = versionOf(f.info)
 	}
 	if err != nil {
 		return fileScanResult{}, err
 	}
+	delete(s.refused, key)
 	// Kept only once the transaction that looked for the files commits.
 	s.pointsUnreadable = f.pointsUnreadable
 	return f.result, nil
@@ -171,7 +173,7 @@ func (f *fileScan) inspect(ctx context.Context) (*rolloutInspection, error) {
 // open sets the cursor of a file nothing was read of to where its own records
 // begin. It reports pending while the file does not show that yet.
 func (f *fileScan) open(ctx context.Context) (pending bool, err error) {
-	in, err := f.inspect(ctx)
+	in, own, err := f.ownStart(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -207,9 +209,8 @@ func (f *fileScan) open(ctx context.Context) (pending bool, err error) {
 	case in.ReplayOffset > 0:
 		cursor.Offset = in.ReplayOffset
 		cursor.ReplayOffset = in.persistedReplayOffset()
-		cursor.Cumulative = in.Baseline
-		cursor.Rewrite.MetaAt = in.MetaAt
-		cursor.ServiceTier, cursor.SettingsModel = in.settingsBefore(in.ReplayOffset)
+		cursor.Cumulative, cursor.Rewrite.MetaAt = own.Cumulative, own.Rewrite.MetaAt
+		cursor.ServiceTier, cursor.SettingsModel = own.ServiceTier, own.SettingsModel
 		// Reading starts past the fork's own session_meta, which alone
 		// names the session's fork origin and model provider.
 		return false, f.recordOwner(ctx, in.Owner)
@@ -288,20 +289,21 @@ func (f *fileScan) recordOwner(ctx context.Context, payload sessionMetaPayload) 
 	}
 	if err := f.store.UpsertSession(ctx, model.SessionInfo{
 		ParentSessionID: model.SpawnParent(payload.Source), ForkedFromID: payload.ForkedFromID,
-		SessionID:    cursor.SessionID,
-		RolloutPath:  f.path,
-		CodexHome:    f.home.path,
-		Title:        meta.Title,
-		ProjectPath:  cursor.ProjectPath,
-		Model:        firstNonEmpty(cursor.Model, meta.Model),
-		Source:       cursor.Source,
-		ThreadSource: firstNonEmpty(payload.ThreadSource, meta.ThreadSource),
-		AgentType:    cursor.AgentType,
-		CLIValue:     firstNonEmpty(payload.CLIValue, meta.CLIValue),
-		TokensUsed:   meta.TokensUsed,
-		CreatedAt:    meta.CreatedAt,
-		UpdatedAt:    meta.UpdatedAt,
-		Archived:     meta.Archived,
+		SessionID:     cursor.SessionID,
+		RolloutPath:   f.path,
+		CodexHome:     f.home.path,
+		Title:         meta.Title,
+		ProjectPath:   cursor.ProjectPath,
+		Model:         firstNonEmpty(cursor.Model, meta.Model),
+		Source:        cursor.Source,
+		ThreadSource:  firstNonEmpty(payload.ThreadSource, meta.ThreadSource),
+		AgentType:     cursor.AgentType,
+		CLIValue:      firstNonEmpty(payload.CLIValue, meta.CLIValue),
+		TokensUsed:    meta.TokensUsed,
+		CreatedAt:     meta.CreatedAt,
+		UpdatedAt:     meta.UpdatedAt,
+		Archived:      meta.Archived,
+		ArchivedKnown: meta.ArchivedKnown,
 	}); err != nil {
 		return err
 	}

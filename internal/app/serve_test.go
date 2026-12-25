@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,7 +10,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"tokenusage/internal/usage"
 )
@@ -99,5 +102,36 @@ func TestScanReadsTheLedgersWhenCodexNeedsARebuild(t *testing.T) {
 		if p.Name == "claude" && len(p.Entries()) != 1 {
 			t.Fatalf("Claude requests = %d", len(p.Entries()))
 		}
+	}
+}
+
+// Stopping waits for the tasks to finish what they are at, but not for ever.
+func TestStoppingWaitsForTheTasks(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var saved atomic.Bool
+	ended := runUntil(ctx, time.Minute, func(ctx context.Context) {
+		<-ctx.Done()
+		time.Sleep(50 * time.Millisecond)
+		saved.Store(true)
+	}, func(context.Context) {})
+	select {
+	case <-ended:
+		t.Fatal("ended while the tasks run")
+	case <-time.After(20 * time.Millisecond):
+	}
+	cancel()
+	if <-ended; !saved.Load() {
+		t.Fatal("ended before a task had")
+	}
+
+	ctx, cancel = context.WithCancel(context.Background())
+	stuck := make(chan struct{})
+	defer close(stuck)
+	ended = runUntil(ctx, 20*time.Millisecond, func(context.Context) { <-stuck })
+	cancel()
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a stuck task keeps the program")
 	}
 }

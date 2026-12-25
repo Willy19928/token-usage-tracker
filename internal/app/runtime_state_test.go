@@ -1,9 +1,13 @@
 package app
 
 import (
+	"bytes"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -68,5 +72,48 @@ func TestRuntimeStateCloseReleasesEveryDatabase(t *testing.T) {
 	// Windows cannot remove a database file that is still open.
 	if err := os.RemoveAll(state); err != nil {
 		t.Fatalf("state folder still in use: %v", err)
+	}
+}
+
+// doctor looks at the service folder and leaves it as it is, and summary opens
+// no database but the one it adds up.
+func TestReportsLeaveTheRestAlone(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	t.Setenv("TOKEN_USAGE_HOME", state)
+	for name, folder := range map[string]string{
+		"CODEX_HOME": "codex", "USERPROFILE": "", "HOME": "", "CLAUDE_CONFIG_DIR": "claude", "ANTIGRAVITY_TRACKER_HOME": "gemini",
+	} {
+		t.Setenv(name, filepath.Join(dir, folder))
+	}
+	for _, name := range []string{"CLAUDE_TRACKER_DATA", "ANTIGRAVITY_TRACKER_DATA", "LIMITS_TRACKER_DATA"} {
+		t.Setenv(name, "")
+	}
+	files := func() (names []string) {
+		_ = filepath.WalkDir(state, func(path string, entry fs.DirEntry, err error) error {
+			if err == nil && !entry.IsDir() {
+				names = append(names, entry.Name())
+			}
+			return nil
+		})
+		return names
+	}
+	run := func(command string) string {
+		t.Helper()
+		var out bytes.Buffer
+		if code := (CLI{Stdout: &out, Stderr: &out}).Run([]string{command, "--json"}); code != 0 {
+			t.Fatalf("%s: %d %s", command, code, out.String())
+		}
+		return out.String()
+	}
+	if out := run("doctor"); !strings.Contains(out, "尚未建立") || len(files()) != 0 {
+		t.Fatalf("doctor before the service: %s left %v", out, files())
+	}
+	run("summary")
+	if got := files(); len(got) != 1 || got[0] != "usage.sqlite" {
+		t.Fatalf("summary left %v", got)
+	}
+	if out := run("doctor"); !strings.Contains(out, "events=0") || slices.Contains(files(), ".token-usage-state") {
+		t.Fatalf("doctor: %s left %v", out, files())
 	}
 }

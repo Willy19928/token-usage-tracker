@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"time"
 )
 
@@ -35,21 +36,49 @@ func WriteFrom(path string, source io.Reader, mode os.FileMode) error {
 	return replace(temp.Name(), path)
 }
 
-// replaceWait is how long a file another program holds open is waited for.
-var replaceWait = 3 * time.Second
-
-// replace renames temp over path. Windows refuses that while another program
-// has path open, which usually lasts a moment, and for a read-only file.
+// replace renames temp over path, also over a read-only file, which Windows
+// refuses.
 func replace(temp, path string) error {
-	deadline := time.Now().Add(replaceWait)
-	for {
+	return WhileHeld(func() error {
 		err := os.Rename(temp, path)
-		if err == nil || runtime.GOOS != "windows" || time.Now().After(deadline) {
-			return err
+		if held(err) {
+			if info, statErr := os.Stat(path); statErr == nil && info.Mode().Perm()&0o200 == 0 {
+				_ = os.Chmod(path, 0o600)
+			}
 		}
-		if info, statErr := os.Stat(path); statErr == nil && info.Mode().Perm()&0o200 == 0 {
-			_ = os.Chmod(path, 0o600)
+		return err
+	})
+}
+
+// heldWait is how long a file another program holds is waited for.
+var heldWait = 5 * time.Second
+
+// WhileHeld runs action again while Windows refuses it a file that another
+// program holds: one that was just written is often looked through first, for a
+// moment.
+func WhileHeld(action func() error) error {
+	deadline := time.Now().Add(heldWait)
+	for {
+		err := action()
+		if !held(err) || time.Now().After(deadline) {
+			return err
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// held reports whether an error is how Windows refuses a file in use.
+func held(err error) bool {
+	const accessDenied, sharingViolation, lockViolation = syscall.Errno(5), syscall.Errno(32), syscall.Errno(33)
+	return runtime.GOOS == "windows" &&
+		(errors.Is(err, accessDenied) || errors.Is(err, sharingViolation) || errors.Is(err, lockViolation))
+}
+
+// OpenHeld opens a file for reading, one another program holds once it can.
+func OpenHeld(path string) (file *os.File, err error) {
+	err = WhileHeld(func() error {
+		file, err = os.Open(path)
+		return err
+	})
+	return file, err
 }

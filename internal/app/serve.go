@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -83,6 +84,7 @@ func (c CLI) serve(args []string, daemon bool) (err error) {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	platform.OnStopRequest(cancel)
 	updates := newUpdater(paths)
 	state.server.Updates = updates
 	if daemon {
@@ -90,13 +92,40 @@ func (c CLI) serve(args []string, daemon bool) (err error) {
 		go platform.RemoveFinishedUpdateHelpers()
 	}
 	go updates.Run(ctx)
-	go state.server.Limits.Run(ctx)
-	go state.keepLedgersScanned(ctx)
-	go state.keepCodexScanned(ctx)
+	// These write to the databases, and a login that Claude renewed is saved
+	// before the program ends.
+	ended := runUntil(ctx, stopWait, state.server.Limits.Run, state.keepLedgersScanned, state.keepCodexScanned)
 	if !daemon {
 		fmt.Fprint(c.Stdout, c.tr("serve.running", url))
 	}
-	return state.server.Run(ctx, listener)
+	err = state.server.Run(ctx, listener)
+	cancel()
+	<-ended
+	return err
+}
+
+// stopWait is how long the program goes on with what it is at once told to
+// stop: a request to Claude can take 20 seconds.
+const stopWait = 22 * time.Second
+
+// runUntil runs tasks until ctx ends. The channel it returns closes when they
+// have all ended after that, or wait has passed.
+func runUntil(ctx context.Context, wait time.Duration, tasks ...func(context.Context)) <-chan struct{} {
+	var running sync.WaitGroup
+	for _, task := range tasks {
+		running.Go(func() { task(ctx) })
+	}
+	done, ended := make(chan struct{}), make(chan struct{})
+	go func() { running.Wait(); close(done) }()
+	context.AfterFunc(ctx, func() {
+		defer close(ended)
+		select {
+		case <-done:
+		case <-time.After(wait):
+			log.Printf("stopped before all tasks had ended")
+		}
+	})
+	return ended
 }
 
 // keepLedgersScanned imports Claude Code and Antigravity usage at start and

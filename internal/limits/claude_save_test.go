@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -284,5 +285,52 @@ func TestClaudeFallbackAccountForgetsTheProfile(t *testing.T) {
 		if _, err := collector.readAccount(context.Background(), step.token); err != nil || collector.account.ID != step.account {
 			t.Fatalf("%s: account = %q, %v", step.token, collector.account.ID, err)
 		}
+	}
+}
+
+// Stopping while the login is refreshed waits for the new one to be saved:
+// the server has already revoked the old refresh token.
+func TestClaudeRefreshOutlivesStopping(t *testing.T) {
+	now := time.Date(2026, 11, 8, 6, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	writeClaudeLogin(t, dir, "old", now.Add(time.Minute))
+	server := newClaudeTokenServer(t)
+	ctx, stop := context.WithCancel(context.Background())
+	server.onRefresh = func() {
+		stop()
+		time.Sleep(50 * time.Millisecond)
+	}
+	collector := &ClaudeCollector{Store: openTestStore(t), ConfigDir: dir, Now: func() time.Time { return now },
+		UsageURL: server.URL + "/usage", TokenURL: server.URL + "/token", Profile: server.URL + "/profile"}
+	if err := collector.Collect(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stopped error = %v", err)
+	}
+	if got := savedClaudeRefresh(t, dir); got != "refresh-1" {
+		t.Fatalf("saved refresh token = %q, want the new one", got)
+	}
+	// Once stopped, no refresh is begun.
+	writeClaudeLogin(t, dir, "older", now.Add(time.Minute))
+	if err := collector.Collect(ctx); !errors.Is(err, context.Canceled) || server.refreshes != 1 {
+		t.Fatalf("error = %v after %d refreshes", err, server.refreshes)
+	}
+}
+
+// Claude turned off during a pass is off once the pass ends.
+func TestClaudeTurnedOffDuringAPassStaysOff(t *testing.T) {
+	now := time.Date(2026, 11, 8, 6, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	writeClaudeLogin(t, dir, "old", now.Add(time.Minute))
+	server := newClaudeTokenServer(t)
+	var off atomic.Bool
+	m := &Manager{ClaudeEnabled: func() bool { return !off.Load() }}
+	m.Claude = &ClaudeCollector{Store: openTestStore(t), ConfigDir: dir, Now: func() time.Time { return now },
+		UsageURL: server.URL + "/usage", TokenURL: server.URL + "/token", Profile: server.URL + "/profile"}
+	server.onRefresh = func() {
+		off.Store(true)
+		m.Collect(context.Background(), Claude)
+	}
+	m.Collect(context.Background(), Claude)
+	if got := m.Status(Claude).State; got != StateDisabled {
+		t.Fatalf("state = %s", got)
 	}
 }

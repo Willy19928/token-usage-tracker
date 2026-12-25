@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"tokenusage/internal/model"
 )
 
 // pageSource returns the named top-level functions and constants of the page.
@@ -150,11 +152,76 @@ func TestPageFilterFormKeepsTheSession(t *testing.T) {
 // Names that differ only in case, or in the space around them, are one model.
 func TestPagePricingKnowsAModelInAnyCase(t *testing.T) {
 	runPage(t, pageSource(t, "modelKey", "autoTargetOf", "manualCardModels")+`
-	const state = { pricingProvider: "claude", pricing: { auto_mapped: [{ model: "Relay/Model", target: "model" }] } };
-	const $ = () => null, $$ = () => [{ value: " RELAY/model " }];
-	check("target", [autoTargetOf("relay/MODEL "), autoTargetOf("other")], ["model", ""]);
+	const state = { pricingProvider: "claude", pricing: { auto_mapped: [{ model: "Relay/Model", target: "model" }], model_keys: { "relay/model-20261001": "relay/model" } } };
+	const $ = () => null, $$ = () => [{ value: " RELAY/model " }, { value: "Relay/Model-20261001" }];
+	check("target", [autoTargetOf("relay/MODEL "), autoTargetOf("relay/model-20261001"), autoTargetOf("other")], ["model", "model", ""]);
 	check("manual", [...manualCardModels()], ["relay/model"]);
 	`)
+}
+
+// Only a card the user asks for takes the focus; every card says what is wrong
+// with its rate by what its source allows.
+func TestPagePricingCards(t *testing.T) {
+	runPage(t, pageSource(t, "modelKey", "autoTargetOf", "renderLedgerPricing", "appendLedgerOverrideCard", "collectLedgerOverrides", "collectPricingOverrides", "CODEX_RATES")+`
+	let focused = 0;
+	const node = () => ({ nodes: {}, on: {}, children: [], dataset: {}, value: "", classList: { toggle() {} },
+		addEventListener(type, handler) { this.on[type] = handler; }, appendChild(child) { this.children.push(child); }, focus() { focused++; } });
+	const page = node(), document = { createElement: node };
+	const $ = (id, root = page) => id === ".empty-state" ? null : root.nodes[id] ||= node(), $$ = (_, list) => list.children;
+	const t = (key, values) => values?.places ? key + " " + values.places : key, escapeHTML = String, reasonText = t, fullToken = String, i18n = { formatNumber: String }, renderLedgerCatalog = () => {}, renderAutoMap = () => {};
+	const state = { pricingProvider: "claude" };
+	const cards = $("#pricingOverrideList").children;
+	const fails = (collect) => { try { collect(); } catch (error) { return error.message; } };
+	renderLedgerPricing(state.pricing = { unpriced_models: [{ model: "other", reason_kind: "unverified_rate" }], overrides: [{ model: "a" }, { model: "a" }] });
+	check("opening the dialog", [cards.length, focused], [3, 0]);
+	$("button", cards[0]).on.click();
+	check("setting a rate", [cards.length, focused], [4, 1]);
+	const fill = (card, value) => {
+		for (const id of ["[data-field=model]", "[data-field=valid_from]", ...["input", "cache_read", "cache_write", "output", "cache_write_1h"].map((name) => "[data-rate=" + name + "]"),
+			...CODEX_RATES.map(([name]) => "[data-rate=" + name + "_usd_per_million]")]) $(id, card).value = value;
+		$("[data-rate-mode]", card).value = "custom";
+	};
+	cards.splice(0, 3);
+	fill(cards[0], "0.0001");
+	check("four places", [fails(collectLedgerOverrides), fails(collectPricingOverrides)], [null, "pricing.rateInvalid 3"]);
+	fill(cards[0], "0.00001");
+	check("five places", fails(collectLedgerOverrides), "pricing.rateInvalid 4");
+	`)
+}
+
+// A range asked for on the overview is not asked for again after leaving it.
+func TestPageLeavingTheOverviewDropsTheRangeAskedFor(t *testing.T) {
+	runPage(t, pageSource(t, "loadLimits")+`
+	const nodes = {}, $ = (id) => nodes[id] ||= {}, t = (key) => key, escapeHTML = t, i18n = {}, toast = t;
+	const state = { provider: "all", limitsRequested: { since: "1", until: "2" }, requestSerial: { limits: 0 } };
+	let limitsRefreshTimer;
+	const loadLimitsOverview = async () => {}, renderLimitsNote = () => {}, renderLimits = () => {}, scheduleLimitsRefresh = () => {}, api = async () => ({});
+	(async () => {
+		await loadLimits();
+		check("on the overview", state.limitsRequested, { since: "1", until: "2" });
+		state.provider = "claude";
+		await loadLimits();
+		check("on a source", state.limitsRequested, null);
+	})();
+	`)
+}
+
+// Every confidence a request can have has a name in both languages and can be
+// chosen in the filters.
+func TestPageNamesEveryConfidence(t *testing.T) {
+	names, err := assets.ReadFile("static/i18n.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := assets.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, confidence := range []string{model.ConfidenceExact, model.ConfidenceGapFallback, model.ConfidenceEstimated} {
+		if strings.Count(string(names), `"confidence.`+confidence+`":`) != 2 || !strings.Contains(string(page), `<option value="`+confidence+`" data-i18n="confidence.`+confidence+`">`) {
+			t.Errorf("%s has no name or no filter", confidence)
+		}
+	}
 }
 
 // A server message is translated whole, whatever the rate it names.

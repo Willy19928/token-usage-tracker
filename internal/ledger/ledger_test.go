@@ -579,3 +579,40 @@ func TestClaudeIterationsWithoutCacheSplitKeepRequest(t *testing.T) {
 		}
 	}
 }
+
+// Only a count of searches is one.
+func TestClaudeWebSearchCount(t *testing.T) {
+	for value, want := range map[string]int64{"3": 3, "-3": 0, "1.5": 0, "1e300": 0, `"3"`: 0, "null": 0} {
+		line := strings.Replace(claudeLine("a", "req_a", "2026-10-01T00:00:00Z", ""), `"output_tokens":50,`, `"output_tokens":50,"server_tool_use":{"web_search_requests":`+value+`},`, 1)
+		path := filepath.Join(t.TempDir(), "session.jsonl")
+		writeLines(t, path, line)
+		records, invalid, read, _ := readClaudeTranscript(path)
+		if len(records) != 1 || invalid != 0 || !read || records[0].WebSearch != want {
+			t.Fatalf("%s: %+v, %d invalid", value, records, invalid)
+		}
+	}
+}
+
+// A conversation can be a link to a file elsewhere, and is read once however
+// its folder is spelled.
+func TestLinkedConversationsAreFound(t *testing.T) {
+	dir := t.TempDir()
+	kept := filepath.Join(dir, "kept")
+	writeLines(t, kept, "{}")
+	home, gemini := filepath.Join(dir, "claude"), filepath.Join(dir, "gemini")
+	for _, link := range []string{filepath.Join(home, "projects", "demo", "linked.jsonl"), filepath.Join(gemini, "antigravity", "conversations", "linked.db")} {
+		if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(kept, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+	}
+	var r claudeRead
+	if files := r.findTranscripts([]string{home, home + string(filepath.Separator)}); len(files) != 1 {
+		t.Fatalf("transcripts %v", files)
+	}
+	if sources := listAntigravitySources(gemini); len(sources) != 1 || sources[0].ID != "linked" {
+		t.Fatalf("conversations %+v", sources)
+	}
+}

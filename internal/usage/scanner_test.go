@@ -1189,12 +1189,13 @@ func TestTimestampOnlyChangeOnInheritedBaselineKeepsScanning(t *testing.T) {
 			if err := os.WriteFile(touched, []byte(meta+test.body), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			st, _ := store.Open(filepath.Join(root, "usage.sqlite"))
-			defer st.Close()
+			st := openLedger(t, filepath.Join(root, "usage.sqlite"))
 			scanner := &Scanner{Store: st}
 			if _, err := scanner.Scan(ctx, []string{home}, false); err != nil {
 				t.Fatal(err)
 			}
+			// Versions before the hash of a file's start saved none.
+			execLedger(t, st, `UPDATE file_cursors SET prefix_hash=''`)
 			if cursor, _, _ := st.GetCursor(ctx, touched); !cursor.InheritedBaseline {
 				t.Fatalf("expected an inherited baseline: %+v", cursor)
 			}

@@ -80,3 +80,25 @@ func TestCheckRemoval(t *testing.T) {
 		t.Fatal("the home folder is removed")
 	}
 }
+
+func TestPrivate(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if private, err := Private(dir); err != nil || private {
+		t.Fatalf("a common folder: private=%v, %v", private, err)
+	}
+	if err := LockDown(dir); err != nil {
+		t.Fatal(err)
+	}
+	if private, err := Private(dir); err != nil || !private {
+		t.Fatalf("after LockDown: private=%v, %v", private, err)
+	}
+	if _, err := Private(filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("a missing folder passed")
+	}
+}

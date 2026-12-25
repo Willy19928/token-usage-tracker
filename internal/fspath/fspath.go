@@ -34,6 +34,11 @@ func Key(path string) string {
 // Same reports whether two paths name the same location.
 func Same(a, b string) bool { return Key(a) == Key(b) }
 
+// Within reports whether path is somewhere below dir.
+func Within(dir, path string) bool {
+	return strings.HasPrefix(Key(path), strings.TrimSuffix(Key(dir), string(filepath.Separator))+string(filepath.Separator))
+}
+
 // SplitList is the folders a comma-separated setting names, without the blanks.
 func SplitList(value string) (paths []string) {
 	for _, path := range strings.Split(value, ",") {
@@ -54,6 +59,15 @@ func Executable() (string, error) {
 		return resolved, nil
 	}
 	return path, nil
+}
+
+// IsFile reports whether a folder's entry is a regular file or a link to one.
+func IsFile(path string, entry fs.DirEntry) bool {
+	if entry.Type()&fs.ModeSymlink == 0 {
+		return entry.Type().IsRegular()
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
 }
 
 // Walk is filepath.WalkDir for a folder that can itself be a link to another

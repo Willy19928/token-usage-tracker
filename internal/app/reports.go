@@ -17,7 +17,6 @@ import (
 	"tokenusage/internal/model"
 	"tokenusage/internal/platform"
 	usageServer "tokenusage/internal/server"
-	"tokenusage/internal/statedir"
 	"tokenusage/internal/store"
 	"tokenusage/internal/usage"
 )
@@ -59,16 +58,20 @@ func (c CLI) summary(args []string) error {
 	if *asJSON && *asCSV {
 		return errors.New(c.tr("summary.conflict"))
 	}
-	state, err := openState()
+	paths, err := config.ResolvePaths()
 	if err != nil {
 		return err
 	}
-	defer state.Close()
-	from, err := usageServer.ParseSince(*since, state.server.Store.Location())
+	ledger, err := store.Open(paths.Database)
 	if err != nil {
 		return err
 	}
-	value, err := state.server.Store.Summary(context.Background(), model.Filter{Since: from})
+	defer ledger.Close()
+	from, err := usageServer.ParseSince(*since, ledger.Location())
+	if err != nil {
+		return err
+	}
+	value, err := ledger.Summary(context.Background(), model.Filter{Since: from})
 	if err != nil {
 		return err
 	}
@@ -77,7 +80,7 @@ func (c CLI) summary(args []string) error {
 		return c.printJSON(value)
 	}
 	if *asCSV {
-		machine := state.server.Store.Machine()
+		machine := ledger.Machine()
 		row := []string{machine.ID, usageServer.CSVText(machine.Label), *since}
 		for _, count := range []int64{tokens.Input, tokens.CachedInput, tokens.CacheWriteInput, tokens.Output,
 			tokens.ReasoningOutput, value.GrandTotal, value.EventCount, value.SessionCount} {
@@ -166,19 +169,23 @@ func (c CLI) doctor(args []string) error {
 	return nil
 }
 
-// checkDatabase looks at the Codex ledger and the folder it is in.
+// checkDatabase looks at the Codex ledger and the folder it is in, and leaves
+// both as they are.
 func (c CLI) checkDatabase(found *checks, paths config.Paths) {
-	st, err := store.Open(paths.Database)
+	if !fileExists(paths.Database) {
+		found.add("warn", "database", c.tr("doctor.databaseMissing", paths.Database))
+		return
+	}
+	st, err := store.OpenReadOnly(paths.Database)
 	if err != nil {
 		found.add("error", "database", err.Error())
 		return
 	}
 	defer st.Close()
-	if err := statedir.Mark(paths.StateDir); err != nil {
-		found.add("warn", "state_marker", err.Error())
-	}
-	if err := platform.LockDown(paths.StateDir); err != nil {
+	if private, err := platform.Private(paths.StateDir); err != nil {
 		found.add("warn", "permissions", err.Error())
+	} else if !private {
+		found.add("warn", "permissions", c.tr("doctor.permissionsOpen", paths.StateDir))
 	} else {
 		found.add("ok", "permissions", c.tr("doctor.permissions"))
 	}

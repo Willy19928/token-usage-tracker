@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -99,10 +100,10 @@ func TestReplaceWaitsForABusyFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	previous := replaceWait
-	replaceWait = 100 * time.Millisecond
+	previous := heldWait
+	heldWait = 100 * time.Millisecond
 	err = WriteFile(path, []byte("new"), 0o600)
-	replaceWait = previous
+	heldWait = previous
 	if err == nil {
 		busy.Close()
 		t.Skip("this Windows version replaces open files")
@@ -113,4 +114,35 @@ func TestReplaceWaitsForABusyFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	onlyFile(t, path, "new")
+}
+
+// A file just written can be held, against reading too, while it is looked
+// through.
+func TestHeldFilesAreWaitedFor(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("only Windows refuses a file in use")
+	}
+	previous := heldWait
+	defer func() { heldWait = previous }()
+	for _, code := range []syscall.Errno{5, 32, 33} {
+		heldWait = time.Minute
+		tries := 0
+		err := WhileHeld(func() error {
+			if tries++; tries < 3 {
+				return &os.PathError{Op: "open", Path: "new.exe", Err: code}
+			}
+			return nil
+		})
+		if err != nil || tries != 3 {
+			t.Fatalf("error %d: %d tries, %v", code, tries, err)
+		}
+		heldWait = 50 * time.Millisecond
+		if err := WhileHeld(func() error { return code }); !errors.Is(err, code) {
+			t.Fatalf("error %d held for good: %v", code, err)
+		}
+	}
+	heldWait = time.Minute
+	if _, err := OpenHeld(filepath.Join(t.TempDir(), "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing file: %v", err)
+	}
 }

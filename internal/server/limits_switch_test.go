@@ -176,4 +176,11 @@ func TestRescanWakesTheCodexLimits(t *testing.T) {
 		t.Fatalf("rescan: %d %s", w.Code, w.Body.String())
 	}
 	attempt(first)
+	// The usage alone is scanned where no limits are kept.
+	w = httptest.NewRecorder()
+	testServer(t, &Server{Store: data, Scanner: &usage.Scanner{Store: data}, Homes: homes}).
+		Handler().ServeHTTP(w, httptest.NewRequest("POST", "http://127.0.0.1:43189/api/v1/rescan", strings.NewReader("{}")))
+	if w.Code != 200 {
+		t.Fatalf("rescan without limits: %d %s", w.Code, w.Body.String())
+	}
 }

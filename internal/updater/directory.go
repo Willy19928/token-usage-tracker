@@ -94,7 +94,7 @@ func (m *Manager) OpenDownloadDirectory() error {
 // The public download folder contains only the release binary. Stage a verified
 // private copy so that backup/helper files never enter a user-selected folder.
 func stageDownload(source, destination, digest string) error {
-	in, err := os.Open(source)
+	in, err := fspath.OpenHeld(source)
 	if err != nil {
 		return err
 	}

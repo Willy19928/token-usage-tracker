@@ -79,3 +79,74 @@ func TestDatabaseOfAnotherSchemaIsRefusedUnchanged(t *testing.T) {
 		}
 	}
 }
+
+// Sessions an earlier version saved with the paths as Codex's state database
+// writes them take their usual names.
+func TestSessionPathsAreRepaired(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.sqlite")
+	rows := map[string][4]string{
+		"compressed": {`C:\home\rollout-a.jsonl.zst`, `\\?\C:\work`, `C:\home\rollout-a.jsonl`, `C:\work`},
+		"share":      {`C:\home\rollout-b.jsonl`, `\\?\UNC\server\work`, `C:\home\rollout-b.jsonl`, `\\server\work`},
+	}
+	for i := range 3 {
+		st, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for id, row := range rows {
+			if i == 0 {
+				if _, err := st.db.Exec(`INSERT INTO sessions(session_id,rollout_path,project_path,archived) VALUES(?,?,?,1)`, id, row[0], row[1]); err != nil {
+					t.Fatal(err)
+				}
+				continue
+			}
+			if got, err := st.Session(context.Background(), id); err != nil || got.RolloutPath != row[2] || got.ProjectPath != row[3] || !got.Archived {
+				t.Fatalf("session %+v, %v", got, err)
+			}
+		}
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Each part of a session is told by the rollout written last that names it, and
+// by one nothing was counted of only where no other does.
+func TestSessionOriginsArePutTogether(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for _, cursor := range []FileCursor{
+		{Path: "a1", SessionID: "a", Offset: 1, ModifiedNanos: 1, Source: "guardian", AgentType: "guardian", Model: "gpt-5.4", ProjectPath: "/old"},
+		{Path: "a2", SessionID: "a", Offset: 1, ModifiedNanos: 2, ProjectPath: `\\?\C:\new`},
+		{Path: "a3", SessionID: "a", ModifiedNanos: 3, Source: "vscode", ProjectPath: "/unread"},
+		{Path: "b1", SessionID: "b", ModifiedNanos: 1, Source: "Codex Desktop", ProjectPath: `\\?\C:\fork`},
+	} {
+		if err := st.PutCursor(ctx, cursor); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"a", "b", "c"} {
+		if err := st.UpsertSession(ctx, model.SessionInfo{SessionID: id, Source: "vscode", Model: "gpt-6-astra", ProjectPath: "/state"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := map[string]model.SessionInfo{
+		"a": {SessionID: "a", Source: "guardian", AgentType: "guardian", Model: "gpt-5.4", ProjectPath: `C:\new`},
+		"b": {SessionID: "b", Source: "Codex Desktop", AgentType: "main", Model: "gpt-6-astra", ProjectPath: `C:\fork`},
+		"c": {SessionID: "c", Source: "vscode", AgentType: "main", Model: "gpt-6-astra", ProjectPath: "/state"},
+	}
+	for range 2 {
+		if _, err := st.SettleSessionOrigins(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for id := range want {
+			if got, err := st.Session(ctx, id); err != nil || got != want[id] {
+				t.Fatalf("session %+v, %v\nwant %+v", got, err, want[id])
+			}
+		}
+	}
+}

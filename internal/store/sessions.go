@@ -1,10 +1,12 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"strings"
 
+	"tokenusage/internal/fspath"
 	"tokenusage/internal/model"
 	"tokenusage/internal/sqlitedb"
 )
@@ -32,7 +34,7 @@ func (s *Store) UpsertSession(ctx context.Context, in model.SessionInfo) error {
 			tokens_used=CASE WHEN excluded.tokens_used>0 THEN excluded.tokens_used ELSE sessions.tokens_used END,
 			created_at=CASE WHEN excluded.created_at>0 THEN excluded.created_at ELSE sessions.created_at END,
 			updated_at=CASE WHEN excluded.updated_at>sessions.updated_at THEN excluded.updated_at ELSE sessions.updated_at END,
-			archived=excluded.archived
+			archived=CASE WHEN ?15 THEN excluded.archived ELSE sessions.archived END
 		WHERE (excluded.rollout_path<>'' AND excluded.rollout_path<>sessions.rollout_path)
 			OR (excluded.codex_home<>'' AND excluded.codex_home<>sessions.codex_home)
 			OR (excluded.title<>'' AND excluded.title<>sessions.title)
@@ -45,44 +47,61 @@ func (s *Store) UpsertSession(ctx context.Context, in model.SessionInfo) error {
 			OR (excluded.tokens_used>0 AND excluded.tokens_used<>sessions.tokens_used)
 			OR (excluded.created_at>0 AND excluded.created_at<>sessions.created_at)
 			OR excluded.updated_at>sessions.updated_at
-			OR excluded.archived<>sessions.archived`,
+			OR (?15 AND excluded.archived<>sessions.archived)`,
 		in.SessionID, in.RolloutPath, in.CodexHome, in.Title, in.ProjectPath, in.Model,
 		in.Source, in.ThreadSource, defaultAgent(in.AgentType), in.CLIValue, in.TokensUsed,
-		sqlitedb.Seconds(in.CreatedAt), sqlitedb.Seconds(in.UpdatedAt), boolInt(in.Archived))
+		sqlitedb.Seconds(in.CreatedAt), sqlitedb.Seconds(in.UpdatedAt), boolInt(in.Archived), boolInt(in.ArchivedKnown))
 	if err != nil {
 		return err
 	}
 	return s.PutRelationship(ctx, in.SessionID, in.ParentSessionID, in.ForkedFromID)
 }
 
-// sessionOrigins are what the rollouts themselves tell of their sessions, by
-// the one written last for each.
-const sessionOrigins = `SELECT session_id,source,project_path,model,agent_type FROM (
-	SELECT *,ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY modified_nanos DESC,path DESC) AS place
-	FROM file_cursors WHERE session_id<>'' AND offset>0) WHERE place=1`
-
 // SettleSessionOrigins gives every session what its rollouts tell of it, which
 // earlier versions let Codex's state database replace, and returns that by
-// session.
+// session. Each part is told by the rollout written last that names it, one
+// that nothing was counted of yet only where no other does.
 func (s *Store) SettleSessionOrigins(ctx context.Context) (map[string]model.SessionInfo, error) {
 	out := map[string]model.SessionInfo{}
 	err := s.write(ctx, func(db sqlitedb.Querier) error {
-		var changed []string
-		for _, column := range []string{"source", "project_path", "model", "agent_type"} {
-			changed = append(changed, `o.`+column+`<>'' AND o.`+column+`<>sessions.`+column)
-		}
-		if _, err := db.ExecContext(ctx, `UPDATE sessions SET source=COALESCE(NULLIF(o.source,''),sessions.source),
-			project_path=COALESCE(NULLIF(o.project_path,''),sessions.project_path),
-			model=COALESCE(NULLIF(o.model,''),sessions.model),agent_type=COALESCE(NULLIF(o.agent_type,''),sessions.agent_type)
-			FROM (`+sessionOrigins+`) AS o WHERE o.session_id=sessions.session_id AND (`+strings.Join(changed, " OR ")+`)`); err != nil {
-			return err
-		}
-		return sqlitedb.Each(ctx, db, func(rows *sql.Rows) error {
+		if err := sqlitedb.Each(ctx, db, func(rows *sql.Rows) error {
 			var o model.SessionInfo
-			err := rows.Scan(&o.SessionID, &o.Source, &o.ProjectPath, &o.Model, &o.AgentType)
+			if err := rows.Scan(&o.SessionID, &o.Source, &o.ProjectPath, &o.Model, &o.AgentType); err != nil {
+				return err
+			}
+			told := out[o.SessionID]
+			if told.Source != "" || o.Source == "" {
+				// The agent is told from the source.
+				o.Source, o.AgentType = told.Source, told.AgentType
+			}
+			o.ProjectPath = cmp.Or(told.ProjectPath, fspath.StripExtended(o.ProjectPath))
+			o.Model = cmp.Or(told.Model, o.Model)
 			out[o.SessionID] = o
+			return nil
+		}, `SELECT session_id,source,project_path,model,agent_type FROM file_cursors WHERE session_id<>''
+			ORDER BY offset>0 DESC,modified_nanos DESC,path DESC`); err != nil {
 			return err
-		}, sessionOrigins)
+		}
+		recorded, err := sqlitedb.Collect(ctx, db, func(rows *sql.Rows, o *model.SessionInfo) error {
+			return rows.Scan(&o.SessionID, &o.Source, &o.ProjectPath, &o.Model, &o.AgentType)
+		}, `SELECT session_id,source,project_path,model,agent_type FROM sessions`)
+		if err != nil {
+			return err
+		}
+		for _, was := range recorded {
+			told := out[was.SessionID]
+			settled := model.SessionInfo{SessionID: was.SessionID, Source: cmp.Or(told.Source, was.Source),
+				ProjectPath: cmp.Or(told.ProjectPath, was.ProjectPath), Model: cmp.Or(told.Model, was.Model),
+				AgentType: cmp.Or(told.AgentType, was.AgentType)}
+			if settled == was {
+				continue
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE sessions SET source=?,project_path=?,model=?,agent_type=? WHERE session_id=?`,
+				settled.Source, settled.ProjectPath, settled.Model, settled.AgentType, was.SessionID); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	return out, err
 }

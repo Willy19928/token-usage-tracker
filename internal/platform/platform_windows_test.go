@@ -18,6 +18,7 @@ import (
 const (
 	windowsHelperEnvironment   = "TOKEN_USAGE_WINDOWS_PROCESS_HELPER"
 	windowsLauncherEnvironment = "TOKEN_USAGE_WINDOWS_LAUNCHER_HELPER"
+	windowsStopEnvironment     = "TOKEN_USAGE_WINDOWS_STOP_HELPER"
 )
 
 // TestMain lets a copy of this program stand in for the service a launcher
@@ -35,6 +36,18 @@ func TestMain(m *testing.M) {
 
 func TestWindowsProcessHelper(t *testing.T) {
 	if os.Getenv(windowsHelperEnvironment) != "1" {
+		return
+	}
+	if report := os.Getenv(windowsStopEnvironment); report != "" {
+		stopped := make(chan struct{})
+		OnStopRequest(func() { close(stopped) })
+		if err := os.WriteFile(report, []byte("listening"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		<-stopped
+		if err := os.WriteFile(report, []byte("saved"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		return
 	}
 	for {
@@ -272,4 +285,26 @@ func TestSystem32FallsBackToWindowsFolder(t *testing.T) {
 	if got, want := system32("whoami.exe"), `C:\Windows\System32\whoami.exe`; got != want {
 		t.Fatalf("system32 = %q, want %q", got, want)
 	}
+}
+
+// A service that listens is asked to end and finishes what it is at.
+func TestStopAsksTheServiceToEnd(t *testing.T) {
+	report := filepath.Join(t.TempDir(), "report")
+	t.Setenv(windowsStopEnvironment, report)
+	target, command := startWindowsProcessHelper(t)
+	reported := func(want string) bool {
+		data, _ := os.ReadFile(report)
+		return string(data) == want
+	}
+	waitFor(t, "the helper does not listen", func() bool { return reported("listening") })
+	original := terminateWindowsProcessByPID
+	terminateWindowsProcessByPID = func(uint32) error { return errors.New("terminated") }
+	defer func() { terminateWindowsProcessByPID = original }()
+	if err := stopWindowsExecutable(target); err != nil {
+		t.Fatal(err)
+	}
+	if !reported("saved") {
+		t.Fatal("stopping returned before the service had ended")
+	}
+	waitForWindowsProcessExit(t, command)
 }

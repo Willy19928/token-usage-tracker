@@ -12,6 +12,12 @@ import (
 
 func LockDown(path string) error { return os.Chmod(path, 0o700) }
 
+// Private reports whether only the current user has access to a folder.
+func Private(path string) (bool, error) {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().Perm()&0o077 == 0, err
+}
+
 func SetPrivateUmask() { syscall.Umask(0o077) }
 
 // StartDetached runs executable in a session of its own, so it outlives this
@@ -42,7 +48,7 @@ func RemoveInstalledExecutable(executable, stateDir string, purge bool) error {
 
 // waitExit waits until running reports that the service process is gone.
 func waitExit(running func() (bool, error)) error {
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		if live, err := running(); err != nil || !live {
 			return err
@@ -51,6 +57,9 @@ func waitExit(running func() (bool, error)) error {
 	}
 	return fmt.Errorf("服務沒有停止，已取消操作")
 }
+
+// OnStopRequest is for Windows: elsewhere the program is stopped by a signal.
+func OnStopRequest(stop func()) {}
 
 // The Installed apps entry, message boxes and a console window of its own
 // exist only on Windows.
