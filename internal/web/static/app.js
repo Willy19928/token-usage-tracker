@@ -127,6 +127,7 @@ const state = {
   sessionView: "list", treeOffset: 0, treeItems: [], treeCollapsed: new Set(),
   limitsDays: 7,
   limitsCustom: null,
+  limitsRequested: null,
   limitsHiddenSeries: new Set(),
   limitsShowUnknown: false,
   limitsKind: "fiveHour",
@@ -604,7 +605,8 @@ function filtersChanged() {
 
 function applyFiltersFromForm() {
   if (!$("#filterForm").reportValidity()) return;
-  const filters = {};
+  // What the form has no field for, a chosen session, stays.
+  const filters = Object.fromEntries(Object.entries(state.filters).filter(([key]) => !FILTER_FIELDS[key]));
   for (const [key, meta] of Object.entries(FILTER_FIELDS)) {
     const value = $(meta.selector).value;
     if (value) filters[key] = value;
@@ -833,7 +835,8 @@ function renderHourlyContext(report, point) {
   $("#hourlyCostCoverageNote").textContent = !hasUsage ? t("hourly.noUsage")
     : Number(estimate.unpriced_tokens || 0) > 0
       ? t("dynamic.unpricedSuffix", { tokens: formatToken(estimate.unpriced_tokens) })
-      : t("hourly.catalog", { date: report?.catalog_as_of || "—" });
+      // The catalog's date is that of the Codex rates.
+      : ["codex", "all"].includes(state.provider) ? t("hourly.catalog", { date: report?.catalog_as_of || "—" }) : t("hourly.datedRates");
   finishHourlyContextUpdate();
 }
 
@@ -1034,7 +1037,7 @@ function renderPulse(allPoints) {
     const selected = point.date === state.pulseDate;
     const date = dateFromKey(point.date);
     const label = t("dynamic.dayAria", { date: i18n.formatDate(date, { month: "long", day: "numeric" }), tokens: fullToken(total), estimate: estimateLabel(point.estimate) });
-    return `<button class="pulse-day pressable ${selected ? "selected" : ""} ${total ? "" : "zero"}" type="button" role="option" data-pulse-date="${point.date}" aria-selected="${selected}" tabindex="${selected ? "0" : "-1"}" aria-label="${escapeHTML(`${label} / ${modeText(point)}`)}"><span class="pulse-bar-space"><i class="pulse-bar" style="--pulse-height:${Math.max(2,usageTotal(point.usage)/max*118)}px"></i><i class="pulse-fast-bar" style="--pulse-height:${usageTotal(modesFor(point).fast)/max*118}px"></i></span><time datetime="${point.date}">${pad2(date.getMonth() + 1)}/${pad2(date.getDate())}</time></button>`;
+    return `<button class="pulse-day pressable ${selected ? "selected" : ""} ${total ? "" : "zero"}" type="button" role="option" data-pulse-date="${point.date}" aria-selected="${selected}" tabindex="${selected ? "0" : "-1"}" aria-label="${escapeHTML(`${label} / ${modeText(point)}`)}"><span class="pulse-bar-space"><i class="pulse-bar" style="--pulse-height:${height}px"></i><i class="pulse-fast-bar" style="--pulse-height:${usageTotal(modesFor(point).fast)/max*118}px"></i></span><time datetime="${point.date}">${pad2(date.getMonth() + 1)}/${pad2(date.getDate())}</time></button>`;
   }).join("");
   const selectPoint = (date) => {
     state.pulseDate = date;
@@ -1744,6 +1747,7 @@ function setupEvents() {
     } catch (error) {
       if (!rebuild && error.payload?.rebuild_required) {
         $("#rebuildDetail").textContent = serverText(error.payload.detail) || error.message;
+        $("#rebuildPath").textContent = error.payload.path || "";
         openDialog($("#rebuildDialog"));
       } else {
         toast(error.message, true);

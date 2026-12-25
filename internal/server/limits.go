@@ -193,7 +193,7 @@ func (s *Server) seriesRange(query url.Values) (time.Time, time.Time, error) {
 		}
 	}
 	if !since.Before(until) {
-		return time.Time{}, time.Time{}, fmt.Errorf("until: 結束時間必須晚於開始時間 / End time must be after start time")
+		return time.Time{}, time.Time{}, fmt.Errorf("until: 結束時間必須晚於開始時間")
 	}
 	if until.Sub(since) > maxLimitSeriesRange {
 		return time.Time{}, time.Time{}, fmt.Errorf("區間最長 366 天")

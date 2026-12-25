@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -9,16 +10,17 @@ func TestLauncherExecutableVBS(t *testing.T) {
 	content := `Set shell = CreateObject("WScript.Shell")` + "\r\n" +
 		`shell.Environment("Process")("TOKEN_USAGE_HOME") = "C:\Users\A\AppData\Local\token-usage"` + "\r\n" +
 		`shell.Run Chr(34) & "C:\Users\A ""B""\AppData\Local\Programs\token-usage\token-usage.exe" & Chr(34) & " daemon", 0, False` + "\r\n"
-	got, ok := launcherExecutableVBS([]byte(content))
-	if want := `C:\Users\A "B"\AppData\Local\Programs\token-usage\token-usage.exe`; !ok || got != want {
-		t.Fatalf("got %q %v, want %q", got, ok, want)
+	got, environment, ok := parseVBSLauncher([]byte(content))
+	if want := `C:\Users\A "B"\AppData\Local\Programs\token-usage\token-usage.exe`; !ok || got != want || environment != nil {
+		t.Fatalf("got %q %v %v, want %q", got, environment, ok, want)
 	}
 	// The current form is UTF-16, for paths outside the system code page.
 	executable := `C:\Users\測試 é "B"\token-usage.exe`
-	if got, ok := launcherExecutableVBS(vbsLauncher(executable, `C:\Users\測試 é`)); !ok || got != executable {
-		t.Fatalf("got %q %v, want %q", got, ok, executable)
+	settings := []string{`CODEX_HOME=D:\測試 "é"\codex`, "TOKEN_USAGE_TIMEZONE=Asia/Taipei"}
+	if got, environment, ok := parseVBSLauncher(vbsLauncher(executable, `C:\Users\測試 é`, settings)); !ok || got != executable || !slices.Equal(environment, settings) {
+		t.Fatalf("got %q %q %v, want %q %q", got, environment, ok, executable, settings)
 	}
-	if _, ok := launcherExecutableVBS([]byte(`shell.Run "other.exe"`)); ok {
+	if _, _, ok := parseVBSLauncher([]byte(`shell.Run "other.exe"`)); ok {
 		t.Fatal("parsed a launcher that does not start the service")
 	}
 }

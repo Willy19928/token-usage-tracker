@@ -73,11 +73,15 @@ func syncLauncher(executable, stateDir string) error {
 	if err != nil {
 		return err
 	}
-	started, ok := launcherExecutableVBS(data)
-	if !ok || !fspath.Same(started, executable) || bytes.Equal(data, vbsLauncher(started, stateDir)) {
+	started, environment, ok := parseVBSLauncher(data)
+	if !ok || !fspath.Same(started, executable) {
 		return nil
 	}
-	return fspath.WriteFile(launcherPath(stateDir), vbsLauncher(started, stateDir), 0o600)
+	current := vbsLauncher(started, stateDir, environment)
+	if bytes.Equal(data, current) {
+		return nil
+	}
+	return fspath.WriteFile(launcherPath(stateDir), current, 0o600)
 }
 
 // syncUninstallEntry keeps the entry's version current after an in-place

@@ -77,6 +77,9 @@ func TestPageLimitSegments(t *testing.T) {
 	const segments = (points) => limitSegments({ points }, Date.parse(at(23))).map((s) => [s.points.length, new Date(s.first).toISOString(), new Date(s.end).toISOString()]);
 	check("without a reset", segments([{ t: at(1) }, { t: at(2) }, { t: at(3), resets_at: at(8) }, { t: at(9) }]),
 		[[2, at(1), at(3)], [1, at(3), at(8)], [1, at(9), at(23)]]);
+	check("windows told in turns", segments([{ t: at(1), resets_at: at(6) }, { t: at(2), resets_at: at(9) }, { t: at(3), resets_at: at(6) }, { t: at(4), resets_at: at(9) }]),
+		[[1, at(1), at(2)], [2, at(2), at(9)]]);
+	check("a reading after the reset", segments([{ t: at(1), resets_at: at(6) }, { t: at(6, 1), resets_at: at(6) }]), [[1, at(1), at(6)]]);
 	check("drifting resets, out of order", segments([{ t: at(4), resets_at: at(8, 1) }, { t: at(3), resets_at: at(8) }]), [[2, at(3), at(8)]]);
 	`)
 }
@@ -107,19 +110,66 @@ func TestPageChosenDateLeavesOtherDaysAlone(t *testing.T) {
 	`)
 }
 
-// The selected range button is the range on screen.
+// The selected range button is the range on screen, and a chosen range whose
+// readings cannot be read changes neither.
 func TestPageSelectedLimitsRange(t *testing.T) {
-	runPage(t, pageSource(t, "markChosen", "chooseLimitsRange")+`
+	runPage(t, pageSource(t, "markChosen", "chooseLimitsRange", "showLimitsRangeError", "loadLimitsOverview")+`
 	const buttons = ["1", "7", "custom"].map((limitsDays) => ({ dataset: { limitsDays }, on: false, setAttribute() {}, classList: { toggle(_, on) { this.owner.on = on; } } }));
 	buttons.forEach((button) => { button.classList.owner = button; });
-	const $$ = () => buttons, state = {};
-	let loads = 0;
-	const loadLimits = () => { loads++; };
-	for (const days of ["1", "custom"]) {
-		chooseLimitsRange(days);
-		check(days, buttons.filter((button) => button.on).map((button) => button.dataset.limitsDays), [state.limitsDays]);
+	const nodes = {}, $ = (id) => nodes[id] ||= {}, $$ = () => buttons, state = { limitsCustom: null, limitsRequested: null, requestSerial: { limits: 0 } };
+	const t = (key, values) => values?.error || key, escapeHTML = t, toast = () => {}, measurementTimezone = "UTC", LIMIT_PROVIDERS = [], scheduleLimitsRefresh = () => {}, renderLimitsSummary = () => {};
+	const drawn = [], renderLimitsChart = (data) => drawn.push(data);
+	const api = async (url) => { if (url.includes("since=bad")) throw new Error("offline"); return url.replace(/^.*\?/, ""); };
+	const selected = () => buttons.filter((button) => button.on).map((button) => button.dataset.limitsDays);
+	(async () => {
+		chooseLimitsRange("1");
+		await loadLimitsOverview();
+		check("a button", [selected(), drawn.at(-1)], [["1"], "days=1"]);
+		state.limitsRequested = { since: "bad", until: "2" };
+		await loadLimitsOverview({ preserve: true });
+		check("a range that failed", [selected(), drawn.length, state.limitsCustom, nodes["#limitsRangeError"]], [["1"], 1, null, { textContent: "offline", hidden: false }]);
+		await loadLimitsOverview({ preserve: true });
+		check("the next refresh", drawn.at(-1), "days=1");
+		state.limitsRequested = { since: "1", until: "2" };
+		await loadLimitsOverview({ preserve: true });
+		check("a range", [selected(), drawn.at(-1)], [["custom"], "since=1&until=2"]);
+	})();
+	`)
+}
+
+// The filter form keeps a chosen session, which it has no field for.
+func TestPageFilterFormKeepsTheSession(t *testing.T) {
+	runPage(t, pageSource(t, "FILTER_FIELDS", "applyFiltersFromForm")+`
+	const values = { "#filterModel": "new" }, state = { filters: { session_id: "s", model: "old", mode: "fast" } };
+	const $ = (id) => ({ value: values[id] || "", reportValidity: () => true }), closeDialog = () => {}, filtersChanged = () => {};
+	applyFiltersFromForm();
+	check("filters", state.filters, { session_id: "s", model: "new" });
+	`)
+}
+
+// Names that differ only in case, or in the space around them, are one model.
+func TestPagePricingKnowsAModelInAnyCase(t *testing.T) {
+	runPage(t, pageSource(t, "modelKey", "autoTargetOf", "manualCardModels")+`
+	const state = { pricingProvider: "claude", pricing: { auto_mapped: [{ model: "Relay/Model", target: "model" }] } };
+	const $ = () => null, $$ = () => [{ value: " RELAY/model " }];
+	check("target", [autoTargetOf("relay/MODEL "), autoTargetOf("other")], ["model", ""]);
+	check("manual", [...manualCardModels()], ["relay/model"]);
+	`)
+}
+
+// A server message is translated whole, whatever the rate it names.
+func TestPageTranslatesServerMessages(t *testing.T) {
+	data, err := assets.ReadFile("static/i18n.js")
+	if err != nil {
+		t.Fatal(err)
 	}
-	check("loads", loads, 2);
+	runPage(t, `
+	globalThis.location = { search: "?lang=en" };
+	`+string(data)+`
+	const { translateServer } = globalThis.TokenUsageI18n;
+	check("a rate", translateServer('模型 "m" 的 cached input 單價: 必須是非負十進位字串'), 'cached input rate for model "m": must be a non-negative decimal string');
+	check("a range", translateServer("until: 結束時間必須晚於開始時間"), "until: End time must be after start time");
+	check("a time", translateServer('since: 計量時區 Europe/Berlin 中不存在該時間 "2026-03-29T02:30"'), 'since: Time "2026-03-29T02:30" does not exist in accounting timezone Europe/Berlin');
 	`)
 }
 

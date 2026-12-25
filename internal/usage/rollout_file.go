@@ -45,7 +45,9 @@ type rolloutInfo struct {
 
 func (i rolloutInfo) Size() int64 { return i.size }
 
-func isCompressedRollout(info os.FileInfo) bool {
+// IsCompressedRollout reports whether what StatRollout told is of a compressed
+// copy, which has the same content but its own modification time.
+func IsCompressedRollout(info os.FileInfo) bool {
 	_, ok := info.(rolloutInfo)
 	return ok
 }

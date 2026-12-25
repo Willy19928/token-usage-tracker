@@ -25,7 +25,7 @@ const (
 func TestMain(m *testing.M) {
 	if os.Getenv(windowsLauncherEnvironment) == "1" {
 		started := filepath.Join(os.Getenv("TOKEN_USAGE_HOME"), "started")
-		if err := os.WriteFile(started, []byte(strings.Join(os.Args[1:], " ")), 0o600); err != nil {
+		if err := os.WriteFile(started, []byte(strings.Join(os.Args[1:], " ")+" "+os.Getenv("LIMITS_TRACKER_DATA")), 0o600); err != nil {
 			os.Exit(1)
 		}
 		return
@@ -138,7 +138,8 @@ func TestLoginLauncherStartsAnyPath(t *testing.T) {
 	if _, err := os.Stat(launcherPath(stateDir)); !os.IsNotExist(err) {
 		t.Fatalf("a launcher was added where there was none: %v", err)
 	}
-	earlier := `shell.Run Chr(34) & "` + target + `" & Chr(34) & " daemon", 0, False` + "\r\n"
+	earlier := `shell.Environment("Process")("LIMITS_TRACKER_DATA") = "` + dir + `"` + "\r\n" +
+		`shell.Run Chr(34) & "` + target + `" & Chr(34) & " daemon", 0, False` + "\r\n"
 	if err := os.WriteFile(launcherPath(stateDir), []byte(earlier), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -161,8 +162,24 @@ func TestLoginLauncherStartsAnyPath(t *testing.T) {
 	}
 	waitFor(t, "the launcher did not start the program for its folder", func() bool {
 		data, _ := os.ReadFile(filepath.Join(stateDir, "started"))
-		return string(data) == "daemon"
+		return string(data) == "daemon "+dir
 	})
+}
+
+// The launcher carries the settings only this shell has; Windows gives the
+// service the saved ones.
+func TestUnsavedSettingsAreTheShellsOwn(t *testing.T) {
+	for _, name := range serviceSettings {
+		t.Setenv(name, "")
+	}
+	if got := unsavedSettings(); len(got) != 0 {
+		t.Fatalf("no settings = %q", got)
+	}
+	only := t.TempDir()
+	t.Setenv("LIMITS_TRACKER_DATA", only)
+	if got := unsavedSettings(); len(got) != 1 || got[0] != "LIMITS_TRACKER_DATA="+only {
+		t.Fatalf("settings = %q", got)
+	}
 }
 
 func TestRemoveInstalledExecutableAtAnyPath(t *testing.T) {

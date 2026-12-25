@@ -395,3 +395,36 @@ func TestResetHistoricalEmptiesEveryDerivedTable(t *testing.T) {
 		}
 	}
 }
+
+// The pages load again when a warning appears, changes or goes, not each time
+// the same one is met.
+func TestWarningsMoveTheRevisionOnlyWhenTheyChange(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	for _, step := range []struct {
+		name  string
+		do    func() error
+		moves bool
+	}{
+		{"new", func() error { return st.AddWarning(ctx, "rollout_truncated", "a", "cut") }, true},
+		{"met again", func() error { return st.AddWarning(ctx, "rollout_truncated", "a", "cut") }, false},
+		{"another detail", func() error { return st.AddWarning(ctx, "rollout_truncated", "a", "cut more") }, true},
+		{"resolved", func() error { return st.ClearResolvedFileWarnings(ctx, "a") }, true},
+		{"nothing to resolve", func() error { return st.ClearResolvedFileWarnings(ctx, "a") }, false},
+	} {
+		before, err := st.DataRevision(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := step.do(); err != nil {
+			t.Fatal(err)
+		}
+		if after, err := st.DataRevision(ctx); err != nil || (after != before) != step.moves {
+			t.Fatalf("%s: revision %d to %d, %v", step.name, before, after, err)
+		}
+	}
+}

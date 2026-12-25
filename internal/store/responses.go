@@ -42,6 +42,13 @@ func (s *Store) ResponseRecorded(ctx context.Context, session, response string) 
 	return sqlitedb.Exists(ctx, s.reader(), `SELECT 1 FROM response_records WHERE session_id=? AND response_id=?`, session, response)
 }
 
+// LastResponse is the request of the session recorded last, "" when none is.
+func (s *Store) LastResponse(ctx context.Context, session string) (response string, err error) {
+	_, err = sqlitedb.Row(ctx, s.reader(), []any{&response},
+		`SELECT response_id FROM response_records WHERE session_id=? ORDER BY rowid DESC LIMIT 1`, session)
+	return response, err
+}
+
 // ResponseTurn reports whether a turn has request records.
 func (s *Store) ResponseTurn(ctx context.Context, session, turn string) (bool, error) {
 	return sqlitedb.Exists(ctx, s.reader(), `SELECT 1 FROM response_records WHERE session_id=? AND turn_id=?`, session, turn)

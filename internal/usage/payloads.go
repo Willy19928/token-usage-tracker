@@ -19,6 +19,24 @@ type envelope struct {
 	Payload   json.RawMessage `json:"payload"`
 }
 
+// request is the request's usage record a record is, or a compaction carries;
+// nil when there is none.
+func (e envelope) request() *responseUsageRecord {
+	switch e.Type {
+	case "token_usage_record":
+		var record responseUsageRecord
+		if json.Unmarshal(e.Payload, &record) == nil {
+			return &record
+		}
+	case "compacted":
+		var payload compactedPayload
+		if json.Unmarshal(e.Payload, &payload) == nil {
+			return payload.Record
+		}
+	}
+	return nil
+}
+
 type sessionMetaPayload struct {
 	ID            string          `json:"id"`
 	SessionID     string          `json:"session_id"`

@@ -10,7 +10,7 @@ import "strings"
 // built-in model a name prices as. A name that only starts with a built-in
 // model ("gpt-6.1-sol-mini") is not matched: it may be a different model.
 func AutoMatch(name string, builtIn func(string) (string, bool)) (string, bool) {
-	s := strings.ToLower(strings.TrimSpace(name))
+	s := ModelKey(name)
 	if index := strings.LastIndex(s, "/"); index >= 0 {
 		s = s[index+1:]
 	}

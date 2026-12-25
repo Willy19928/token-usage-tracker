@@ -176,6 +176,8 @@ func (c *AntigravityCollector) signedIn(ctx context.Context) (antigravityHub, an
 		switch {
 		case err == nil && status.UserStatus.Email != "":
 			return hub, status, nil
+		case ctx.Err() != nil:
+			return antigravityHub{}, antigravityStatus{}, ctx.Err()
 		case err == nil:
 			result = ErrAntigravitySignedOut
 		case !errors.Is(err, ErrAntigravityClosed) && !errors.Is(result, ErrAntigravitySignedOut):

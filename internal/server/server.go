@@ -23,6 +23,8 @@ import (
 	usageweb "tokenusage/internal/web"
 )
 
+// Server answers the dashboard. The service sets every field; one without
+// Updates or Limits has no use for the routes that ask them.
 type Server struct {
 	Store                *store.Store
 	Scanner              *usage.Scanner

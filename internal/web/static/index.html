@@ -497,6 +497,7 @@
       <div class="dialog-head"><h2 id="rebuildTitle" data-i18n="rebuild.title">需要重建統計資料</h2><button class="dialog-close pressable" type="button" data-close aria-label="關閉重建確認" data-i18n-aria-label="action.closeRebuild">×</button></div>
       <p class="dialog-intro" data-i18n="rebuild.intro">偵測到本機 JSONL 歷史發生變化。重建會先清空目前衍生統計，再僅從目前仍存在的 JSONL 重新計算；已刪除的 JSONL 資料可能從統計中消失。</p>
       <p class="dialog-intro" id="rebuildDetail"></p>
+      <p class="dialog-path" id="rebuildPath"></p>
       <div class="dialog-actions"><button class="action-button quiet pressable" type="button" data-close data-i18n="rebuild.keep">保留現有統計</button><button class="action-button primary pressable" id="confirmRebuild" type="button" data-i18n="rebuild.confirm">同意並重建</button></div>
     </div>
   </dialog>

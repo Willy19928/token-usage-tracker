@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"path/filepath"
+	"slices"
 	"time"
 
 	"tokenusage/internal/sqlitedb"
@@ -100,10 +102,21 @@ func (c *CodexCollector) collectFile(ctx context.Context, home, path string, log
 		return err
 	}
 	size, modified := info.Size(), info.ModTime().UnixNano()
-	if size == cursor.size && cursor.offset == size && cursor.modified == modified {
+	if size == cursor.size && cursor.offset == size && (cursor.modified == modified || usage.IsCompressedRollout(info)) {
 		return nil
 	}
+	if cursor.offset == 0 {
+		if c.unstarted[path] == size {
+			return nil
+		}
+		if cursor, err = c.movedCursor(ctx, path, size); err != nil {
+			return err
+		}
+	}
 	from := cursor
+	if size < from.offset {
+		from = fileCursor{}
+	}
 	if from.offset > 0 {
 		// Readings are idempotent: a rollout whose read part was rewritten or
 		// cut is read again from the start, and so is one that changed since a
@@ -112,12 +125,9 @@ func (c *CodexCollector) collectFile(ctx context.Context, home, path string, log
 		if err != nil {
 			return err
 		}
-		if size < from.offset || boundary != from.boundary {
+		if boundary != from.boundary {
 			from = fileCursor{}
 		}
-	}
-	if from.offset == 0 && c.unstarted[path] == size {
-		return nil
 	}
 	read, err := readRollout(ctx, path, from)
 	if err != nil {
@@ -135,7 +145,9 @@ func (c *CodexCollector) collectFile(ctx context.Context, home, path string, log
 	if err != nil {
 		return err
 	}
+	retimed := false
 	if from.offset > 0 && (read.partial || !complete) {
+		ended := read.ended
 		from = fileCursor{}
 		if read, err = readRollout(ctx, path, from); err != nil {
 			return err
@@ -143,6 +155,9 @@ func (c *CodexCollector) collectFile(ctx context.Context, home, path string, log
 		if times, committed, _, err = c.usageTimes(ctx, read, log, now); err != nil {
 			return err
 		}
+		retimed = slices.ContainsFunc(read.points, func(p usagePoint) bool {
+			return p.start < cursor.offset && ended[p.turn] && !p.at.Equal(p.written)
+		})
 	}
 	if err := c.Store.putUsageAccounts(ctx, home, times); err != nil {
 		return err
@@ -151,8 +166,44 @@ func (c *CodexCollector) collectFile(ctx context.Context, home, path string, log
 	if err != nil {
 		return err
 	}
+	if retimed {
+		// What an earlier pass recorded at the turn's start is only told apart
+		// from the readings other rollouts have then by reading them all again,
+		// which the next pass does.
+		if err := sqlitedb.SetMeta(ctx, c.Store.db, codexReadingsRebuilt, ""); err != nil {
+			return err
+		}
+	}
 	return c.Store.putCursor(ctx, path, fileCursor{offset: committed, size: size, modified: modified, boundary: boundary,
 		flat: read.flat || from.flat, counter: read.counterAt(committed)})
+}
+
+// movedCursor gives a rollout found at a new path the cursor of the one that
+// moved there, if there is one.
+func (c *CodexCollector) movedCursor(ctx context.Context, path string, size int64) (fileCursor, error) {
+	paths, err := sqlitedb.Column[string](ctx, c.Store.db, `SELECT path FROM file_cursors
+		WHERE path<>?1 AND lower(substr(path,-length(?2)))=lower(?2) AND offset BETWEEN 1 AND ?3 AND boundary<>'' ORDER BY offset DESC`,
+		path, filepath.Base(path), size)
+	if err != nil {
+		return fileCursor{}, err
+	}
+	for _, old := range paths {
+		if _, err := usage.StatRollout(old); !errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		cursor, err := c.Store.cursor(ctx, old)
+		if err != nil {
+			return fileCursor{}, err
+		}
+		if boundary, err := usage.HashBoundary(path, cursor.offset); err != nil {
+			return fileCursor{}, err
+		} else if boundary != cursor.boundary {
+			continue
+		}
+		_, err = c.Store.db.ExecContext(ctx, `UPDATE OR REPLACE file_cursors SET path=? WHERE path=?`, path, old)
+		return cursor, err
+	}
+	return fileCursor{}, nil
 }
 
 // usageTimes records the snapshots of a read rollout and returns which

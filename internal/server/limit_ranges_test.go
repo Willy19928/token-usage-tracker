@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -279,5 +280,36 @@ func TestLimitsCurrentOnlyAndFullHistory(t *testing.T) {
 	}
 	if full := getLimits(t, s, "provider=codex"); len(full.Windows) != 311 {
 		t.Fatalf("history lists %d windows, want 311", len(full.Windows))
+	}
+}
+
+// Usage without a model gives the model filter nothing to choose.
+func TestFilterValuesLeaveOutTheUnknownModel(t *testing.T) {
+	directory := t.TempDir()
+	antigravity, err := ledger.OpenAntigravity(directory, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer antigravity.Close()
+	records, err := sql.Open("sqlite", filepath.Join(directory, "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer records.Close()
+	for i, name := range []string{"", "gemini-4-neon"} {
+		if _, err := records.Exec(`INSERT INTO records(id,payload) VALUES(?,?)`, name, fmt.Sprintf(
+			`{"line":%d,"timestamp":"2026-11-10T00:00:00Z","model":%q,"precision":"exact","totals":{"input_tokens":5,"total_tokens":5},"session":"s"}`, i, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := antigravity.Reload(context.Background()); err != nil || len(antigravity.Entries()) != 2 {
+		t.Fatalf("entries = %d, %v", len(antigravity.Entries()), err)
+	}
+	srv, _ := ledgerTestServer(t)
+	srv.Ledgers = []*ledger.Provider{antigravity}
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1/api/v1/dimensions", nil))
+	if body := w.Body.String(); !strings.Contains(body, `"models":["gemini-4-neon"]`) {
+		t.Fatalf("values = %s", body)
 	}
 }

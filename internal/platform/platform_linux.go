@@ -79,7 +79,7 @@ func InstallService(executable, stateDir string) (ServiceResult, error) {
 	return result, nil
 }
 
-func UninstallService(_ string, stateDir string) error {
+func UninstallService(executable, stateDir string) error {
 	if _, err := exec.LookPath("systemctl"); err == nil {
 		_, _ = exec.Command("systemctl", "--user", "disable", "--now", "token-usage.service").CombinedOutput()
 	}
@@ -90,7 +90,7 @@ func UninstallService(_ string, stateDir string) error {
 		_, _ = exec.Command("systemctl", "--user", "daemon-reload").CombinedOutput()
 	}
 	pid, _ := ReadPID(stateDir)
-	if running, live := runningExecutable(pid); live && filepath.Base(running) == "token-usage" {
+	if running, live := runningExecutable(pid); live && (runs(running, executable) || filepath.Base(running) == "token-usage") {
 		if err := stopProcess(pid, running); err != nil {
 			return err
 		}

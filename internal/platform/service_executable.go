@@ -13,16 +13,22 @@ import (
 // executable, which is how a running service finds its own installation when
 // no install record exists yet.
 
-var vbsExecutable = regexp.MustCompile(`Chr\(34\) & "((?:[^"]|"")*)" & Chr\(34\) & " daemon"`)
+var (
+	vbsExecutable = regexp.MustCompile(`Chr\(34\) & "((?:[^"]|"")*)" & Chr\(34\) & " daemon"`)
+	vbsSetting    = regexp.MustCompile(`shell\.Environment\("Process"\)\("(\w+)"\) = "((?:[^"]|"")*)"`)
+)
 
-// vbsLauncher is the token-usage-start.vbs that runs executable for stateDir.
-// It is UTF-16 because Windows reads any other script in the system's own
-// code page, which garbles a path outside it.
-func vbsLauncher(executable, stateDir string) []byte {
+// vbsLauncher is the token-usage-start.vbs that runs executable for stateDir
+// with the given extra settings. It is UTF-16 because Windows reads any other
+// script in the system's own code page, which garbles a path outside it.
+func vbsLauncher(executable, stateDir string, environment []string) []byte {
 	quoted := func(text string) string { return strings.ReplaceAll(text, `"`, `""`) }
-	script := `Set shell = CreateObject("WScript.Shell")` + "\r\n" +
-		`shell.Environment("Process")("TOKEN_USAGE_HOME") = "` + quoted(stateDir) + `"` + "\r\n" +
-		`shell.Run Chr(34) & "` + quoted(executable) + `" & Chr(34) & " daemon", 0, False` + "\r\n"
+	script := `Set shell = CreateObject("WScript.Shell")` + "\r\n"
+	for _, setting := range append([]string{"TOKEN_USAGE_HOME=" + stateDir}, environment...) {
+		name, value, _ := strings.Cut(setting, "=")
+		script += `shell.Environment("Process")("` + name + `") = "` + quoted(value) + `"` + "\r\n"
+	}
+	script += `shell.Run Chr(34) & "` + quoted(executable) + `" & Chr(34) & " daemon", 0, False` + "\r\n"
 	out := []byte{0xFF, 0xFE}
 	for _, unit := range utf16.Encode([]rune(script)) {
 		out = binary.LittleEndian.AppendUint16(out, unit)
@@ -30,9 +36,9 @@ func vbsLauncher(executable, stateDir string) []byte {
 	return out
 }
 
-// launcherExecutableVBS returns the executable a token-usage-start.vbs runs.
-// Versions before 1.1.25 wrote it in UTF-8.
-func launcherExecutableVBS(data []byte) (string, bool) {
+// parseVBSLauncher returns the executable a token-usage-start.vbs runs and the
+// extra settings it gives it. Versions before 1.1.25 wrote it in UTF-8.
+func parseVBSLauncher(data []byte) (executable string, environment []string, ok bool) {
 	if content, ok := bytes.CutPrefix(data, []byte{0xFF, 0xFE}); ok {
 		units := make([]uint16, len(content)/2)
 		for index := range units {
@@ -42,9 +48,15 @@ func launcherExecutableVBS(data []byte) (string, bool) {
 	}
 	match := vbsExecutable.FindStringSubmatch(string(data))
 	if match == nil || match[1] == "" {
-		return "", false
+		return "", nil, false
 	}
-	return strings.ReplaceAll(match[1], `""`, `"`), true
+	unquoted := func(text string) string { return strings.ReplaceAll(text, `""`, `"`) }
+	for _, setting := range vbsSetting.FindAllStringSubmatch(string(data), -1) {
+		if setting[1] != "TOKEN_USAGE_HOME" {
+			environment = append(environment, setting[1]+"="+unquoted(setting[2]))
+		}
+	}
+	return unquoted(match[1]), environment, true
 }
 
 // systemdUnit is the token-usage.service unit that runs executable for

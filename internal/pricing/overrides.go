@@ -43,14 +43,14 @@ func NormalizeOverrides(input map[string]Override) (map[string]Override, error) 
 	}
 	out := make(map[string]Override, len(input))
 	for rawModel, raw := range input {
-		model := strings.ToLower(strings.TrimSpace(rawModel))
+		model := ModelKey(rawModel)
 		if model == "" || len(model) > 200 || strings.ContainsAny(model, "\x00\r\n") {
 			return nil, fmt.Errorf("無效定價覆寫模型 %q", rawModel)
 		}
 		if _, exists := out[model]; exists {
 			return nil, fmt.Errorf("重複定價覆寫模型 %q", model)
 		}
-		raw.AliasOf = strings.ToLower(strings.TrimSpace(raw.AliasOf))
+		raw.AliasOf = ModelKey(raw.AliasOf)
 		raw.InputUSDPerMillion = strings.TrimSpace(raw.InputUSDPerMillion)
 		raw.CachedInputUSDPerMillion = strings.TrimSpace(raw.CachedInputUSDPerMillion)
 		raw.CacheWriteInputUSDPerMillion = strings.TrimSpace(raw.CacheWriteInputUSDPerMillion)

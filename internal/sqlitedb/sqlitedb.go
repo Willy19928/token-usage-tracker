@@ -15,6 +15,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"tokenusage/internal/fspath"
 )
 
 // Querier is a database or a transaction in one.
@@ -53,6 +55,7 @@ func open(path string, connections int, options string) (*sql.DB, error) {
 // uri names a database file as a file: URI with the given query, including
 // drive-letter and UNC paths on Windows.
 func uri(path, query string) string {
+	path = fspath.StripExtended(path)
 	if absolute, err := filepath.Abs(path); err == nil {
 		path = absolute
 	}

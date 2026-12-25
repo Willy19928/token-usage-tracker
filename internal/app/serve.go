@@ -41,18 +41,28 @@ func (c CLI) serve(args []string, daemon bool) (err error) {
 			}
 		}()
 	}
-	state, err := openState()
+	paths, err := config.ResolvePaths()
 	if err != nil {
 		return err
 	}
-	defer state.Close()
-	url := dashboardURL(state.cfg.Port)
+	cfg, err := config.Load(paths)
+	if err != nil {
+		return err
+	}
+	// A service that runs has the databases, which are not to be opened, and
+	// perhaps upgraded, beside it.
+	url := dashboardURL(cfg.Port)
 	if _, running := health(url); running {
 		if daemon {
 			return nil
 		}
 		return errors.New(c.tr("serve.already", url))
 	}
+	state, err := openStateIn(paths, cfg)
+	if err != nil {
+		return err
+	}
+	defer state.Close()
 	listener, err := state.server.Listen()
 	if err != nil {
 		return err
@@ -60,12 +70,12 @@ func (c CLI) serve(args []string, daemon bool) (err error) {
 	defer listener.Close()
 	if daemon {
 		if self, selfErr := os.Executable(); selfErr == nil {
-			if syncErr := platform.SyncInstallation(self, state.paths.StateDir, Version); syncErr != nil {
+			if syncErr := platform.SyncInstallation(self, paths.StateDir, Version); syncErr != nil {
 				log.Printf("sync installation: %v", syncErr)
 			}
 		}
 	}
-	removePID, err := platform.WritePID(state.paths.StateDir)
+	removePID, err := platform.WritePID(paths.StateDir)
 	if err != nil {
 		return err
 	}
@@ -73,7 +83,7 @@ func (c CLI) serve(args []string, daemon bool) (err error) {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	updates := newUpdater(state.paths)
+	updates := newUpdater(paths)
 	state.server.Updates = updates
 	if daemon {
 		go updates.RemoveLegacyDownloads()

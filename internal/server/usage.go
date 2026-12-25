@@ -79,8 +79,9 @@ func (s *Server) breakdown(_ http.ResponseWriter, r *http.Request) (any, error) 
 	// The ledgers record neither projects nor titles.
 	if dimension != "project" && dimension != "thread" {
 		for _, p := range sel.ledgers {
-			items = mergeBreakdown(items, p.Breakdown(p.Select(filter, s.location()), dimension))
+			items = append(items, p.Breakdown(p.Select(filter, s.location()), dimension)...)
 		}
+		items = mergeBreakdown(items, func(key string) string { return key })
 	}
 	slices.SortStableFunc(items, func(a, b model.BreakdownItem) int {
 		return cmp.Or(cmp.Compare(b.Usage.Total, a.Usage.Total), cmp.Compare(a.Key, b.Key))
@@ -109,7 +110,9 @@ func (s *Server) filterValues(_ http.ResponseWriter, r *http.Request) (any, erro
 	for _, p := range sel.ledgers {
 		entries := p.Entries()
 		for _, item := range p.Breakdown(entries, "model") {
-			models = append(models, item.Key)
+			if item.Key != model.Unknown {
+				models = append(models, item.Key)
+			}
 		}
 		if len(entries) > 0 {
 			sources = append(sources, p.Label)
@@ -200,14 +203,13 @@ func mergePoints(a, b []model.Point) []model.Point {
 	return out
 }
 
-func mergeBreakdown(a, b []model.BreakdownItem) []model.BreakdownItem {
-	byKey := make(map[string]int, len(a))
-	out := append([]model.BreakdownItem{}, a...)
-	for index, item := range out {
-		byKey[item.Key] = index
-	}
-	for _, item := range b {
-		if index, ok := byKey[item.Key]; ok {
+// mergeBreakdown adds up the items name tells are the same, under the name of
+// the first one.
+func mergeBreakdown(items []model.BreakdownItem, name func(string) string) []model.BreakdownItem {
+	byName := make(map[string]int, len(items))
+	out := make([]model.BreakdownItem, 0, len(items))
+	for _, item := range items {
+		if index, ok := byName[name(item.Key)]; ok {
 			current := &out[index]
 			current.Usage = current.Usage.Add(item.Usage)
 			current.Modes = current.Modes.Plus(item.Modes)
@@ -215,14 +217,15 @@ func mergeBreakdown(a, b []model.BreakdownItem) []model.BreakdownItem {
 			current.Sessions += item.Sessions
 			continue
 		}
-		byKey[item.Key] = len(out)
+		byName[name(item.Key)] = len(out)
 		out = append(out, item)
 	}
 	return out
 }
 
-// mergeNames joins two lists of names in order, each name once, regardless of
-// the case of its letters.
+// mergeNames joins two lists of names, each name once, in an order regardless
+// of the case of their letters. Names that differ only in it stay apart, as the
+// filters compare names exactly.
 func mergeNames(a, b []string) []string {
 	out := append(append([]string{}, a...), b...)
 	slices.SortFunc(out, func(a, b string) int {

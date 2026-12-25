@@ -8,12 +8,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 
 	"tokenusage/internal/fspath"
 )
@@ -32,7 +34,7 @@ func InstallService(executable, stateDir string) (ServiceResult, error) {
 		return ServiceResult{}, fmt.Errorf("服務路徑包含不安全的控制字元")
 	}
 	launcher := launcherPath(stateDir)
-	if err := fspath.WriteFile(launcher, vbsLauncher(executable, stateDir), 0o600); err != nil {
+	if err := fspath.WriteFile(launcher, vbsLauncher(executable, stateDir, unsavedSettings()), 0o600); err != nil {
 		return ServiceResult{}, err
 	}
 	command := `"` + system32("wscript.exe") + `" //B //Nologo "` + launcher + `"`
@@ -48,6 +50,42 @@ func InstallService(executable, stateDir string) (ServiceResult, error) {
 		return result, nil
 	}
 	return result, nil
+}
+
+// unsavedSettings are the settings only the installing shell has. Windows
+// gives a service started at login the ones saved for the user or the computer,
+// which are left to change later.
+func unsavedSettings() []string {
+	saved := map[string]string{}
+	for _, place := range []struct {
+		root registry.Key
+		path string
+	}{
+		{registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Control\Session Manager\Environment`},
+		{registry.CURRENT_USER, `Environment`},
+	} {
+		key, err := registry.OpenKey(place.root, place.path, registry.QUERY_VALUE)
+		if err != nil {
+			continue
+		}
+		for _, name := range serviceSettings {
+			value, kind, err := key.GetStringValue(name)
+			if err != nil {
+				continue
+			}
+			if kind == registry.EXPAND_SZ {
+				if expanded, err := registry.ExpandString(value); err == nil {
+					value = expanded
+				}
+			}
+			saved[name] = value
+		}
+		key.Close()
+	}
+	return slices.DeleteFunc(serviceEnvironment(), func(setting string) bool {
+		name, value, _ := strings.Cut(setting, "=")
+		return saved[name] == value
+	})
 }
 
 // system32 resolves a Windows system tool by absolute path, so a different
@@ -269,5 +307,6 @@ func ServiceExecutable(stateDir string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	return launcherExecutableVBS(data)
+	executable, _, ok := parseVBSLauncher(data)
+	return executable, ok
 }

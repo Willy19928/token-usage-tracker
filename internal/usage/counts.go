@@ -78,13 +78,13 @@ func (f *fileScan) tokenCount(ctx context.Context, payload eventPayload, at stri
 	} else if detailed {
 		return f.countedByRequests(ctx, f.snapshot(info, at, offset))
 	}
-	if err := f.inheritTurnProgress(ctx); err != nil {
-		return err
-	}
 	if opens {
 		if err := f.resumeRestartedCounter(ctx, info); err != nil {
 			return err
 		}
+	}
+	if err := f.inheritTurnProgress(ctx); err != nil {
+		return err
 	}
 	snap := f.snapshot(info, at, offset)
 	switch {
@@ -167,7 +167,8 @@ func (f *fileScan) inheritTurnProgress(ctx context.Context) error {
 
 // resumeRestartedCounter starts the counter of a file from where the session's
 // file before it left one that had restarted, when its first token count
-// repeats exactly that state or adds one request to it.
+// repeats exactly that state or adds one request to it. A new turn that goes on
+// from there makes it the session's counter again, as within one file.
 func (f *fileScan) resumeRestartedCounter(ctx context.Context, info tokenInfo) error {
 	cursor := &f.cursor
 	if cursor.Accounting.Scope != "turn" || !cursor.Cumulative.IsZero() {
@@ -177,9 +178,17 @@ func (f *fileScan) resumeRestartedCounter(ctx context.Context, info tokenInfo) e
 	if err != nil || !ok || left.IsZero() {
 		return err
 	}
-	total := info.Total.usage()
-	if base, request := requestOf(total, info.Last.usage()); total.Equal(left) || request && base.Equal(left) {
-		cursor.Cumulative, cursor.Segment, cursor.LastEventID = left, segment, ""
+	total := info.Total.withMissingSubsets(left)
+	if base, request := requestOf(total, info.Last.usage()); !total.Equal(left) && !(request && base.Equal(left)) {
+		return nil
+	}
+	accounting, err := f.store.SessionAccounting(ctx, cursor.SessionID)
+	if err != nil {
+		return err
+	}
+	cursor.Cumulative, cursor.Segment, cursor.LastEventID = left, segment, ""
+	if accounting.LastTurnID != cursor.TurnID {
+		cursor.Accounting.Scope = "session"
 	}
 	return nil
 }

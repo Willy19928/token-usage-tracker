@@ -140,7 +140,7 @@ func Catalog() []CatalogEntry { return builtInCatalog }
 // builtIn finds the built-in model of a name: its own, its alias, or a dated
 // snapshot of either. A name that merely resembles one is a model of its own.
 func builtIn(name string) (CatalogEntry, bool) {
-	name = strings.ToLower(strings.TrimSpace(name))
+	name = ModelKey(name)
 	for _, entry := range builtInCatalog {
 		if name == entry.Model || (entry.Model != autoReview && (snapshotOf(name, entry.Model) ||
 			(entry.Alias != "" && (name == entry.Alias || snapshotOf(name, entry.Alias))))) {

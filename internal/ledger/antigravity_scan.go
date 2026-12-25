@@ -1,6 +1,7 @@
 package ledger
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -208,7 +209,7 @@ func (s *agSaver) add(ctx context.Context, record AntigravityRecord) error {
 			// The step index was reused, after a rewind or in a new CLI turn:
 			// the saved request is an earlier use, kept with everything it
 			// recorded, and this one takes its key.
-			prior.Superseded = prior.Timestamp
+			prior.Superseded = cmp.Or(prior.Timestamp, "undated")
 			if err := s.merge(ctx, prior); err != nil {
 				return err
 			}

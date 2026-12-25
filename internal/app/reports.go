@@ -34,11 +34,9 @@ func (c CLI) scan(args []string) error {
 		return err
 	}
 	defer state.Close()
+	// What stops one source from being read keeps none of the others back.
 	result, err := state.scanCodex(context.Background(), *rebuild)
-	if err != nil {
-		return err
-	}
-	if err := state.server.ScanLedgers(context.Background()); err != nil {
+	if err := errors.Join(err, state.server.ScanLedgers(context.Background())); err != nil {
 		return err
 	}
 	if *asJSON {

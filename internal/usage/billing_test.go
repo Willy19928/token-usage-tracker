@@ -131,13 +131,13 @@ func forkRollout(t *testing.T, home string, n int64) {
 			accountingTurn("child-turn")+responseN("fork-child", "child-turn", "child-response", n, n))
 }
 
-func forkOrigin(t *testing.T, st *store.Store) string {
+func forkOrigin(t *testing.T, st *store.Store, session string) string {
 	t.Helper()
 	sessions, err := st.SessionRelationships(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return sessions["fork-child"].ForkedFromID
+	return sessions[session].ForkedFromID
 }
 
 // A fork's own session_meta comes before the parent history it replays, where
@@ -155,7 +155,7 @@ func TestForkFirstReadRecordsOriginAndProvider(t *testing.T) {
 		if got := billingTotal(t, st, "api"); got != 7 {
 			t.Fatalf("rebuild=%v: api total = %d, want the relay fork's 7", rebuild, got)
 		}
-		if got := forkOrigin(t, st); got != "fork-parent" {
+		if got := forkOrigin(t, st, "fork-child"); got != "fork-parent" {
 			t.Fatalf("rebuild=%v: fork origin = %q", rebuild, got)
 		}
 	}

@@ -389,6 +389,15 @@ func TestPricingOverrideValidationAndBodyLimit(t *testing.T) {
 	}
 }
 
+// Today is one day, however it is named.
+func TestFilterTodayHasOneDate(t *testing.T) {
+	loc := time.FixedZone("test", 14*3600)
+	filter, err := parseFilter(url.Values{"since": {"today"}}, loc)
+	if err != nil || filter.SinceDate != filter.Since.In(loc).Format(time.DateOnly) || filter.Since.In(loc).Format(time.TimeOnly) != "00:00:00" {
+		t.Fatalf("today = %+v, %v", filter, err)
+	}
+}
+
 func TestParseSince(t *testing.T) {
 	for _, value := range []string{"today", "7d", "2w", "12h", "2026-07-30", "2026-07-30T01:02:03Z"} {
 		if _, err := ParseSince(value, time.Local); err != nil {

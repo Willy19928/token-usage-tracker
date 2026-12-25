@@ -168,3 +168,26 @@ func TestRepeatedClockHoursStayApart(t *testing.T) {
 		t.Fatalf("points = %+v", points)
 	}
 }
+
+// The names of one model are one row of the pricing dialog, always the same
+// one, with what all of them used.
+func TestClaudePricingAddsUpNamesOfOneModel(t *testing.T) {
+	p := openClaudeFixture(t, claudeModelLine("1", "relay/claude-opus-5-5-20261001"), claudeModelLine("2", "relay/claude-opus-5-5"),
+		claudeModelLine("3", "claude-mystery-9-20261001"), claudeModelLine("4", "claude-mystery-9"))
+	var tokens int64
+	for _, e := range p.Entries() {
+		tokens += e.Usage.Total
+	}
+	for range 20 {
+		info, err := p.Pricing(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(info.AutoMapped) != 1 || info.AutoMapped[0].Model != "relay/claude-opus-5-5" || info.AutoMapped[0].Requests != 2 || info.AutoMapped[0].Tokens != tokens/2 {
+			t.Fatalf("mapped = %+v", info.AutoMapped)
+		}
+		if len(info.Unpriced) != 1 || info.Unpriced[0].Model != "claude-mystery-9" || info.Unpriced[0].Requests != 2 || info.Unpriced[0].Tokens != tokens/2 {
+			t.Fatalf("unpriced = %+v", info.Unpriced)
+		}
+	}
+}

@@ -520,3 +520,28 @@ func TestAntigravityWorkerStepLabelIsTheSameEitherWay(t *testing.T) {
 		t.Fatalf("with transcript %v, alone %v, want %v", with, alone, want)
 	}
 }
+
+// A saved use without a time is kept when its step is used again.
+func TestAntigravityKeepsAnUndatedEarlierUse(t *testing.T) {
+	home := t.TempDir()
+	db := filepath.Join(home, "antigravity-cli", "conversations", "conv-1.db")
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	p := openAntigravityHome(t, home)
+	step, first := int64(1), "resp-1"
+	record := AntigravityRecord{Session: hashText("conv-1"), StepIndex: &step, ResponseID: &first, Model: "gemini-4-neon", Precision: "recorded", Totals: newTotals(100, 0, 0, 10, 0)}
+	payload, err := marshalJS(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.ledger.db.Exec(`INSERT INTO records(id,payload) VALUES(?,?)`, record.key(), payload); err != nil {
+		t.Fatal(err)
+	}
+	writeAntigravityDB(t, db, agTestStep{idx: 1, at: at, model: "gemini-4-neon", genUsage: agTestUsageID(200, 0, 0, 20, "resp-2")})
+	agScanOnce(t, p, home)
+	if latest, ok := agSavedRecord(t, p, record.key()); !ok || latest.responseID() != "resp-2" {
+		t.Fatalf("latest use = %+v (found %v)", latest, ok)
+	}
+	if earlier, ok := agSavedRecord(t, p, record.key()+"@undated"); !ok || earlier.responseID() != "resp-1" || earlier.Totals != record.Totals {
+		t.Fatalf("earlier use = %+v (found %v)", earlier, ok)
+	}
+}

@@ -7,8 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"tokenusage/internal/ledger"
+	"tokenusage/internal/model"
 	"tokenusage/internal/store"
 	"tokenusage/internal/usage"
 )
@@ -94,5 +96,28 @@ func TestRevisionReadsTheSnapshot(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Names that differ only in case have one price, and one row with what all of
+// them used.
+func TestCodexPricingAddsUpNamesOfOneModel(t *testing.T) {
+	ctx := context.Background()
+	srv, _ := ledgerTestServer(t)
+	for id, name := range map[string]string{"1": "relay/gpt-5.4", "2": "Relay/GPT-5.4", "3": "mystery", "4": "Mystery"} {
+		if _, err := srv.Store.InsertEvent(ctx, model.UsageEvent{ID: id, SessionID: "s", Model: name, Timestamp: time.Now(),
+			Usage: model.TokenUsage{Input: 100, Total: 100}, Provenance: model.ProvenanceSessionJSONL, Confidence: model.ConfidenceExact}, "fixture"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := srv.codexPricing(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.AutoMapped) != 1 || got.AutoMapped[0].Model != "Relay/GPT-5.4" || got.AutoMapped[0].Requests != 2 || got.AutoMapped[0].Tokens != 200 {
+		t.Errorf("mapped = %+v", got.AutoMapped)
+	}
+	if len(got.UnpricedModels) != 1 || got.UnpricedModels[0].Key != "Mystery" || got.UnpricedModels[0].Events != 2 || got.UnpricedModels[0].Usage.Total != 200 {
+		t.Errorf("unpriced = %+v", got.UnpricedModels)
 	}
 }

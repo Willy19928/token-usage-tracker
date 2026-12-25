@@ -153,6 +153,9 @@ func (s *Store) MoveCursor(ctx context.Context, from, to string) error {
 	if _, err := s.writer().ExecContext(ctx, `UPDATE usage_events SET origin_path=? WHERE origin_path=?`, to, from); err != nil {
 		return err
 	}
+	if _, err := s.writer().ExecContext(ctx, `UPDATE sessions SET rollout_path=? WHERE rollout_path=?`, to, from); err != nil {
+		return err
+	}
 	for _, backfill := range backfills {
 		if _, err := s.writer().ExecContext(ctx, `UPDATE OR REPLACE `+backfill.table+` SET path=? WHERE path=?`, to, from); err != nil {
 			return err

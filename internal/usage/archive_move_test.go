@@ -133,6 +133,9 @@ func TestArchivedRolloutsKeepTheirPosition(t *testing.T) {
 				if _, found, err := st.GetCursor(context.Background(), path); err != nil || found {
 					t.Fatalf("cursor left at the old path %s: %v %v", path, found, err)
 				}
+				if n := countRows(t, st, `sessions WHERE rollout_path='`+path+`'`); n != 0 {
+					t.Fatalf("%d sessions left at the old path %s", n, path)
+				}
 				if cursor, found, err := st.GetCursor(context.Background(), moved[index]); err != nil || !found || cursor.Offset != cursor.Size {
 					t.Fatalf("cursor at the new path %s: %+v %v %v", moved[index], cursor, found, err)
 				}

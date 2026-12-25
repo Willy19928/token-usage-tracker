@@ -46,7 +46,10 @@ type fileScan struct {
 	// Older versions saved it as a non-fork before the owner's session_meta
 	// was complete, so the file is inspected again like a new one.
 	exists, unread bool
-	inspected      *rolloutInspection
+	// refused is set when the file, as it is now, was found not to hold what
+	// was counted of it.
+	refused   bool
+	inspected *rolloutInspection
 
 	turnBaselines    map[string]bool // turns whose recorded usage the cursor is past
 	pointsReady      map[string]bool // sessions whose earlier points are recorded
@@ -72,14 +75,28 @@ func (s *Scanner) scanFile(ctx context.Context, home scannedHome, path string, m
 		if f.info, err = StatRollout(path); err != nil {
 			return err
 		}
+		f.refused = s.refused[path] == versionOf(f.info)
 		return f.scan(ctx)
 	})
+	if _, asked := isRebuildRequired(err); asked {
+		if s.refused == nil {
+			s.refused = map[string]fileVersion{}
+		}
+		s.refused[path] = versionOf(f.info)
+	}
 	if err != nil {
 		return fileScanResult{}, err
 	}
 	// Kept only once the transaction that looked for the files commits.
 	s.pointsUnreadable = f.pointsUnreadable
 	return f.result, nil
+}
+
+// fileVersion tells one state of a file from the next.
+type fileVersion struct{ size, modified int64 }
+
+func versionOf(info fs.FileInfo) fileVersion {
+	return fileVersion{info.Size(), info.ModTime().UnixNano()}
 }
 
 func (f *fileScan) scan(ctx context.Context) (err error) {
@@ -93,10 +110,11 @@ func (f *fileScan) scan(ctx context.Context) (err error) {
 	}
 	f.unread = f.exists && f.cursor.Offset == 0 && f.cursor.ReplayOffset == 0
 	if f.exists {
-		if err := f.backfill(ctx); err != nil {
+		done, err := f.checkRead(ctx)
+		if err != nil {
 			return err
 		}
-		if done, err := f.checkRead(ctx); err != nil || done {
+		if err := f.backfill(ctx); err != nil || done {
 			return err
 		}
 	}

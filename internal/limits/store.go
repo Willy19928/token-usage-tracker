@@ -133,3 +133,22 @@ func (s *Store) putCursor(ctx context.Context, path string, c fileCursor) error 
 		path, c.offset, c.size, c.modified, c.boundary, c.flat, c.counter.Input, c.counter.Output, c.counter.told)
 	return err
 }
+
+// dropCursors forgets where the files that gone names were read up to.
+func (s *Store) dropCursors(ctx context.Context, gone func(path string) bool) error {
+	return sqlitedb.Tx(ctx, s.db, func(tx *sql.Tx) error {
+		paths, err := sqlitedb.Column[string](ctx, tx, `SELECT path FROM file_cursors`)
+		if err != nil {
+			return err
+		}
+		for _, path := range paths {
+			if !gone(path) {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM file_cursors WHERE path=?`, path); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}

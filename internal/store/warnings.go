@@ -9,9 +9,25 @@ import (
 	"tokenusage/internal/sqlitedb"
 )
 
-// AddWarning notes a problem with a path, again if it was noted before.
+// AddWarning notes a problem with a path, again if it was noted before. The
+// pages show that there is one, not how often it was met.
 func (s *Store) AddWarning(ctx context.Context, kind, path, detail string) error {
-	_, err := putWarning(ctx, s.writer(), kind, path, detail, "")
+	return s.write(ctx, func(db sqlitedb.Querier) error {
+		noted, err := sqlitedb.Exists(ctx, db, `SELECT 1 FROM warnings WHERE kind=? AND path=? AND detail=?`, kind, path, detail)
+		if err != nil {
+			return err
+		}
+		if _, err := putWarning(ctx, db, kind, path, detail, ""); err != nil || noted {
+			return err
+		}
+		return moveRevision(ctx, db)
+	})
+}
+
+// moveRevision tells the pages that what they show changed, for what
+// revisionTriggers do not cover.
+func moveRevision(ctx context.Context, db sqlitedb.Querier) error {
+	_, err := db.ExecContext(ctx, `UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='data_revision'`)
 	return err
 }
 
@@ -46,9 +62,17 @@ func (s *Store) Warnings(ctx context.Context, limit int) ([]model.Warning, error
 // read once a later scan has read it. It never clears parser, timestamp, or
 // malformed-record warnings that may still describe an accounting gap.
 func (s *Store) ClearResolvedFileWarnings(ctx context.Context, path string) error {
-	_, err := s.writer().ExecContext(ctx, `DELETE FROM warnings
-		WHERE path=? AND kind IN ('rollout_rewritten','rollout_truncated','rollout_scan','rollout_stat')`, path)
-	return err
+	return s.write(ctx, func(db sqlitedb.Querier) error {
+		deleted, err := db.ExecContext(ctx, `DELETE FROM warnings
+			WHERE path=? AND kind IN ('rollout_rewritten','rollout_truncated','rollout_scan','rollout_stat')`, path)
+		if err != nil {
+			return err
+		}
+		if cleared, err := deleted.RowsAffected(); err != nil || cleared == 0 {
+			return err
+		}
+		return moveRevision(ctx, db)
+	})
 }
 
 // UpdateScanState reconciles discovery warnings only after a successful scan.
@@ -75,7 +99,7 @@ func (s *Store) UpdateScanState(ctx context.Context, home, stateDB string, files
 			changed += count
 		}
 		if changed > 0 {
-			if _, err := db.ExecContext(ctx, `UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='data_revision'`); err != nil {
+			if err := moveRevision(ctx, db); err != nil {
 				return err
 			}
 		}

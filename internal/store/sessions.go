@@ -55,6 +55,38 @@ func (s *Store) UpsertSession(ctx context.Context, in model.SessionInfo) error {
 	return s.PutRelationship(ctx, in.SessionID, in.ParentSessionID, in.ForkedFromID)
 }
 
+// sessionOrigins are what the rollouts themselves tell of their sessions, by
+// the one written last for each.
+const sessionOrigins = `SELECT session_id,source,project_path,model,agent_type FROM (
+	SELECT *,ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY modified_nanos DESC,path DESC) AS place
+	FROM file_cursors WHERE session_id<>'' AND offset>0) WHERE place=1`
+
+// SettleSessionOrigins gives every session what its rollouts tell of it, which
+// earlier versions let Codex's state database replace, and returns that by
+// session.
+func (s *Store) SettleSessionOrigins(ctx context.Context) (map[string]model.SessionInfo, error) {
+	out := map[string]model.SessionInfo{}
+	err := s.write(ctx, func(db sqlitedb.Querier) error {
+		var changed []string
+		for _, column := range []string{"source", "project_path", "model", "agent_type"} {
+			changed = append(changed, `o.`+column+`<>'' AND o.`+column+`<>sessions.`+column)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE sessions SET source=COALESCE(NULLIF(o.source,''),sessions.source),
+			project_path=COALESCE(NULLIF(o.project_path,''),sessions.project_path),
+			model=COALESCE(NULLIF(o.model,''),sessions.model),agent_type=COALESCE(NULLIF(o.agent_type,''),sessions.agent_type)
+			FROM (`+sessionOrigins+`) AS o WHERE o.session_id=sessions.session_id AND (`+strings.Join(changed, " OR ")+`)`); err != nil {
+			return err
+		}
+		return sqlitedb.Each(ctx, db, func(rows *sql.Rows) error {
+			var o model.SessionInfo
+			err := rows.Scan(&o.SessionID, &o.Source, &o.ProjectPath, &o.Model, &o.AgentType)
+			out[o.SessionID] = o
+			return err
+		}, sessionOrigins)
+	})
+	return out, err
+}
+
 // Session returns a recorded session, sql.ErrNoRows when there is none.
 func (s *Store) Session(ctx context.Context, id string) (model.SessionInfo, error) {
 	var out model.SessionInfo

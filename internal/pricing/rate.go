@@ -1,6 +1,7 @@
 package pricing
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -19,11 +20,15 @@ func (r Rate) free() bool {
 	return r.Input == 0 && r.Cached == 0 && r.Output == 0 && r.CacheWrite != nil && *r.CacheWrite == 0
 }
 
+// ModelKey is what tells the models of prices apart: neither the case of a
+// name nor the space around it does.
+func ModelKey(name string) string { return strings.ToLower(strings.TrimSpace(name)) }
+
 // Resolve finds the rate of a model name: the user's override, then the
 // built-in model of that name, then the one it maps to automatically. The
 // overrides are normalized, as the configuration keeps them.
 func Resolve(name string, overrides map[string]Override) (Rate, bool) {
-	name = strings.ToLower(strings.TrimSpace(name))
+	name = ModelKey(name)
 	if override, ok := overrides[name]; ok {
 		switch {
 		case override.Unpriced:
@@ -84,6 +89,9 @@ func parseUSDPerMillion(value string) (int64, error) {
 		return 0, fmt.Errorf("必須是非負十進位字串")
 	}
 	whole, err := strconv.ParseInt(parts[0], 10, 64)
+	if errors.Is(err, strconv.ErrSyntax) {
+		return 0, fmt.Errorf("必須是非負十進位字串")
+	}
 	if err != nil || whole > 1_000_000 {
 		return 0, fmt.Errorf("數值超出範圍")
 	}

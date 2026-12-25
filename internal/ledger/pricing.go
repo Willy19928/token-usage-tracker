@@ -1,9 +1,11 @@
 package ledger
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -117,28 +119,32 @@ func (p *Provider) Pricing(ctx context.Context) (PricingInfo, error) {
 		Provider: p.Name, Label: p.Label, Currency: "USD", Overrides: overrides,
 		Separate1h: p.separate1h, Catalog: p.rules.catalog(p.separate1h), Notes: p.notes,
 	}
+	// The names of one model add up under the first of them by the alphabet.
+	rules := p.rules
 	groups := map[[2]string]*UnpricedModel{}
-	type usageCount struct{ requests, tokens int64 }
-	byModel := map[string]*usageCount{}
+	models := map[string]*pricing.AutoMapping{}
 	for _, e := range p.Entries() {
-		count := byModel[e.Model]
-		if count == nil {
-			count = &usageCount{}
-			byModel[e.Model] = count
+		name := rules.canonical(e.Model)
+		row := models[name]
+		if row == nil {
+			row = &pricing.AutoMapping{Model: e.Model}
+			models[name] = row
 		}
-		count.requests++
-		count.tokens += e.Usage.Total
+		row.Model = min(row.Model, e.Model)
+		row.Requests++
+		row.Tokens += e.Usage.Total
 		if e.Price.Priced {
 			info.PricedTokens += e.Usage.Total
 			continue
 		}
 		info.UnpricedTotal += e.Usage.Total
-		key := [2]string{e.Model, e.Price.ReasonKind}
+		key := [2]string{name, e.Price.ReasonKind}
 		group := groups[key]
 		if group == nil {
 			group = &UnpricedModel{Model: e.Model, ReasonKind: e.Price.ReasonKind, Reason: e.Price.Reason}
 			groups[key] = group
 		}
+		group.Model = min(group.Model, e.Model)
 		group.Requests++
 		group.Tokens += e.Usage.Total
 	}
@@ -146,40 +152,28 @@ func (p *Provider) Pricing(ctx context.Context) (PricingInfo, error) {
 	for _, group := range groups {
 		info.Unpriced = append(info.Unpriced, *group)
 	}
-	sort.Slice(info.Unpriced, func(i, j int) bool { return info.Unpriced[i].Tokens > info.Unpriced[j].Tokens })
-	rules := p.rules
-	info.AutoMapped = []pricing.AutoMapping{}
-	seen := map[string]bool{}
-	add := func(name string, count *usageCount) {
-		key := rules.canonical(name)
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		target, ok := rules.auto(name)
-		if !ok {
-			return
-		}
-		_, how := rules.resolve(info.Overrides, name)
-		row := pricing.AutoMapping{Model: name, Target: target, Overridden: how != mapAuto}
-		if count != nil {
-			row.Requests, row.Tokens = count.requests, count.tokens
-		}
-		info.AutoMapped = append(info.AutoMapped, row)
-	}
-	for name, count := range byModel {
-		add(name, count)
-	}
+	slices.SortFunc(info.Unpriced, func(a, b UnpricedModel) int {
+		return cmp.Or(cmp.Compare(b.Tokens, a.Tokens), cmp.Compare(a.Model, b.Model), cmp.Compare(a.ReasonKind, b.ReasonKind))
+	})
 	// Saved rows for models with no usage yet can still restore their
 	// automatic mapping.
 	for _, row := range info.Overrides {
-		add(row.Model, nil)
-	}
-	sort.SliceStable(info.AutoMapped, func(i, j int) bool {
-		if info.AutoMapped[i].Tokens != info.AutoMapped[j].Tokens {
-			return info.AutoMapped[i].Tokens > info.AutoMapped[j].Tokens
+		if name := rules.canonical(row.Model); models[name] == nil {
+			models[name] = &pricing.AutoMapping{Model: row.Model}
 		}
-		return info.AutoMapped[i].Model < info.AutoMapped[j].Model
+	}
+	info.AutoMapped = []pricing.AutoMapping{}
+	for _, row := range models {
+		target, ok := rules.auto(row.Model)
+		if !ok {
+			continue
+		}
+		_, how := rules.resolve(info.Overrides, row.Model)
+		row.Target, row.Overridden = target, how != mapAuto
+		info.AutoMapped = append(info.AutoMapped, *row)
+	}
+	slices.SortFunc(info.AutoMapped, func(a, b pricing.AutoMapping) int {
+		return cmp.Or(cmp.Compare(b.Tokens, a.Tokens), cmp.Compare(a.Model, b.Model))
 	})
 	return info, nil
 }

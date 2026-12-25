@@ -30,7 +30,7 @@ type runtimeState struct {
 	opened []io.Closer
 }
 
-func openState() (state *runtimeState, err error) {
+func openState() (*runtimeState, error) {
 	paths, err := config.ResolvePaths()
 	if err != nil {
 		return nil, err
@@ -39,6 +39,11 @@ func openState() (state *runtimeState, err error) {
 	if err != nil {
 		return nil, err
 	}
+	return openStateIn(paths, cfg)
+}
+
+// openStateIn is openState for a configuration already read.
+func openStateIn(paths config.Paths, cfg config.Config) (state *runtimeState, err error) {
 	s := &runtimeState{paths: paths, cfg: cfg}
 	defer func() {
 		if err != nil {

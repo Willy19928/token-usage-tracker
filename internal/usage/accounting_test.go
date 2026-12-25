@@ -63,6 +63,32 @@ func dbPath(t *testing.T, st *store.Store) string {
 	return path.(string)
 }
 
+// execLedger changes a test's ledger directly.
+func execLedger(t *testing.T, st *store.Store, query string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath(t, st))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(query); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func countRows(t *testing.T, st *store.Store, table string) (n int) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath(t, st))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
 // listEvents returns the ledger's events, newest first.
 func listEvents(t *testing.T, st *store.Store) (events []model.UsageEvent) {
 	t.Helper()

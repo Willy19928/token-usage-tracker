@@ -9,9 +9,9 @@ import (
 	"time"
 )
 
-// startNamed runs a copy of sleep named token-usage and records it as the
-// service of stateDir.
-func startNamed(t *testing.T, stateDir string) (executable string, done chan struct{}) {
+// startNamed runs a copy of sleep under name and records it as the service of
+// stateDir.
+func startNamed(t *testing.T, stateDir, name string) (executable string, done chan struct{}) {
 	t.Helper()
 	sleep, err := exec.LookPath("sleep")
 	if err != nil {
@@ -21,7 +21,7 @@ func startNamed(t *testing.T, stateDir string) (executable string, done chan str
 	if err != nil {
 		t.Fatal(err)
 	}
-	executable = filepath.Join(t.TempDir(), "token-usage")
+	executable = filepath.Join(t.TempDir(), name)
 	if err := os.WriteFile(executable, data, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func ended(t *testing.T, done chan struct{}) {
 
 func TestStopForUpdateThroughASymlink(t *testing.T) {
 	state := t.TempDir()
-	executable, done := startNamed(t, state)
+	executable, done := startNamed(t, state, "token-usage")
 	link := filepath.Join(t.TempDir(), "token-usage")
 	if err := os.Symlink(executable, link); err != nil {
 		t.Fatal(err)
@@ -63,9 +63,31 @@ func TestStopForUpdateThroughASymlink(t *testing.T) {
 	ended(t, done)
 }
 
+// The installed program may have any name; what runs under another one, which
+// took over the recorded PID, is left alone.
+func TestUninstallStopsAServiceOfAnyName(t *testing.T) {
+	state, others := t.TempDir(), t.TempDir()
+	executable, done := startNamed(t, state, "my-usage")
+	_, other := startNamed(t, others, "my-usage")
+	t.Setenv("PATH", "") // no systemctl: the test has no part in real services
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := UninstallService(executable, state); err != nil {
+		t.Fatal(err)
+	}
+	ended(t, done)
+	if err := UninstallService(executable, others); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-other:
+		t.Fatal("stopped another program")
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
 func TestStopFindsAServiceWhoseFileWasReplaced(t *testing.T) {
 	state := t.TempDir()
-	executable, done := startNamed(t, state)
+	executable, done := startNamed(t, state, "token-usage")
 	if err := os.Remove(executable); err != nil {
 		t.Fatal(err)
 	}

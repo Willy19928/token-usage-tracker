@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 
-	"tokenusage/internal/model"
 	"tokenusage/internal/store"
 )
 
@@ -126,23 +125,23 @@ func (f *fileScan) checkRead(ctx context.Context) (done bool, err error) {
 	cursor, size := &f.cursor, f.info.Size()
 	// A compressed copy carries its own modification time but the same
 	// content, so only size and the prefix hash identify it.
-	sameTime := isCompressedRollout(f.info) || cursor.ModifiedNanos == f.info.ModTime().UnixNano()
+	sameTime := IsCompressedRollout(f.info) || cursor.ModifiedNanos == f.info.ModTime().UnixNano()
 	switch {
 	case cursor.Offset >= size && cursor.Size == size && sameTime:
 		return true, f.saveUnchanged(ctx)
 	case cursor.Offset > size || cursor.Size > size:
-		return false, &RebuildRequiredError{Kind: "rollout_truncated", Path: f.path,
-			Detail: fmt.Sprintf("檔案從 %d 縮短到 %d", cursor.Size, size)}
+		return false, f.accept(ctx, "rollout_truncated", fmt.Sprintf("檔案從 %d 縮短到 %d", cursor.Size, size), f.reanchor)
 	case cursor.Size == size && cursor.ModifiedNanos != 0 && !sameTime && !f.unread:
 		// Backup, sync and security tools sometimes rewrite only the
 		// timestamp. Accept that when the content still yields the exact
 		// counters already recorded; anything else stays a rebuild decision.
 		// An unread file has counted nothing yet and is inspected again
 		// from the start, so a new time alone needs no decision.
+		holds := []proof{f.countersUnchanged, f.reanchor}
 		if cursor.PrefixHash == "" {
-			return false, f.rewritten("檔案大小未變但修改時間變化")
+			holds = holds[1:]
 		}
-		if err := f.acceptRewrite(ctx, "檔案大小未變但修改時間變化"); err != nil || cursor.Offset < size {
+		if err := f.accept(ctx, "rollout_rewritten", "檔案大小未變但修改時間變化", holds...); err != nil || cursor.Offset < size {
 			return false, err
 		}
 		return true, f.saveCursor(ctx)
@@ -152,7 +151,7 @@ func (f *fileScan) checkRead(ctx context.Context) (done bool, err error) {
 		return false, err
 	}
 	if cursor.PrefixHash != "" && prefix != cursor.PrefixHash {
-		return false, f.acceptRewrite(ctx, "檔案已在原有掃描範圍內重寫")
+		return false, f.accept(ctx, "rollout_rewritten", "檔案已在原有掃描範圍內重寫", f.countersUnchanged, f.reanchor)
 	}
 	// A file cut short and then written past its old size passes the size
 	// and prefix checks, yet its old offset can fall inside a new line.
@@ -162,27 +161,33 @@ func (f *fileScan) checkRead(ctx context.Context) (done bool, err error) {
 			return false, err
 		}
 		if !intact {
-			return false, f.rewritten(fmt.Sprintf("已掃描位置 %d 之前的內容已變更（可能是檔案截斷後又寫入）", cursor.Offset))
+			return false, f.accept(ctx, "rollout_rewritten",
+				fmt.Sprintf("已掃描位置 %d 之前的內容已變更（可能是檔案截斷後又寫入）", cursor.Offset), f.reanchor)
 		}
 	}
 	return false, nil
 }
 
-func (f *fileScan) rewritten(detail string) error {
-	return &RebuildRequiredError{Kind: "rollout_rewritten", Path: f.path, Detail: detail}
-}
+// proof reports whether a file whose read part changed still agrees with what
+// was counted of it.
+type proof func(context.Context) (bool, error)
 
-// acceptRewrite anchors the cursor in a file whose read part changed but still
-// yields what was counted, and asks for a rebuild for any other.
-func (f *fileScan) acceptRewrite(ctx context.Context, detail string) error {
-	same, err := f.countersUnchanged(ctx)
-	if err != nil {
-		return err
+// accept anchors the cursor in a file whose read part changed when one of the
+// proofs holds, and asks for a rebuild for any other. A file refused once is
+// not read again as it is.
+func (f *fileScan) accept(ctx context.Context, kind, detail string, proofs ...proof) error {
+	refused := &RebuildRequiredError{Kind: kind, Path: f.path, Detail: detail}
+	if f.refused {
+		return refused
 	}
-	if !same {
-		return f.rewritten(detail)
+	for _, holds := range proofs {
+		if same, err := holds(ctx); err != nil {
+			return err
+		} else if same {
+			return f.anchor()
+		}
 	}
-	return f.anchor()
+	return refused
 }
 
 // saveUnchanged keeps the cursor of a file that nothing was added to.
@@ -228,53 +233,30 @@ func (f *fileScan) countersUnchanged(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	defer records.Close()
-	var last model.TokenUsage
+	var state store.FileCursor
 	for records.Next() {
+		env, ok := records.envelope()
 		if records.TooLarge {
 			// A record too large to read cannot be compared.
 			return false, nil
 		}
-		env, ok := records.envelope()
 		if !ok {
 			continue
 		}
-		var request *responseUsageRecord
-		switch env.Type {
-		case "session_meta":
-			var meta sessionMetaPayload
-			if records.Start == 0 && cursor.SessionID != "" && json.Unmarshal(env.Payload, &meta) == nil &&
-				meta.thread() != "" && meta.thread() != cursor.SessionID {
-				return false, nil
-			}
-		case "token_usage_record":
-			var record responseUsageRecord
-			if json.Unmarshal(env.Payload, &record) == nil {
-				request = &record
-			}
-		case "compacted":
-			// A compaction carries the request record it was written with.
-			var payload compactedPayload
-			if json.Unmarshal(env.Payload, &payload) == nil {
-				request = payload.Record
-			}
-		case "event_msg":
-			var event eventPayload
-			var info tokenInfo
-			if json.Unmarshal(env.Payload, &event) == nil && event.Type == "token_count" &&
-				!isNull(event.Info) && json.Unmarshal(event.Info, &info) == nil &&
-				info.Total.Total != nil && !info.Total.usage().IsZero() {
-				last = info.Total.withMissingSubsets(last)
-			}
+		var meta sessionMetaPayload
+		if env.Type == "session_meta" && records.Start == 0 && cursor.SessionID != "" && json.Unmarshal(env.Payload, &meta) == nil &&
+			meta.thread() != "" && meta.thread() != cursor.SessionID {
+			return false, nil
 		}
-		if request != nil {
-			if same, err := f.responseUnchanged(ctx, request); err != nil || !same {
-				return false, err
-			}
+		follow(&state, env, cursor.SessionID)
+		if same, err := f.responseUnchanged(ctx, env.request()); err != nil || !same {
+			return false, err
 		}
 	}
 	if records.Err != nil {
 		return false, records.Err
 	}
+	last := state.Cumulative
 	// The recorded offset must still end a line of the rewritten file.
 	if records.Offset != cursor.Offset {
 		return false, nil
@@ -290,11 +272,121 @@ func (f *fileScan) countersUnchanged(ctx context.Context) (bool, error) {
 	return last.Equal(cursor.Cumulative), nil
 }
 
+// reanchor moves the cursor to where a rollout whose earlier part was cut away
+// holds what was counted last, so that what follows there is read on from it.
+// The records left must open with the same thread's metadata and name every
+// request as the ledger does, up to the token count of the cursor's turn that
+// leaves exactly its counter or, in a file that has none, the thread's request
+// recorded last. What was cut away stays counted.
+func (f *fileScan) reanchor(ctx context.Context) (bool, error) {
+	cursor := f.cursor
+	if cursor.SessionID == "" || cursor.InheritedBaseline {
+		// The counter is not known to be this file's own.
+		return false, nil
+	}
+	counted, final := cursor.Accounting.LastTurnID, ""
+	if counted == "" {
+		var err error
+		if final, err = f.store.LastResponse(ctx, cursor.SessionID); err != nil {
+			return false, err
+		}
+	}
+	in, err := f.inspect(ctx)
+	if err != nil || in.OwnerID != cursor.SessionID {
+		return false, err
+	}
+	records, err := OpenRecords(ctx, f.path, 0, -1)
+	if err != nil {
+		return false, err
+	}
+	defer records.Close()
+	state := store.FileCursor{Rewrite: store.RolloutRewrite{MetaAt: in.MetaAt}}
+	for records.Next() {
+		env, ok := records.envelope()
+		if records.TooLarge {
+			return false, nil
+		}
+		if !ok {
+			continue
+		}
+		counts := follow(&state, env, cursor.SessionID)
+		request := env.request()
+		if same, err := f.responseUnchanged(ctx, request); err != nil || !same {
+			return false, err
+		}
+		if counts || env.Type == "token_usage_record" {
+			settleTimes(&state, env.Timestamp)
+		}
+		if state.Rewrite.Flat {
+			// Its records no longer tell their own times.
+			return false, nil
+		}
+		if final != "" && request != nil && request.ThreadID == cursor.SessionID && request.ResponseID == final ||
+			counts && state.Cumulative.Equal(cursor.Cumulative) && state.Accounting.LastTurnID == counted {
+			f.cursor.Offset, f.cursor.ForkedFromID, f.cursor.ReplayOffset = records.Offset, in.ForkedFromID, in.persistedReplayOffset()
+			f.cursor.TurnID, f.cursor.ContextTurn = state.TurnID, state.ContextTurn
+			f.cursor.Model = firstNonEmpty(state.Model, cursor.Model)
+			f.cursor.ServiceTier, f.cursor.SettingsModel = state.ServiceTier, state.SettingsModel
+			return true, nil
+		}
+	}
+	return false, records.Err
+}
+
+// follow moves the state of a file through a record as the live scan does: its
+// turn, models, tier and counter. It reports a token count that counts.
+func follow(state *store.FileCursor, env envelope, thread string) (counts bool) {
+	switch env.Type {
+	case "turn_context":
+		var p turnContextPayload
+		if json.Unmarshal(env.Payload, &p) == nil {
+			enterContext(state, p)
+		}
+	case "token_usage_record":
+		// A request record moves the file to the turn it names.
+		if r := env.request(); r != nil && r.ThreadID == thread {
+			enterTurn(state, r.TurnID)
+		}
+	case "event_msg":
+		var p eventPayload
+		if json.Unmarshal(env.Payload, &p) != nil {
+			return false
+		}
+		switch p.Type {
+		case "task_started":
+			enterTurn(state, p.TurnID)
+		case "thread_settings_applied":
+			if p.appliesTo(thread) {
+				applySettings(state, p.ThreadSettings)
+			}
+		case "token_count":
+			info, counts, err := countedInfo(p.Info)
+			if err != nil || !counts {
+				return false
+			}
+			enterTurn(state, p.TurnID)
+			followCount(state, info)
+			return true
+		}
+	}
+	return false
+}
+
+// followCount moves the counter of a file's state to a token count.
+func followCount(state *store.FileCursor, info tokenInfo) {
+	if resentSnapshot(state, info) {
+		return
+	}
+	state.Accounting.OneRequest = info.oneRequest()
+	selectCounterScope(state, info)
+	state.Cumulative = info.Total.withMissingSubsets(state.Cumulative)
+}
+
 // responseUnchanged reports whether a request record of the file's owner
 // still names what the ledger recorded for that request. A record the scan
 // refused left nothing recorded to compare.
 func (f *fileScan) responseUnchanged(ctx context.Context, record *responseUsageRecord) (bool, error) {
-	if record.ThreadID == "" || record.ThreadID != f.cursor.SessionID || record.ResponseID == "" {
+	if record == nil || record.ThreadID == "" || record.ThreadID != f.cursor.SessionID || record.ResponseID == "" {
 		return true, nil
 	}
 	recorded, same, err := f.store.ResponseMatches(ctx, record.ThreadID, record.TurnID, record.ResponseID,

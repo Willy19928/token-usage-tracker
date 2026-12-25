@@ -6,7 +6,6 @@ import (
 	"maps"
 	"net/http"
 	"slices"
-	"strings"
 
 	"tokenusage/internal/ledger"
 	"tokenusage/internal/model"
@@ -111,8 +110,8 @@ func (s *Server) codexPricing(ctx context.Context, overrides map[string]pricing.
 		return out, err
 	}
 	seen := map[string]bool{}
-	for _, item := range items {
-		key := strings.ToLower(strings.TrimSpace(item.Key))
+	for _, item := range mergeBreakdown(items, pricing.ModelKey) {
+		key := pricing.ModelKey(item.Key)
 		seen[key] = true
 		if target, ok := pricing.AutoTarget(key); ok {
 			_, overridden := overrides[key]

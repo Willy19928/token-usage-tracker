@@ -47,7 +47,7 @@ function renderLedgerPricing(payload) {
     const card = document.createElement("article");
     card.className = "override-card unpriced-card";
     card.innerHTML = `<div class="override-card-head"><div><strong>${escapeHTML(item.model || t("pricing.unknownName"))}</strong><small>${escapeHTML(t("pricing.unpricedRequests", { requests: i18n.formatNumber(item.requests), tokens: fullToken(item.tokens) }))}</small></div>${item.model && item.reason_kind === "unverified_rate" ? `<button class="text-button copper pressable" type="button">${escapeHTML(t("pricing.setRate"))}</button>` : ""}</div><p class="override-hint">${escapeHTML(reasonText(item.reason_kind, item.reason))}</p>`;
-    $("button", card)?.addEventListener("click", () => appendLedgerOverrideCard({ model: item.model }));
+    $("button", card)?.addEventListener("click", () => { appendLedgerOverrideCard({ model: item.model }); renderAutoMap(); });
     list.appendChild(card);
   }
   for (const row of payload.overrides || []) appendLedgerOverrideCard(row);
@@ -107,10 +107,10 @@ function appendLedgerOverrideCard(row) {
   $("[data-rate-mode]", card).addEventListener("change", updateMode);
   modelInput.addEventListener("input", () => { updateRemove(); renderAutoMap(); });
   removeButton.addEventListener("click", () => {
-    const key = modelInput.value.trim().toLowerCase();
+    const key = modelKey(modelInput.value);
     if (autoTargetOf(key)) {
       for (const other of $$("[data-ledger-override]", list)) {
-        if ($("[data-field=model]", other).value.trim().toLowerCase() === key) other.remove();
+        if (modelKey($("[data-field=model]", other).value) === key) other.remove();
       }
     } else {
       card.remove();
@@ -161,7 +161,7 @@ function renderPricing(payload) {
   renderCatalog(payload.catalog || []);
   const overrides = payload.overrides || {};
   // Overrides are saved under the model's name in lower case.
-  const observed = new Map(unpriced.map((item) => [item.key.toLowerCase(), usageTotal(item.usage)]));
+  const observed = new Map(unpriced.map((item) => [modelKey(item.key), usageTotal(item.usage)]));
   const models = new Set([...observed.keys(), ...Object.keys(overrides)]);
   const list = $("#pricingOverrideList");
   list.innerHTML = "";
@@ -177,11 +177,14 @@ function renderPricing(payload) {
   renderAutoMap();
 }
 
+// modelKey is what tells the models of prices apart, as the server does.
+const modelKey = (name) => String(name || "").trim().toLowerCase();
+
 // autoTargetOf returns the built-in model a model name maps to automatically,
 // or "" when it has none.
 function autoTargetOf(model) {
-  const key = String(model || "").trim().toLowerCase();
-  return (state.pricing?.auto_mapped || []).find((row) => row.model.toLowerCase() === key)?.target || "";
+  const key = modelKey(model);
+  return (state.pricing?.auto_mapped || []).find((row) => modelKey(row.model) === key)?.target || "";
 }
 
 function manualCardModels() {
@@ -190,12 +193,12 @@ function manualCardModels() {
   const names = ledger
     ? $$("[data-ledger-override] [data-field=model]", list).map((input) => input.value)
     : $$("[data-pricing-model]", list).map((card) => card.dataset.pricingModel);
-  return new Set(names.map((name) => name.trim().toLowerCase()));
+  return new Set(names.map(modelKey));
 }
 
 // ledgerTodayRate returns the base rate row of a ledger model in effect today.
 function ledgerTodayRate(model) {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayKey();
   let best = null;
   for (const row of state.pricing?.catalog || []) {
     if (row.model !== model || row.min_prompt_tokens > 0 || (row.valid_from || "") > today) continue;
@@ -211,7 +214,7 @@ function renderAutoMap() {
   const ledger = state.pricingProvider !== "codex";
   $("#pricingAutoHint").textContent = ledger ? `${t("pricing.autoHint")} ${t("pricing.autoLedgerHint")}` : t("pricing.autoHint");
   const manual = manualCardModels();
-  const rows = (state.pricing?.auto_mapped || []).filter((row) => !manual.has(row.model.toLowerCase()));
+  const rows = (state.pricing?.auto_mapped || []).filter((row) => !manual.has(modelKey(row.model)));
   if (!rows.length) {
     box.innerHTML = `<div class="empty-state">${escapeHTML(t("pricing.autoEmpty"))}</div>`;
     return;
@@ -251,7 +254,8 @@ function renderCatalog(catalog) {
 // The rates of a Codex model, and what the dialog calls them.
 const CODEX_RATES = [["input", "Input"], ["cached_input", "Cached"], ["cache_write_input", "Cache Write"], ["output", "Output"]];
 
-function appendOverrideCard(model, override = null, observedTokens = null) {
+function appendOverrideCard(name, override = null, observedTokens = null) {
+  const model = modelKey(name);
   const list = $("#pricingOverrideList");
   if ($('.empty-state', list)) list.innerHTML = "";
   if ($$("[data-pricing-model]", list).some((card) => card.dataset.pricingModel === model)) {
@@ -338,10 +342,11 @@ function setupPricing() {
   $("#pricingButton").addEventListener("click", openPricingDialog);
   $("#addOverride").addEventListener("click", () => {
     const input = $("#newOverrideModel");
-    const model = input.value.trim().toLowerCase();
+    const model = modelKey(input.value);
     if (!model) { toast(t("pricing.modelRequired"), true); return; }
     if (state.pricingProvider !== "codex") appendLedgerOverrideCard({ model });
     else appendOverrideCard(model);
+    renderAutoMap();
     input.value = "";
   });
   for (const tab of $$("[data-pricing-provider]")) {

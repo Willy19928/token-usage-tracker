@@ -522,9 +522,10 @@ function limitSegments(series, until) {
   }
   return segments.map((segment, index) => {
     const next = segments[index + 1];
-    let end = Math.min(segment.resets, until);
-    if (next && next.first < end) end = Math.max(segment.first, next.first);
-    return { points: segment.points, first: segment.first, end };
+    const end = Math.max(segment.first, Math.min(segment.resets, until, next?.first ?? Infinity));
+    // What another rollout still reports of a window after its end is no part
+    // of the line, which would go back in time from there.
+    return { points: segment.points.filter((point) => new Date(point.t).getTime() <= end), first: segment.first, end };
   });
 }
 
@@ -690,28 +691,34 @@ function renderLimitsSummary(payloads) {
 // A chosen range uses the dashboard's custom-range form; it starts from the
 // range on screen.
 function openLimitsRange() {
-  if (!state.limitsCustom) {
-    const now = new Date();
-    const days = Number(state.limitsDays) || 7;
-    state.limitsCustom = { since: measuredMinute(new Date(now.getTime() - days * 24 * 3600_000)), until: measuredMinute(now) };
-  }
-  $("#limitsRangeStart").value = state.limitsCustom.since;
-  $("#limitsRangeEnd").value = state.limitsCustom.until;
-  $("#limitsRangeHint").textContent = t("range.hint", { zone: measurementTimezone });
+  const now = new Date();
+  const { since, until } = state.limitsCustom
+    || { since: measuredMinute(new Date(now.getTime() - state.limitsDays * 24 * 3600_000)), until: measuredMinute(now) };
+  $("#limitsRangeStart").value = since;
+  $("#limitsRangeEnd").value = until;
   $("#limitsRangeError").hidden = true;
   $("#limitsRangeForm").hidden = false;
   $("#limitsRangeStart").focus();
 }
 
-// The selected button is the range on screen: a custom one once it is sent.
+// The selected button is the range on screen: a custom one once its readings
+// are there.
 function chooseLimitsRange(days) {
   state.limitsDays = days;
+  state.limitsRequested = null;
   markChosen($$("[data-limits-days]"), (button) => button.dataset.limitsDays === days, { aria: "aria-pressed", roving: false });
-  loadLimits();
+}
+
+function showLimitsRangeError(message) {
+  $("#limitsRangeError").textContent = message;
+  $("#limitsRangeError").hidden = !message;
 }
 
 async function loadLimitsOverview({ preserve = false } = {}) {
   const serial = ++state.requestSerial.limits;
+  const requested = state.limitsRequested;
+  const range = requested || (state.limitsDays === "custom" ? state.limitsCustom : { days: state.limitsDays });
+  $("#limitsRangeHint").textContent = t("range.hint", { zone: measurementTimezone });
   if (!preserve) {
     const loading = `<div class="empty-state">${escapeHTML(t("common.loading"))}</div>`;
     $("#limitsChart").innerHTML = loading;
@@ -719,17 +726,27 @@ async function loadLimitsOverview({ preserve = false } = {}) {
   }
   try {
     const [data, ...list] = await Promise.all([
-      api(state.limitsDays === "custom" && state.limitsCustom
-        ? `/api/v1/limits/series?since=${encodeURIComponent(state.limitsCustom.since)}&until=${encodeURIComponent(state.limitsCustom.until)}`
-        : `/api/v1/limits/series?days=${state.limitsDays}`),
+      api(`/api/v1/limits/series?${new URLSearchParams(range)}`),
       ...LIMIT_PROVIDERS.map((provider) => api(`/api/v1/limits?provider=${provider}&current_only=1`))
     ]);
     if (serial !== state.requestSerial.limits) return;
+    if (requested) {
+      state.limitsCustom = requested;
+      chooseLimitsRange("custom");
+    }
     const payloads = Object.fromEntries(LIMIT_PROVIDERS.map((provider, index) => [provider, list[index]]));
     renderLimitsChart(data, payloads);
     renderLimitsSummary(payloads);
   } catch (error) {
-    if (serial !== state.requestSerial.limits || preserve) return;
+    if (serial !== state.requestSerial.limits) return;
+    if (requested) {
+      // The range before stays, on screen and chosen.
+      state.limitsRequested = null;
+      showLimitsRangeError(t("limits.loadError", { error: error.message }));
+      if (!preserve) loadLimitsOverview();
+      return;
+    }
+    if (preserve) return;
     $("#limitsChart").innerHTML = `<div class="empty-state">${escapeHTML(t("limits.loadError", { error: error.message }))}</div>`;
     $("#limitsSummary").innerHTML = "";
     toast(t("limits.loadError", { error: error.message }), true);
@@ -798,6 +815,7 @@ function setupLimits() {
     if (value === "custom") return openLimitsRange();
     $("#limitsRangeForm").hidden = true;
     chooseLimitsRange(value);
+    loadLimits();
   }));
   $("#limitsRangeNow").addEventListener("click", () => { $("#limitsRangeEnd").value = measuredMinute(new Date()); });
   $("#limitsRangeForm").addEventListener("submit", (event) => {
@@ -805,12 +823,11 @@ function setupLimits() {
     if (!$("#limitsRangeForm").reportValidity()) return;
     const since = $("#limitsRangeStart").value;
     const until = $("#limitsRangeEnd").value;
-    const error = since >= until ? t("range.orderError") : "";
-    $("#limitsRangeError").textContent = error;
-    $("#limitsRangeError").hidden = !error;
-    if (error) return $("#limitsRangeEnd").focus();
-    state.limitsCustom = { since, until };
-    chooseLimitsRange("custom");
+    const ordered = since < until;
+    showLimitsRangeError(ordered ? "" : t("range.orderError"));
+    if (!ordered) return $("#limitsRangeEnd").focus();
+    state.limitsRequested = { since, until };
+    loadLimits({ preserve: true });
   });
   $("#limitsAccount").addEventListener("change", (event) => {
     const value = event.target.value;

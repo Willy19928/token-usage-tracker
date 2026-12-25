@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"tokenusage/internal/fspath"
 	"tokenusage/internal/model"
 	"tokenusage/internal/sqlitedb"
 )
@@ -57,6 +58,7 @@ func ReadStateThreads(ctx context.Context, path, codexHome string) ([]model.Sess
 			return err
 		}
 		item.CodexHome = codexHome
+		item.RolloutPath, item.ProjectPath = fspath.StripExtended(item.RolloutPath), fspath.StripExtended(item.ProjectPath)
 		item.ParentSessionID = cmp.Or(model.SpawnParent(json.RawMessage(source)), parents[item.SessionID])
 		item.Source = strings.TrimSpace(source)
 		if strings.HasPrefix(item.Source, "{") {

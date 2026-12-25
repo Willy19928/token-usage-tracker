@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -352,9 +353,15 @@ func TestCodexUnreadableRolloutHoldsNothingBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.write("rollout-b.jsonl", rateLine(second, "plus", weekly(30, reset), nil))
+	if err := r.st.putCursor(ctx, "gone.jsonl", fileCursor{offset: 5, size: 5}); err != nil {
+		t.Fatal(err)
+	}
 	r.now = second.Add(10 * time.Minute)
 	if err := r.collector.Collect(ctx); err == nil {
 		t.Fatal("the unreadable rollout was not reported")
+	}
+	if got := r.cursors(); strings.Contains(got, "gone.jsonl") || !strings.Contains(got, plain) {
+		t.Fatalf("cursors = %s", got)
 	}
 	if got := readingTimes(t, r.st); got != "00:01:05=20 01:00:05=30 " {
 		t.Fatalf("readings = %s", got)

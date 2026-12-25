@@ -1363,13 +1363,15 @@ func TestProviderRewriteInHeaderKeepsScanning(t *testing.T) {
 	if summary.GrandTotal != 1300 {
 		t.Fatalf("usage after provider rewrites = %d, want 1300", summary.GrandTotal)
 	}
-	// A rewrite that moves the scanned boundary is still a rebuild decision.
+	// A rewrite that moves the scanned boundary goes on after the last count.
 	if err := os.WriteFile(path, []byte(header("other-provider")+body+more), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var rebuild *RebuildRequiredError
-	if _, err := scanner.Scan(context.Background(), []string{home}, false); !errors.As(err, &rebuild) {
-		t.Fatalf("shifted rewrite did not request a rebuild: %v", err)
+	if _, err := scanner.Scan(context.Background(), []string{home}, false); err != nil {
+		t.Fatalf("shifted provider rewrite requested a rebuild: %v", err)
+	}
+	if summary, _ = st.Summary(context.Background(), model.Filter{}); summary.GrandTotal != 1300 {
+		t.Fatalf("usage after a shifted rewrite = %d, want 1300", summary.GrandTotal)
 	}
 }
 

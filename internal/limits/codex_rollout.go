@@ -199,6 +199,8 @@ type rolloutRead struct {
 	// when a record happened, or holds records a turn that ended in this part
 	// times: the rollout must be read from its start.
 	partial bool
+	// ended are the turns that ended in this part and began before it.
+	ended map[string]bool
 	// unstarted is set for a fork that holds none of its own records yet.
 	unstarted bool
 	// counters are the states of the counter, each from an offset on.
@@ -244,12 +246,13 @@ func readRecords(ctx context.Context, path string, opening usage.RolloutOpening,
 	}
 	defer records.Close()
 	counter := from.counter
-	out := rolloutRead{counters: []counterFrom{{from.offset, counter}}}
+	out := rolloutRead{counters: []counterFrom{{from.offset, counter}}, ended: map[string]bool{}}
+	var copied tokenTotals // another thread's counter, until a request of this one
 	var clock usage.TurnClock
 	for records.Next() {
 		ended := clock.Observe(records.Line)
 		if from.flat && ended != "" && !clock.Started(ended) {
-			out.partial = true
+			out.partial, out.ended[ended] = true, true
 		}
 		record := parseCodexRecord(records.Line)
 		point := usagePoint{start: records.Start, turn: clock.Turn(), at: record.at, written: record.at}
@@ -259,14 +262,14 @@ func readRecords(ctx context.Context, path string, opening usage.RolloutOpening,
 		// has no record of its own, which comes first, and its total is not
 		// repeated.
 		news := request != nil || (total != tokenTotals{} && total != counter.tokenTotals && !counter.told)
-		own := records.Start >= start
+		own := records.Start >= start && (total == tokenTotals{} || total != copied)
 		if request != nil {
 			point.turn = cmp.Or(request.TurnID, point.turn)
 			if foreign := opening.Owner != "" && request.ThreadID != "" && request.ThreadID != opening.Owner; !foreign {
-				counter.told = true
+				counter.told, copied = true, tokenTotals{}
 			} else if own = false; request.Thread != (tokenTotals{}) {
 				// The token count that repeats it may be left out.
-				counter.tokenTotals = request.Thread
+				counter.tokenTotals, copied = request.Thread, request.Thread
 			} else {
 				counter.told = true
 			}

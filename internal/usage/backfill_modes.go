@@ -277,8 +277,7 @@ func (b *modeBackfill) tokenCount(info tokenInfo, turn, at string) {
 		}
 		return
 	}
-	state.Accounting.LastTurnID, state.Accounting.OneRequest = state.TurnID, info.oneRequest()
-	state.Cumulative = info.Total.withMissingSubsets(state.Cumulative)
+	followCount(state, info)
 	if state.TurnID != "" {
 		b.count(total, info.Last.usage())
 	}

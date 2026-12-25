@@ -23,6 +23,8 @@ type Scanner struct {
 	busy  atomic.Bool
 	// pointsUnreadable are the sessions with a read file found nowhere.
 	pointsUnreadable map[string]bool
+	// refused are the files that need a rebuild, as they were when read.
+	refused map[string]fileVersion
 }
 
 type ScanResult struct {
@@ -67,7 +69,7 @@ func (s *Scanner) Scan(ctx context.Context, homes []string, rebuild bool) (ScanR
 			return ScanResult{}, err
 		}
 		// Everything is read again from the start.
-		s.pointsUnreadable = nil
+		s.pointsUnreadable, s.refused = nil, nil
 	}
 	pass := scanPass{Scanner: s, result: ScanResult{Homes: len(homes)}, homeOf: map[string]string{}}
 	var err error
@@ -148,10 +150,21 @@ func (p *scanPass) scanHome(ctx context.Context, named string) error {
 }
 
 // saveSessions keeps what a home's state database tells of its sessions, and
-// returns it by rollout.
+// returns it by rollout. What a session's own rollout told of its source,
+// project, model and agent outranks that.
 func (p *scanPass) saveSessions(ctx context.Context, home string, sessions []model.SessionInfo) (map[string]model.SessionInfo, error) {
 	byRollout := make(map[string]model.SessionInfo, len(sessions))
+	told, err := p.Store.SettleSessionOrigins(ctx)
+	if err != nil {
+		return nil, err
+	}
 	for _, session := range sessions {
+		if own, ok := told[session.SessionID]; ok {
+			session.Source = firstNonEmpty(own.Source, session.Source)
+			session.ProjectPath = firstNonEmpty(own.ProjectPath, session.ProjectPath)
+			session.Model = firstNonEmpty(own.Model, session.Model)
+			session.AgentType = firstNonEmpty(own.AgentType, session.AgentType)
+		}
 		if other, seen := p.homeOf[session.SessionID]; seen && !fspath.Same(other, home) {
 			p.warn(ctx, sharedHistory, session.SessionID, sharedHistoryDetail(other, home))
 		} else if session.SessionID != "" {

@@ -15,7 +15,7 @@ import (
 // codexReadingsRebuilt marks rebuildReadings done, by the version of its rules.
 const (
 	codexReadingsRebuilt = "codex_readings_rebuilt"
-	codexReadingsRules   = "2"
+	codexReadingsRules   = "3"
 )
 
 // seenSnapshot is a snapshot already recorded, with the account signed in
@@ -34,21 +34,25 @@ type codexRebuild struct {
 	wrong, right map[reading]bool
 }
 
-// rebuildReadings runs once for each version of its rules. Earlier versions
+// rebuildReadings runs once for each version of its rules, and after a turn of
+// a rewritten rollout whose readings were kept told its end. Earlier versions
 // gave some requests the account before a switch, recorded the history a fork
 // copies as read at the copy's time, until 1.1.24 read a rewritten rollout at
 // the one time on all its records, and until 1.1.27 took all of a turn that
-// was interrupted, or never told its end, as read when it started. Each
-// rollout already read is read again up to where it was, its times are
-// recorded afresh by the current rules, and what only those readings told is
-// removed; what follows is read with the current rules anyway. What rollouts
-// that are gone, or cannot be read, told stays.
+// was interrupted, or never told its end, as read when it started. Until 1.2.0
+// that also stayed once a turn did end, and the token count copied with another
+// thread's compaction was a reading. Each rollout already read is read again up
+// to where it was, its times are recorded afresh by the current rules, and what
+// only those readings told is removed; what follows is read with the current
+// rules anyway. What rollouts that are gone, or cannot be read, told stays; one
+// that comes back is read from its start.
 func (c *CodexCollector) rebuildReadings(ctx context.Context, homes []string, tracked, now time.Time) error {
 	done, err := sqlitedb.Meta(ctx, c.Store.db, codexReadingsRebuilt)
 	if err != nil || done == codexReadingsRules {
 		return err
 	}
 	r := codexRebuild{wrong: map[reading]bool{}, right: map[reading]bool{}}
+	there := map[string]bool{}
 	for _, home := range homes {
 		log, err := c.signIns(ctx, home, tracked)
 		if err != nil {
@@ -56,6 +60,7 @@ func (c *CodexCollector) rebuildReadings(ctx context.Context, homes []string, tr
 		}
 		times, pending, wrong := map[int64]string{}, map[int64]bool{}, map[int64]bool{}
 		for _, path := range usage.WalkRollouts(home) {
+			there[path] = true
 			if err := c.rebuildFile(ctx, path, log, now, &r, times, pending, wrong); err != nil {
 				return err
 			}
@@ -68,6 +73,9 @@ func (c *CodexCollector) rebuildReadings(ctx context.Context, homes []string, tr
 		}
 	}
 	if err := c.correctReadings(ctx, r); err != nil {
+		return err
+	}
+	if err := c.Store.dropCursors(ctx, func(path string) bool { return !there[path] }); err != nil {
 		return err
 	}
 	return sqlitedb.SetMeta(ctx, c.Store.db, codexReadingsRebuilt, codexReadingsRules)

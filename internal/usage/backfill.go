@@ -98,7 +98,7 @@ func (f *fileScan) backfillPlans(ctx context.Context) (done bool, err error) {
 		copied = maps.Clone(in.copied)
 	}
 	if f.cursor.Offset <= start {
-		return true, nil
+		return true, f.store.DeleteTurnPlans(ctx, session, copied)
 	}
 	plans, turns, err := f.readPlans(ctx, start)
 	if err != nil {
@@ -135,46 +135,21 @@ func (f *fileScan) readPlans(ctx context.Context, start int64) (plans map[string
 		if !ok {
 			continue
 		}
-		switch env.Type {
-		case "turn_context":
-			var p turnContextPayload
-			if json.Unmarshal(env.Payload, &p) == nil {
-				enterTurn(&state, p.TurnID)
-			}
-		case "token_usage_record":
-			// As in the live scan, a request record moves the file to the
-			// turn it names.
-			var r responseUsageRecord
-			if json.Unmarshal(env.Payload, &r) == nil && r.ThreadID == f.cursor.SessionID {
-				enterTurn(&state, r.TurnID)
-			}
-		case "event_msg":
-			var p eventPayload
-			if json.Unmarshal(env.Payload, &p) != nil {
-				continue
-			}
-			if p.Type == "task_started" {
-				enterTurn(&state, p.TurnID)
-			}
-			if p.Type != "token_count" {
-				continue
-			}
-			// A token count the live scan does not count names no plan.
-			if _, counts, err := countedInfo(p.Info); err != nil || !counts {
-				continue
-			}
-			enterTurn(&state, p.TurnID)
-			turn := state.TurnID
-			if turn == "" {
-				continue
-			}
-			if !counted[turn] {
-				counted[turn] = true
-				turns = append(turns, turn)
-			}
-			if plan, ok := planOf(p.RateLimits); ok && plans[turn] == "" {
-				plans[turn] = plan
-			}
+		// A token count the live scan does not count names no plan.
+		if !follow(&state, env, f.cursor.SessionID) || state.TurnID == "" {
+			continue
+		}
+		turn := state.TurnID
+		if !counted[turn] {
+			counted[turn] = true
+			turns = append(turns, turn)
+		}
+		var p eventPayload
+		if json.Unmarshal(env.Payload, &p) != nil {
+			continue
+		}
+		if plan, ok := planOf(p.RateLimits); ok && plans[turn] == "" {
+			plans[turn] = plan
 		}
 	}
 	return plans, turns, records.Err

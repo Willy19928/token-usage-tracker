@@ -59,7 +59,7 @@ func parseFilter(query url.Values, loc *time.Location) (model.Filter, error) {
 		if isDateOnly(value) {
 			filter.SinceDate = value
 		} else if strings.EqualFold(value, "today") {
-			filter.SinceDate = time.Now().In(loc).Format(time.DateOnly)
+			filter.SinceDate = filter.Since.Format(time.DateOnly)
 		}
 	}
 	if value := query.Get("until"); value != "" {
@@ -103,7 +103,7 @@ func parseFilter(query url.Values, loc *time.Location) (model.Filter, error) {
 	// A date outside the range leaves nothing, like a range that ends before
 	// it starts.
 	if !filter.Since.IsZero() && !filter.Until.IsZero() && !filter.Since.Before(filter.Until) {
-		return filter, fmt.Errorf("until: 結束時間必須晚於開始時間 / End time must be after start time")
+		return filter, fmt.Errorf("until: 結束時間必須晚於開始時間")
 	}
 	filter.Mode = query.Get("mode")
 	if filter.Mode != "" && filter.Mode != "regular" && filter.Mode != "fast" && filter.Mode != "unknown" {
@@ -172,7 +172,7 @@ func parseTime(value string, loc *time.Location) (time.Time, error) {
 	if len(value) == len(minuteLayout) {
 		if parsed, err := time.ParseInLocation(minuteLayout, value, loc); err == nil {
 			if parsed.Format(minuteLayout) != value {
-				return time.Time{}, fmt.Errorf("計量時區 %s 中不存在該時間 / Time does not exist in accounting timezone: %q", loc, value)
+				return time.Time{}, fmt.Errorf("計量時區 %s 中不存在該時間 %q", loc, value)
 			}
 			// A repeated wall-clock minute resolves to its first occurrence.
 			// Explicit RFC3339 offsets remain available for either occurrence.
