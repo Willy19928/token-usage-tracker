@@ -85,10 +85,7 @@ func writeGuardians(t *testing.T, home string, records, mirror, reset bool) stri
 
 func sessionEvents(t *testing.T, st *store.Store, session string) []model.UsageEvent {
 	t.Helper()
-	events, err := st.Events(context.Background(), store.EventQuery{Limit: 100})
-	if err != nil {
-		t.Fatal(err)
-	}
+	events := listEvents(t, st)
 	var out []model.UsageEvent
 	for _, event := range events {
 		if event.SessionID == session {
@@ -315,10 +312,7 @@ func TestUnchangedFileGetsAnchorAndThreadState(t *testing.T) {
 			case "same turn":
 				appendAccounting(t, path, modelRecordTotal("one", "one-late", "", 40, 140))
 				scanResponses(t, st, home)
-				events, err := st.Events(ctx, store.EventQuery{Limit: 100})
-				if err != nil {
-					t.Fatal(err)
-				}
+				events := listEvents(t, st)
 				for _, event := range events {
 					if event.Model != "gpt-6.2-astra" {
 						t.Fatalf("request of the running turn model=%q", event.Model)

@@ -7,22 +7,25 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"tokenusage/internal/fspath"
 	"tokenusage/internal/pricing"
+	"tokenusage/internal/statedir"
 )
 
 const (
-	DefaultPort  = 43189
-	databaseName = "usage.sqlite"
+	DefaultPort     = 43189
+	minScanInterval = 10 * time.Minute
 )
 
 type Config struct {
 	ListenAddress       string                      `json:"listen_address"`
 	Port                int                         `json:"port"`
-	ScanIntervalSeconds int                         `json:"scan_interval_seconds"`
+	ScanIntervalSeconds int                         `json:"scan_interval_seconds"` // at least minScanInterval
 	ExtraCodexHomes     []string                    `json:"extra_codex_homes,omitempty"`
 	PricingOverrides    map[string]pricing.Override `json:"pricing_overrides,omitempty"`
 	// ClaudeUsageAPI lets the service read Claude Code's saved login to poll
@@ -42,38 +45,39 @@ func Default() Config {
 	return Config{
 		ListenAddress:       "127.0.0.1",
 		Port:                DefaultPort,
-		ScanIntervalSeconds: 600,
+		ScanIntervalSeconds: int(minScanInterval.Seconds()),
 	}
+}
+
+// ScanInterval is the time between background scans of the Codex fallback
+// and the ledgers.
+func (c Config) ScanInterval() time.Duration {
+	return time.Duration(c.ScanIntervalSeconds) * time.Second
 }
 
 // ResolvePaths finds the service folder: TOKEN_USAGE_HOME, the portable data
 // folder beside the program, or the per-user application folder. The service
 // keeps its own files at the top of it and each ledger in a subfolder.
+//
+// A portable copy's service is started with TOKEN_USAGE_HOME naming that data
+// folder, and is still the portable copy.
 func ResolvePaths() (Paths, error) {
 	name := "token-usage"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	if override := strings.TrimSpace(os.Getenv("TOKEN_USAGE_HOME")); override != "" {
-		abs, err := filepath.Abs(override)
-		if err != nil {
+	override := strings.TrimSpace(os.Getenv("TOKEN_USAGE_HOME"))
+	if override != "" {
+		var err error
+		if override, err = filepath.Abs(override); err != nil {
 			return Paths{}, err
 		}
-		if err := validateDedicatedStateDir(abs); err != nil {
-			return Paths{}, err
-		}
-		return servicePaths(abs, filepath.Join(abs, "bin"), filepath.Join(abs, "bin", name)), nil
 	}
-
-	if data, ok := PortableDataDir(); ok {
-		if err := validateDedicatedStateDir(data); err != nil {
-			return Paths{}, err
-		}
-		executable, _ := os.Executable()
-		if resolved, err := filepath.EvalSymlinks(executable); err == nil {
-			executable = resolved
-		}
-		return servicePaths(data, filepath.Dir(executable), executable), nil
+	if data, executable, ok := portable(); ok && (override == "" || fspath.Same(override, data)) {
+		return servicePaths(data, executable)
+	}
+	if override != "" {
+		return servicePaths(override, filepath.Join(override, "bin", name))
 	}
 
 	home, err := os.UserHomeDir()
@@ -99,79 +103,67 @@ func ResolvePaths() (Paths, error) {
 		stateDir = filepath.Join(data, "token-usage")
 		installDir = filepath.Join(home, ".local", "bin")
 	}
+	return servicePaths(stateDir, filepath.Join(installDir, name))
+}
+
+// servicePaths lays out a service folder, which must be used for nothing else.
+func servicePaths(stateDir, executable string) (Paths, error) {
 	if err := validateDedicatedStateDir(stateDir); err != nil {
 		return Paths{}, err
 	}
-	return servicePaths(stateDir, installDir, filepath.Join(installDir, name)), nil
-}
-
-func servicePaths(stateDir, installDir, executable string) Paths {
 	return Paths{
 		StateDir:     stateDir,
 		ConfigPath:   filepath.Join(stateDir, "config.json"),
-		Database:     filepath.Join(stateDir, "codex", databaseName),
-		InstallDir:   installDir,
+		Database:     filepath.Join(stateDir, "codex", "usage.sqlite"),
+		InstallDir:   filepath.Dir(executable),
 		InstalledEXE: executable,
-	}
+	}, nil
 }
 
-// LedgerDir is the folder of one ledger inside the service folder: "codex",
-// "claude", "antigravity" or "limits".
-func (p Paths) LedgerDir(name string) string { return filepath.Join(p.StateDir, name) }
-
-// PortableDataDir returns the "data" folder beside the running executable
-// when it exists. A portable copy keeps every ledger there (one subfolder per
-// source), so the program and its data can live together in a synced folder.
-func PortableDataDir() (string, bool) {
-	executable, err := os.Executable()
+// portable finds the "data" folder beside the running program, which makes it
+// a portable copy: every ledger is kept there (one subfolder per source), so
+// the program and its data can live together in a synced folder.
+func portable() (data, executable string, ok bool) {
+	executable, err := fspath.Executable()
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
-	if resolved, err := filepath.EvalSymlinks(executable); err == nil {
-		executable = resolved
-	}
-	dir := filepath.Join(filepath.Dir(executable), "data")
-	if info, err := os.Stat(dir); err == nil && info.IsDir() {
-		return dir, true
-	}
-	return "", false
+	data = filepath.Join(filepath.Dir(executable), "data")
+	info, err := os.Stat(data)
+	return data, executable, err == nil && info.IsDir()
+}
+
+// Portable reports whether the running program is a portable copy.
+func Portable() bool {
+	_, _, ok := portable()
+	return ok
+}
+
+// stateNames are the files and folders any version keeps in the service
+// folder, besides those named .token-usage-*.
+var stateNames = []string{
+	"bin", "config.json", "daemon.log",
+	"codex", "claude", "antigravity", "limits",
+	"token-usage.pid", "token-usage-start.vbs",
 }
 
 func validateDedicatedStateDir(path string) error {
-	absolute, err := filepath.Abs(path)
+	if err := statedir.Check(path); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	clean := filepath.Clean(absolute)
-	root := filepath.VolumeName(clean) + string(os.PathSeparator)
-	if fspath.Same(clean, root) {
-		return fmt.Errorf("TOKEN_USAGE_HOME 不能是檔案系統根目錄")
-	}
-	if home, homeErr := os.UserHomeDir(); homeErr == nil && fspath.Same(clean, home) {
-		return fmt.Errorf("TOKEN_USAGE_HOME 不能是使用者主目錄")
-	}
-	entries, readErr := os.ReadDir(clean)
-	if errors.Is(readErr, os.ErrNotExist) {
+	if statedir.Marked(path) {
 		return nil
-	}
-	if readErr != nil {
-		return readErr
-	}
-	if len(entries) == 0 {
-		return nil
-	}
-	marker, markerErr := os.ReadFile(filepath.Join(clean, ".token-usage-state"))
-	if markerErr == nil && strings.TrimSpace(string(marker)) == "token-usage-state-v1" {
-		return nil
-	}
-	managed := map[string]bool{
-		"backups": true, "bin": true, "config.json": true, "daemon.log": true,
-		"codex": true, "claude": true, "antigravity": true, "limits": true,
-		"token-usage.pid": true, "token-usage-start.vbs": true, ".token-usage-state": true,
 	}
 	for _, entry := range entries {
-		if !managed[entry.Name()] && !strings.HasPrefix(entry.Name(), ".token-usage-") {
-			return fmt.Errorf("%s 不是 Token Usage 專用的服務資料夾（發現 %q）；請選擇新的空資料夾", clean, entry.Name())
+		if name := entry.Name(); !slices.Contains(stateNames, name) && !strings.HasPrefix(name, ".token-usage-") {
+			return fmt.Errorf("%s 不是 Token Usage 專用的服務資料夾（發現 %q）；請選擇新的空資料夾", path, name)
 		}
 	}
 	return nil
@@ -205,29 +197,28 @@ func Load(paths Paths) (Config, error) {
 	if cfg.Port <= 0 || cfg.Port > 65535 {
 		return Config{}, fmt.Errorf("無效連接埠 %d", cfg.Port)
 	}
-	if cfg.ScanIntervalSeconds < 600 {
-		cfg.ScanIntervalSeconds = 600
-	}
-	cfg.ExtraCodexHomes = cleanHomes(cfg.ExtraCodexHomes)
-	cfg.PricingOverrides, err = pricing.NormalizeOverrides(pricing.WithoutBuiltInOverrides(cfg.PricingOverrides))
-	if err != nil {
+	cfg.PricingOverrides = pricing.WithoutBuiltInOverrides(cfg.PricingOverrides)
+	return cfg.normalized()
+}
+
+// normalized is the configuration as it is used and saved.
+func (c Config) normalized() (Config, error) {
+	c.ScanIntervalSeconds = max(c.ScanIntervalSeconds, int(minScanInterval.Seconds()))
+	c.ExtraCodexHomes = cleanHomes(c.ExtraCodexHomes)
+	var err error
+	if c.PricingOverrides, err = pricing.NormalizeOverrides(c.PricingOverrides); err != nil {
 		return Config{}, fmt.Errorf("無效 pricing_overrides: %w", err)
 	}
-	return cfg, nil
+	return c, nil
 }
 
 func Save(paths Paths, cfg Config) error {
 	if err := EnsurePrivateDir(paths.StateDir); err != nil {
 		return err
 	}
-	cfg.ExtraCodexHomes = cleanHomes(cfg.ExtraCodexHomes)
-	if cfg.ScanIntervalSeconds < 600 {
-		cfg.ScanIntervalSeconds = 600
-	}
-	var err error
-	cfg.PricingOverrides, err = pricing.NormalizeOverrides(cfg.PricingOverrides)
+	cfg, err := cfg.normalized()
 	if err != nil {
-		return fmt.Errorf("無效 pricing_overrides: %w", err)
+		return err
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -237,15 +228,7 @@ func Save(paths Paths, cfg Config) error {
 	if err := fspath.WriteFile(paths.ConfigPath, data, 0o600); err != nil {
 		return err
 	}
-	return EnsureStateMarker(paths)
-}
-
-func EnsureStateMarker(paths Paths) error {
-	if err := EnsurePrivateDir(paths.StateDir); err != nil {
-		return err
-	}
-	return fspath.WriteFile(filepath.Join(paths.StateDir, ".token-usage-state"),
-		[]byte("token-usage-state-v1\n"), 0o600)
+	return statedir.Mark(paths.StateDir)
 }
 
 func AddHome(paths Paths, raw string) (string, error) {

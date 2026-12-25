@@ -59,7 +59,7 @@ func TestCompressedRolloutContinuesFromSavedOffset(t *testing.T) {
 	if err := os.Remove(plain); err != nil {
 		t.Fatal(err)
 	}
-	info, err := statRollout(plain)
+	info, err := StatRollout(plain)
 	if err != nil || info.Size() != int64(len(scanned+tail)) || !isCompressedRollout(info) {
 		t.Fatalf("compressed stat = %v, %v", info, err)
 	}
@@ -86,7 +86,7 @@ func TestPlainRolloutWinsOverCompressedCopy(t *testing.T) {
 	if _, ok := logicalRolloutPath(plain + ".zst"); ok {
 		t.Fatal("compressed copy listed while the plain rollout exists")
 	}
-	if info, err := statRollout(plain); err != nil || isCompressedRollout(info) {
+	if info, err := StatRollout(plain); err != nil || isCompressedRollout(info) {
 		t.Fatalf("stat = %v, %v", info, err)
 	}
 }

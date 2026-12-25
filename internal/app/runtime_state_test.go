@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
-	"time"
 
 	"tokenusage/internal/config"
 	"tokenusage/internal/pricing"
@@ -14,10 +13,10 @@ import (
 
 // Settings saved at the same time, such as custom rates and the Claude usage
 // switch, all reach the config file.
-func TestConfigWriterKeepsConcurrentChanges(t *testing.T) {
+func TestSettingsKeepConcurrentChanges(t *testing.T) {
 	dir := t.TempDir()
 	paths := config.Paths{StateDir: dir, ConfigPath: filepath.Join(dir, "config.json")}
-	settings := &configWriter{paths: paths}
+	saved := &settings{paths: paths}
 	var wg sync.WaitGroup
 	for index := range 20 {
 		wg.Add(1)
@@ -32,18 +31,18 @@ func TestConfigWriterKeepsConcurrentChanges(t *testing.T) {
 			if index%2 == 1 {
 				change = func(current *config.Config) { current.ClaudeUsageAPI = true }
 			}
-			if err := settings.update(change); err != nil {
+			if err := saved.change(change); err != nil {
 				t.Error(err)
 			}
 		}()
 	}
 	wg.Wait()
-	saved, err := config.Load(paths)
+	written, err := config.Load(paths)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(saved.PricingOverrides) != 10 || !saved.ClaudeUsageAPI {
-		t.Fatalf("saved overrides %d, Claude usage %v", len(saved.PricingOverrides), saved.ClaudeUsageAPI)
+	if len(written.PricingOverrides) != 10 || !written.ClaudeUsageAPI {
+		t.Fatalf("saved overrides %d, Claude usage %v", len(written.PricingOverrides), written.ClaudeUsageAPI)
 	}
 }
 
@@ -64,11 +63,6 @@ func TestRuntimeStateCloseReleasesEveryDatabase(t *testing.T) {
 	opened, err := openState()
 	if err != nil {
 		t.Fatal(err)
-	}
-	for _, p := range opened.server.Ledgers {
-		if p.ScanInterval != 10*time.Minute {
-			t.Errorf("%s scan interval = %v", p.Name, p.ScanInterval)
-		}
 	}
 	opened.Close()
 	// Windows cannot remove a database file that is still open.

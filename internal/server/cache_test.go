@@ -2,39 +2,28 @@ package server
 
 import "testing"
 
-func TestBoundedCacheEvictsLeastRecentlyUsedEntry(t *testing.T) {
-	cache := boundedCache[int, string]{limit: 3}
-	cache.put(1, "one")
-	cache.put(2, "two")
-	cache.put(3, "three")
-	if value, ok := cache.get(1); !ok || value != "one" {
-		t.Fatalf("cache get(1)=(%q,%v)", value, ok)
+func TestCacheKeepsTheAnswersUsedLast(t *testing.T) {
+	var c cache[int, int]
+	for key := range cacheSize {
+		c.put(key, key*10)
 	}
-	cache.put(4, "four")
-	if _, ok := cache.get(2); ok {
-		t.Fatal("least recently used entry was not evicted")
+	if value, ok := c.get(0); !ok || value != 0 {
+		t.Fatalf("get(0) = %d, %v", value, ok)
 	}
-	if len(cache.entries) != 3 {
-		t.Fatalf("cache length=%d want 3", len(cache.entries))
+	c.put(cacheSize, 80)
+	if _, ok := c.get(1); ok {
+		t.Fatal("the entry used longest ago was kept")
 	}
-	if value, ok := cache.get(4); !ok || value != "four" {
-		t.Fatalf("cache get(4)=(%q,%v)", value, ok)
+	if len(c.entries) != cacheSize {
+		t.Fatalf("%d entries, want %d", len(c.entries), cacheSize)
 	}
-	cache.clear()
-	if len(cache.entries) != 0 {
-		t.Fatalf("cache length after clear=%d", len(cache.entries))
+	for _, key := range []int{0, 2, cacheSize} {
+		if _, ok := c.get(key); !ok {
+			t.Errorf("entry %d was dropped", key)
+		}
 	}
-}
-
-func TestBoundedCacheUsesSafeDefaultLimit(t *testing.T) {
-	cache := boundedCache[int, int]{}
-	for index := 0; index < defaultBoundedCacheLimit+8; index++ {
-		cache.put(index, index)
-	}
-	if len(cache.entries) != defaultBoundedCacheLimit {
-		t.Fatalf("cache length=%d want %d", len(cache.entries), defaultBoundedCacheLimit)
-	}
-	if _, ok := cache.get(0); ok {
-		t.Fatal("oldest entry survived default-limit eviction")
+	c.put(2, 21)
+	if value, _ := c.get(2); value != 21 || len(c.entries) != cacheSize {
+		t.Fatalf("replaced entry = %d of %d", value, len(c.entries))
 	}
 }

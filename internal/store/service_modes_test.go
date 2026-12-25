@@ -40,18 +40,18 @@ func TestServiceModeAggregatesFiltersAndPricing(t *testing.T) {
 		if err != nil || len(points) != 1 || points[0].Modes != s.Modes {
 			t.Fatalf("points %+v %v", points, err)
 		}
-		items, err := st.Breakdown(ctx, f, "model", 10)
+		items, err := st.Breakdown(ctx, f, "model")
 		if err != nil || len(items) != 1 || items[0].Modes != s.Modes {
 			t.Fatalf("breakdown %+v %v", items, err)
 		}
-		sessions, err := st.Sessions(ctx, f, 10, 0)
+		sessions, err := st.Sessions(ctx, f)
 		if err != nil || len(sessions) != 1 || sessions[0].Modes != s.Modes {
 			t.Fatalf("sessions %+v %v", sessions, err)
 		}
-		raw, _ := pricing.NewBuilderForBasis(nil, pricing.FastWeightedBasis, time.Local)
-		agg, _ := pricing.NewBuilderForBasis(nil, pricing.FastWeightedBasis, time.Local)
-		sess, _ := pricing.NewBuilderForBasis(nil, pricing.FastWeightedBasis, time.Local)
-		if err := st.WalkPricingEvents(ctx, f, raw.Add); err != nil {
+		raw := pricing.NewBuilder(nil, time.Local)
+		agg := pricing.NewBuilder(nil, time.Local)
+		sess := pricing.NewBuilder(nil, time.Local)
+		if err := st.WalkEvents(ctx, f, raw.Add); err != nil {
 			t.Fatal(err)
 		}
 		if err := st.WalkPricingAggregates(ctx, f, agg.Add); err != nil {
@@ -63,39 +63,6 @@ func TestServiceModeAggregatesFiltersAndPricing(t *testing.T) {
 		if !reflect.DeepEqual(raw.Report().Summary, agg.Report().Summary) || !reflect.DeepEqual(raw.Report().Summary, sess.Report().Summary) {
 			t.Fatalf("pricing aggregation lost mode: raw=%+v agg=%+v sess=%+v", raw.Report().Summary, agg.Report().Summary, sess.Report().Summary)
 		}
-	}
-}
-
-func TestV7ModeMigrationIsAdditive(t *testing.T) {
-	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "usage.sqlite")
-	st, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = st.InsertEvent(ctx, model.UsageEvent{ID: "legacy", Usage: model.TokenUsage{Input: 12, Total: 12}, Provenance: model.ProvenanceSessionJSONL}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, q := range []string{`UPDATE meta SET value='7' WHERE key='schema_version'`, `ALTER TABLE usage_events DROP COLUMN service_mode`, `ALTER TABLE usage_events DROP COLUMN service_tier`, `ALTER TABLE usage_events DROP COLUMN mode_source`, `DROP TABLE turn_service_modes`, `DROP TABLE diagnostic_cursors`} {
-		if _, err = st.db.Exec(q); err != nil {
-			t.Fatal(err)
-		}
-	}
-	st.Close()
-	st, err = Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	// Mode migration remains additive; the independent response accounting
-	// migration separately requests an explicit rebuild of the retained ledger.
-	if reason, pending, err := st.HistoricalRebuildReason(ctx); err != nil || !pending {
-		t.Fatalf("missing response-accounting rebuild notice: %s %v", reason, err)
-	}
-	s, err := st.Summary(ctx, model.Filter{})
-	if err != nil || s.Usage.Total != 12 || s.Modes.Unknown.Total != 12 || s.Modes.Regular.Total != 12 {
-		t.Fatalf("migration lost history: %+v %v", s, err)
 	}
 }
 
@@ -113,13 +80,10 @@ func TestFastPricingKeepsEventBoundaries(t *testing.T) {
 		}
 	}
 	overrides := map[string]pricing.Override{"internal-luna": {AliasOf: "gpt-5.6-luna"}}
-	for _, walk := range []func(context.Context, model.Filter, func(model.UsageEvent) error) error{st.WalkPricingEvents, st.WalkPricingAggregates, func(ctx context.Context, f model.Filter, fn func(model.UsageEvent) error) error {
+	for _, walk := range []func(context.Context, model.Filter, func(model.UsageEvent) error) error{st.WalkEvents, st.WalkPricingAggregates, func(ctx context.Context, f model.Filter, fn func(model.UsageEvent) error) error {
 		return st.WalkSessionPricingAggregates(ctx, f, []string{"s"}, fn)
 	}} {
-		b, err := pricing.NewBuilderForBasis(overrides, pricing.FastWeightedBasis, time.Local)
-		if err != nil {
-			t.Fatal(err)
-		}
+		b := pricing.NewBuilder(overrides, time.Local)
 		count := 0
 		if err := walk(ctx, model.Filter{}, func(event model.UsageEvent) error {
 			count++

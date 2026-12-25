@@ -450,6 +450,9 @@ func TestAntigravityLimitBackFromRetirementGoesOn(t *testing.T) {
 		start.Add(time.Hour).Unix(), Antigravity); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := st.db.ExecContext(ctx, `DELETE FROM meta WHERE key='window_starts_claude_only'`); err != nil {
+		t.Fatal(err)
+	}
 	st.Close()
 	if st, err = Open(dir); err != nil {
 		t.Fatal(err)

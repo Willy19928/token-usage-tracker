@@ -1,0 +1,102 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"strings"
+
+	"tokenusage/internal/model"
+	"tokenusage/internal/sqlitedb"
+)
+
+// UpsertSession records what is known of a session. What it leaves empty
+// stays as recorded.
+func (s *Store) UpsertSession(ctx context.Context, in model.SessionInfo) error {
+	if in.SessionID == "" {
+		return nil
+	}
+	_, err := s.writer().ExecContext(ctx, `INSERT INTO sessions(
+		session_id,rollout_path,codex_home,title,project_path,model,source,thread_source,
+		agent_type,cli_version,tokens_used,created_at,updated_at,archived)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(session_id) DO UPDATE SET
+			rollout_path=CASE WHEN excluded.rollout_path<>'' THEN excluded.rollout_path ELSE sessions.rollout_path END,
+			codex_home=CASE WHEN excluded.codex_home<>'' THEN excluded.codex_home ELSE sessions.codex_home END,
+			title=CASE WHEN excluded.title<>'' THEN excluded.title ELSE sessions.title END,
+			project_path=CASE WHEN excluded.project_path<>'' THEN excluded.project_path ELSE sessions.project_path END,
+			model=CASE WHEN excluded.model<>'' THEN excluded.model ELSE sessions.model END,
+			source=CASE WHEN excluded.source<>'' THEN excluded.source ELSE sessions.source END,
+			thread_source=CASE WHEN excluded.thread_source<>'' THEN excluded.thread_source ELSE sessions.thread_source END,
+			agent_type=CASE WHEN excluded.agent_type<>'' THEN excluded.agent_type ELSE sessions.agent_type END,
+			cli_version=CASE WHEN excluded.cli_version<>'' THEN excluded.cli_version ELSE sessions.cli_version END,
+			tokens_used=CASE WHEN excluded.tokens_used>0 THEN excluded.tokens_used ELSE sessions.tokens_used END,
+			created_at=CASE WHEN excluded.created_at>0 THEN excluded.created_at ELSE sessions.created_at END,
+			updated_at=CASE WHEN excluded.updated_at>sessions.updated_at THEN excluded.updated_at ELSE sessions.updated_at END,
+			archived=excluded.archived
+		WHERE (excluded.rollout_path<>'' AND excluded.rollout_path<>sessions.rollout_path)
+			OR (excluded.codex_home<>'' AND excluded.codex_home<>sessions.codex_home)
+			OR (excluded.title<>'' AND excluded.title<>sessions.title)
+			OR (excluded.project_path<>'' AND excluded.project_path<>sessions.project_path)
+			OR (excluded.model<>'' AND excluded.model<>sessions.model)
+			OR (excluded.source<>'' AND excluded.source<>sessions.source)
+			OR (excluded.thread_source<>'' AND excluded.thread_source<>sessions.thread_source)
+			OR (excluded.agent_type<>'' AND excluded.agent_type<>sessions.agent_type)
+			OR (excluded.cli_version<>'' AND excluded.cli_version<>sessions.cli_version)
+			OR (excluded.tokens_used>0 AND excluded.tokens_used<>sessions.tokens_used)
+			OR (excluded.created_at>0 AND excluded.created_at<>sessions.created_at)
+			OR excluded.updated_at>sessions.updated_at
+			OR excluded.archived<>sessions.archived`,
+		in.SessionID, in.RolloutPath, in.CodexHome, in.Title, in.ProjectPath, in.Model,
+		in.Source, in.ThreadSource, defaultAgent(in.AgentType), in.CLIValue, in.TokensUsed,
+		sqlitedb.Seconds(in.CreatedAt), sqlitedb.Seconds(in.UpdatedAt), boolInt(in.Archived))
+	if err != nil {
+		return err
+	}
+	return s.PutRelationship(ctx, in.SessionID, in.ParentSessionID, in.ForkedFromID)
+}
+
+// Session returns a recorded session, sql.ErrNoRows when there is none.
+func (s *Store) Session(ctx context.Context, id string) (model.SessionInfo, error) {
+	var out model.SessionInfo
+	err := s.writer().QueryRowContext(ctx, `SELECT session_id,rollout_path,codex_home,title,
+		project_path,model,source,thread_source,agent_type,cli_version,tokens_used,
+		created_at,updated_at,archived FROM sessions WHERE session_id=?`, id).Scan(
+		&out.SessionID, &out.RolloutPath, &out.CodexHome, &out.Title, &out.ProjectPath,
+		&out.Model, &out.Source, &out.ThreadSource, &out.AgentType, &out.CLIValue,
+		&out.TokensUsed, sqlitedb.Unix(&out.CreatedAt), sqlitedb.Unix(&out.UpdatedAt), &out.Archived)
+	return out, err
+}
+
+// PutRelationship records the sessions one was spawned by or forked from.
+func (s *Store) PutRelationship(ctx context.Context, id, parent, fork string) error {
+	if id == "" || (parent == "" && fork == "") {
+		return nil
+	}
+	_, err := s.writer().ExecContext(ctx, `UPDATE sessions SET
+		parent_session_id=CASE WHEN ?<>'' THEN ? ELSE parent_session_id END,
+		forked_from_id=CASE WHEN ?<>'' THEN ? ELSE forked_from_id END
+		WHERE session_id=? AND ((?<>'' AND parent_session_id<>?) OR (?<>'' AND forked_from_id<>?))`, parent, parent, fork, fork, id, parent, parent, fork, fork)
+	return err
+}
+
+// SessionRelationships returns the title and the lineage of every session.
+func (s *Store) SessionRelationships(ctx context.Context) (map[string]model.SessionInfo, error) {
+	out := map[string]model.SessionInfo{}
+	err := sqlitedb.Each(ctx, s.reader(), func(rows *sql.Rows) error {
+		var item model.SessionInfo
+		err := rows.Scan(&item.SessionID, &item.Title, &item.ParentSessionID, &item.ForkedFromID)
+		out[item.SessionID] = item
+		return err
+	}, `SELECT session_id,title,parent_session_id,forked_from_id FROM sessions`)
+	return out, err
+}
+
+// PutModelProvider records the model provider a session's metadata names.
+func (s *Store) PutModelProvider(ctx context.Context, id, provider string) error {
+	provider = strings.TrimSpace(provider)
+	if id == "" || provider == "" {
+		return nil
+	}
+	_, err := s.writer().ExecContext(ctx, `UPDATE sessions SET model_provider=? WHERE session_id=? AND model_provider<>?`, provider, id, provider)
+	return err
+}

@@ -6,29 +6,20 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
-	"errors"
 	"hash"
-	"math"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"tokenusage/internal/model"
+	"tokenusage/internal/pricing"
+	"tokenusage/internal/sqlitedb"
 )
 
 const (
 	ProviderClaude      = "claude"
 	ProviderAntigravity = "antigravity"
 )
-
-// Price is a cost already evaluated by a provider's own date-effective rate
-// card, split into the same categories as the Codex estimator (nano-USD).
-type Price struct {
-	Priced                                  bool
-	RegularNano, CachedNano, CacheWriteNano int64
-	OutputNano                              int64
-	ReasonKind, Reason                      string
-}
 
 // Entry is one saved request in the shape shared by every dashboard query.
 type Entry struct {
@@ -40,21 +31,39 @@ type Entry struct {
 	Precision   string
 	TokenSource string
 	Usage       model.TokenUsage
-	Price       Price
+	Price       pricing.Cost
 	// API is set on a request billed through an API (a relay or an API key)
 	// rather than a subscription.
 	API bool
 }
 
-// ScanInfo is the latest scan summary kept in the ledger state table.
-type ScanInfo map[string]any
+// totals are the counts of one request as both ledgers save them. Input is
+// what no cache took part in, and Output leaves out Reasoning.
+type totals struct {
+	Input         int64 `json:"input_tokens"`
+	Cached        int64 `json:"cached_input_tokens"`
+	CacheCreation int64 `json:"cache_creation_input_tokens"`
+	Output        int64 `json:"output_tokens"`
+	Reasoning     int64 `json:"reasoning_output_tokens"`
+	Total         int64 `json:"total_tokens"`
+}
+
+func newTotals(input, cached, cacheCreation, output, reasoning int64) totals {
+	return totals{input, cached, cacheCreation, output, reasoning, input + cached + cacheCreation + output + reasoning}
+}
+
+// usage is the counts as every dashboard query has them, where a part is
+// within what it is part of.
+func (t totals) usage() model.TokenUsage {
+	return model.TokenUsage{
+		Input: t.Input + t.Cached + t.CacheCreation, CachedInput: t.Cached, CacheWriteInput: t.CacheCreation,
+		Output: t.Output + t.Reasoning, ReasoningOutput: t.Reasoning, Total: t.Total,
+	}
+}
 
 type Provider struct {
 	Name  string
 	Label string
-	// ScanInterval is the time between background scans, from which a scan
-	// reports when the next one runs. Set it before the first scan.
-	ScanInterval time.Duration
 	// Location is the measurement time zone, whose days dated rates are
 	// matched on. Set it before the first load; unset is the system's.
 	Location *time.Location
@@ -83,7 +92,6 @@ type Provider struct {
 func (p *Provider) Close() error { return p.ledger.Close() }
 
 func (p *Provider) location() *time.Location { return cmp.Or(p.Location, time.Local) }
-func (p *Provider) Path() string             { return p.ledger.path }
 func (p *Provider) Busy() bool               { return p.busy.Load() }
 
 // Revision changes whenever the in-memory view of the ledger is reloaded.
@@ -142,13 +150,13 @@ func (p *Provider) Scan(ctx context.Context) error {
 	p.busy.Store(true)
 	defer p.busy.Store(false)
 	err := p.scan(ctx)
+	if reloadErr := p.reload(ctx, false); err == nil {
+		err = reloadErr
+	}
 	if err != nil {
 		p.lastErr.Store(err.Error())
 	} else {
 		p.lastErr.Store("")
-	}
-	if reloadErr := p.reload(ctx, false); err == nil {
-		err = reloadErr
 	}
 	return err
 }
@@ -158,28 +166,19 @@ func (p *Provider) Scan(ctx context.Context) error {
 func (l *ledgerDB) contentDigest(ctx context.Context) ([sha256.Size]byte, error) {
 	var sum [sha256.Size]byte
 	h := sha256.New()
-	rows, err := l.db.QueryContext(ctx, `SELECT id,payload FROM records ORDER BY rowid`)
-	if err != nil {
-		return sum, err
-	}
-	for rows.Next() {
-		var id, payload []byte
+	if err := sqlitedb.Each(ctx, l.db, func(rows *sql.Rows) error {
+		var id, payload sql.RawBytes
 		if err := rows.Scan(&id, &payload); err != nil {
-			rows.Close()
-			return sum, err
+			return err
 		}
 		writeField(h, id)
 		writeField(h, payload)
-	}
-	if err := rows.Close(); err != nil {
-		return sum, err
-	}
-	if err := rows.Err(); err != nil {
+		return nil
+	}, `SELECT id,payload FROM records ORDER BY rowid`); err != nil {
 		return sum, err
 	}
 	var overrides []byte
-	err = l.db.QueryRowContext(ctx, `SELECT payload FROM state WHERE id='pricing-overrides'`).Scan(&overrides)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if _, err := sqlitedb.Row(ctx, l.db, []any{&overrides}, `SELECT payload FROM state WHERE id='pricing-overrides'`); err != nil {
 		return sum, err
 	}
 	writeField(h, overrides)
@@ -196,17 +195,16 @@ func writeField(h hash.Hash, value []byte) {
 	h.Write(value)
 }
 
-func (p *Provider) ScanInfo(ctx context.Context) ScanInfo {
-	var info ScanInfo
-	if found, err := p.ledger.state(ctx, "scan", &info); err != nil || !found {
-		return nil
+// Problems are what the latest scan could not read or count: why it failed,
+// and what it came across.
+func (p *Provider) Problems(ctx context.Context) []string {
+	var out []string
+	if failure := p.LastError(); failure != "" {
+		out = append(out, failure)
 	}
-	return info
+	var scan scanInfo
+	if found, err := p.ledger.state(ctx, "scan", &scan); err == nil && found {
+		out = append(out, scan.Issues...)
+	}
+	return out
 }
-
-// usdNano converts tokens × USD-per-million into nano-USD.
-func usdNano(tokens int64, perMillion float64) int64 {
-	return int64(math.Round(float64(tokens) * perMillion * 1000))
-}
-
-func unpriced(kind, reason string) Price { return Price{ReasonKind: kind, Reason: reason} }

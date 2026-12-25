@@ -121,7 +121,7 @@ func TestDiscoveryDoesNotResolveUnverifiedOrAmbiguousFiles(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "partial header":
-				if err := os.WriteFile(actual, []byte(`{"type":"session_meta","payload":{"id":"wanted"}}`), 0o600); err != nil {
+				if err := os.WriteFile(actual, []byte(`{"type":"session_meta","payload":{"id":"wanted"}`), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}

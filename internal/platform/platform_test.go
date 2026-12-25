@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"tokenusage/internal/statedir"
 )
 
 // A service that ends removes its own record, not that of the service that
@@ -48,33 +50,33 @@ func TestProcessRunsExecutableComparesTheProgram(t *testing.T) {
 	}
 }
 
-func TestValidatePurgeStateDirRequiresExactMarker(t *testing.T) {
+// Uninstall removes only this program, and a whole folder only when it is
+// marked as the service folder.
+func TestCheckRemoval(t *testing.T) {
 	dir := t.TempDir()
-	if err := ValidatePurgeStateDir(dir); err == nil {
-		t.Fatal("expected missing marker rejection")
-	}
-	if err := os.WriteFile(filepath.Join(dir, ".token-usage-state"), []byte("wrong\n"), 0o600); err != nil {
+	program := filepath.Join(dir, "token-usage")
+	if err := checkRemoval(program, dir, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidatePurgeStateDir(dir); err == nil {
-		t.Fatal("expected invalid marker rejection")
+	if err := checkRemoval(filepath.Join(dir, "other"), dir, false); err == nil {
+		t.Fatal("another program is removed")
 	}
-	if err := os.WriteFile(filepath.Join(dir, ".token-usage-state"), []byte("token-usage-state-v1\n"), 0o600); err != nil {
+	if err := checkRemoval(program, dir, true); err == nil {
+		t.Fatal("a folder without the marker is removed")
+	}
+	if err := statedir.Mark(dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidatePurgeStateDir(dir); err != nil {
+	if err := checkRemoval(program, dir, true); err != nil {
 		t.Fatal(err)
 	}
-}
-
-func TestValidatePurgeStateDirRejectsBroadDirectories(t *testing.T) {
-	root := filepath.Clean(filepath.VolumeName(t.TempDir()) + string(os.PathSeparator))
-	if err := ValidatePurgeStateDir(root); err == nil {
-		t.Fatal("expected filesystem root rejection")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if err := statedir.Mark(home); err != nil {
+		t.Fatal(err)
 	}
-	if home, err := os.UserHomeDir(); err == nil {
-		if err := ValidatePurgeStateDir(home); err == nil {
-			t.Fatal("expected user home rejection")
-		}
+	if err := checkRemoval(program, home, true); err == nil {
+		t.Fatal("the home folder is removed")
 	}
 }

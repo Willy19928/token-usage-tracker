@@ -46,7 +46,7 @@ function removeStorage(key) {
   try { localStorage.removeItem(key); } catch {}
 }
 
-function normalizeDisplayPreferences(value = {}) {
+function normalizeDisplayPreferences(value) {
   const normalized = { ...DISPLAY_PREFERENCE_DEFAULTS };
   for (const [key, allowed] of Object.entries(DISPLAY_PREFERENCE_VALUES)) {
     if (allowed.includes(value?.[key])) normalized[key] = value[key];
@@ -55,11 +55,8 @@ function normalizeDisplayPreferences(value = {}) {
 }
 
 function loadDisplayPreferences() {
-  let saved = {};
-  try { saved = JSON.parse(readStorage(DISPLAY_PREFERENCES_KEY) || "{}"); } catch {}
-  if (!saved || typeof saved !== "object" || Array.isArray(saved)) saved = {};
-  const legacyTheme = readStorage("token-usage-theme");
-  if (!DISPLAY_PREFERENCE_VALUES.theme.includes(saved?.theme) && ["light", "dark"].includes(legacyTheme)) saved.theme = legacyTheme;
+  let saved;
+  try { saved = JSON.parse(readStorage(DISPLAY_PREFERENCES_KEY)); } catch {}
   return normalizeDisplayPreferences(saved);
 }
 
@@ -82,11 +79,7 @@ function applyDisplayPreferences({ persist = false } = {}) {
   if (displayPreferences.motion === "system") root.removeAttribute("data-motion");
   else root.dataset.motion = displayPreferences.motion;
 
-  if (persist) {
-    writeStorage(DISPLAY_PREFERENCES_KEY, JSON.stringify(displayPreferences));
-    if (displayPreferences.theme === "system") removeStorage("token-usage-theme");
-    else writeStorage("token-usage-theme", displayPreferences.theme);
-  }
+  if (persist) writeStorage(DISPLAY_PREFERENCES_KEY, JSON.stringify(displayPreferences));
   syncSettingsForm();
 }
 
@@ -99,7 +92,6 @@ function updateDisplayPreference(key, value) {
 function resetDisplayPreferences() {
   displayPreferences = { ...DISPLAY_PREFERENCE_DEFAULTS };
   removeStorage(DISPLAY_PREFERENCES_KEY);
-  removeStorage("token-usage-theme");
   applyDisplayPreferences();
   toast(t("settings.resetComplete"));
 }
@@ -107,7 +99,7 @@ function resetDisplayPreferences() {
 const state = {
   provider: "all",
   view: "overview",
-  viewVisited: { overview: true, daily: false, details: false, limits: false },
+  viewVisited: { overview: true },
   overviewRange: "7d",
   customRange: null,
   customRangeLoading: false,
@@ -115,8 +107,6 @@ const state = {
   detailRange: "30d",
   detailDimension: "model",
   filters: {},
-  status: null,
-  overview: null,
   hourlyLoaded: false,
   hourlyDate: "",
   hourlyNavigationDirection: 0,
@@ -133,8 +123,6 @@ const state = {
   filterOptions: null,
   dataRevision: null,
   pendingDataRefresh: false,
-  statusQualityNotes: [],
-  dataQualityNotes: [],
   sessionSearch: "",
   sessionView: "list", treeOffset: 0, treeItems: [], treeCollapsed: new Set(),
   limitsDays: 7,
@@ -142,11 +130,10 @@ const state = {
   limitsHiddenSeries: new Set(),
   limitsShowUnknown: false,
   limitsKind: "fiveHour",
-  limitsOverview: null,
   limitsAccount: null,
   limitsHistoryLimit: {},
   limits: null,
-  requestSerial: { overview: 0, hourly: 0, hourlyContext: 0, daily: 0, day: 0, breakdown: 0, sessions: 0, estimates: 0, limits: 0 }
+  requestSerial: { overview: 0, hourly: 0, hourlyContext: 0, daily: 0, day: 0, breakdown: 0, sessions: 0, limits: 0 }
 };
 
 const responseCache = new Map();
@@ -154,15 +141,15 @@ const inflightRequests = new Map();
 const DATA_CACHE_TTL = 5 * 60_000;
 const VISIBLE_STATUS_POLL_MS = 30_000;
 const HIDDEN_STATUS_POLL_MS = 10 * 60_000;
-const LIMITS_REFRESH_MS = 60_000;
-const LIMITS_HISTORY_PAGE = 30;
-const LIMIT_PROVIDERS = ["codex", "claude", "antigravity"];
+const TREE_PAGE = 20;
+// The name the service gives to usage without one.
+const UNKNOWN = "未知";
+const nameText = (name) => name === UNKNOWN ? t("common.unknown") : name;
 let cacheGeneration = 0;
 let statusPollTimer = null;
 let statusPollRunning = false;
 let sessionSearchTimer = null;
 let hourlyContextTimer = null;
-let limitsRefreshTimer = null;
 
 const reducedMotion = () => displayPreferences.motion === "reduce" || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 const pad2 = (value) => String(value).padStart(2, "0");
@@ -177,8 +164,7 @@ const addDays = (value, amount) => {
   return date;
 };
 let measurementTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-const measuredDateKey = (date) => { const p=Object.fromEntries(new Intl.DateTimeFormat("en-CA", { timeZone: measurementTimezone, year:"numeric",month:"2-digit",day:"2-digit" }).formatToParts(date).map(x=>[x.type,x.value]));return `${p.year}-${p.month}-${p.day}`; };
-const todayKey = () => measuredDateKey(new Date());
+const isDateKey = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value || "") && dateKey(dateFromKey(value)) === value;
 const measuredMinute = (date) => {
   const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
     timeZone: measurementTimezone, year: "numeric", month: "2-digit", day: "2-digit",
@@ -186,6 +172,8 @@ const measuredMinute = (date) => {
   }).formatToParts(date).map((part) => [part.type, part.value]));
   return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
 };
+const measuredDateKey = (date) => measuredMinute(date).slice(0, 10);
+const todayKey = () => measuredDateKey(new Date());
 // When a calendar day starts in the measurement time zone, whichever offset
 // is in effect then and even when clocks skip its midnight.
 function measuredDayStart(key) {
@@ -201,16 +189,12 @@ const emptyUsage = () => ({ input: 0, cached_input: 0, cache_write_input: 0, out
 const usageTotal = (usage = {}) => Number(usage.total || (Number(usage.input || 0) + Number(usage.output || 0)) || 0);
 
 function latestCompleteHour(now = new Date()) {
-  const parts = Object.fromEntries(new Intl.DateTimeFormat("en",{timeZone:measurementTimezone,minute:"2-digit",second:"2-digit"}).formatToParts(now).map(p=>[p.type,p.value]));
-  return new Date(now.getTime() - Number(parts.minute)*60000 - Number(parts.second)*1000 - now.getMilliseconds() - 3600000);
+  const minutes = Number(measuredMinute(now).slice(-2));
+  return new Date(Math.floor(now.getTime() / 60_000) * 60_000 - minutes * 60_000 - 3600_000);
 }
 
 function normalizeHourlyDate(value, now = new Date()) {
-  const fallback = measuredDateKey(latestCompleteHour(now));
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value || ""))) return fallback;
-  const parsed = dateFromKey(value);
-  if (Number.isNaN(parsed.getTime()) || dateKey(parsed) !== value || value > measuredDateKey(now)) return fallback;
-  return value;
+  return isDateKey(value) && value <= measuredDateKey(now) ? value : measuredDateKey(latestCompleteHour(now));
 }
 
 function hourlyWindow(selectedDate = state.hourlyDate, now = new Date()) {
@@ -308,18 +292,9 @@ function queryCustomRange(event) {
 function syncRangeControls() {
   syncCustomRangeControls();
   const selectedDate = state.filters.date || "";
-  $$('[data-overview-range]').forEach((button) => {
-    const selected = !selectedDate && button.dataset.overviewRange === state.overviewRange;
-    button.classList.toggle("selected", selected);
-    button.setAttribute("aria-pressed", String(selected));
-  });
-  $$('[data-detail-range]').forEach((button) => {
-    const selected = !selectedDate && button.dataset.detailRange === state.detailRange;
-    button.classList.toggle("selected", selected);
-    button.setAttribute("aria-pressed", String(selected));
-  });
+  markChosen($$("[data-overview-range]"), (button) => !selectedDate && button.dataset.overviewRange === state.overviewRange, { aria: "aria-pressed", roving: false });
+  markChosen($$("[data-detail-range]"), (button) => !selectedDate && button.dataset.detailRange === state.detailRange, { aria: "aria-pressed", roving: false });
   const picker = $("#detailDatePicker");
-  if (!picker) return;
   picker.value = selectedDate;
   picker.max = todayKey();
   $(".details-date-picker").classList.toggle("selected", Boolean(selectedDate));
@@ -345,7 +320,7 @@ const fullToken = (value = 0) => i18n.formatNumber(Number(value || 0));
 const formatUSD = (value = "0") => {
   const amount = Number(value || 0);
   if (!Number.isFinite(amount)) return "—";
-  const digits = amount >= 100 ? 2 : amount >= 1 ? 2 : amount >= .01 ? 3 : 6;
+  const digits = amount >= 1 ? 2 : amount >= .01 ? 3 : 6;
   return `$${amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: digits })}`;
 };
 const formatPercent = (value = 0) => `${(Number(value || 0) * 100).toFixed(1)}%`;
@@ -367,7 +342,7 @@ const confidenceLabel = (value) => {
 
 async function api(path, options = {}) {
   const method = String(options.method || "GET").toUpperCase();
-  const cacheable = method === "GET" && !path.startsWith("/api/v1/status") && !path.startsWith("/api/v1/warnings") && !path.startsWith("/api/v1/updates") && !path.startsWith("/api/v1/limits");
+  const cacheable = method === "GET" && !/^\/api\/v1\/(status|warnings|updates|limits)/.test(path);
   const requestGeneration = cacheGeneration;
   const key = `${requestGeneration}:${method} ${path}`;
   if (cacheable) {
@@ -400,6 +375,8 @@ async function api(path, options = {}) {
   }
 }
 
+const send = (path, body, method = "POST") => api(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
 function invalidateDataCache() {
   cacheGeneration += 1;
   responseCache.clear();
@@ -420,10 +397,9 @@ function filterQuery(extra = {}, filters = state.filters) {
 }
 
 function apiURL(path, extra = {}, filters = state.filters) {
-  const query = filterQuery({ ...extra, provider: state.provider, ...(["/api/v1/cost-estimate", "/api/v1/sessions", "/api/v1/session-estimates", "/api/v1/session-tree"].includes(path) ? { cost_basis: "codex_fast_weighted" } : {}) }, filters);
+  const query = filterQuery({ ...extra, provider: state.provider }, filters);
   return query ? `${path}?${query}` : path;
 }
-
 
 function modesFor(row = {}) {
   if (row.modes) return row.modes;
@@ -474,9 +450,8 @@ function reasonText(kind, detail) {
   return translated === key ? serverText(detail) || kind : translated;
 }
 
-function reasonSummary(estimate = {}) {
-  return [...new Set((estimate.reasons || []).map((reason) => reasonText(reason.kind)))].join(i18n.getLocale() === "en" ? ", " : "、");
-}
+const joinList = (items) => items.join(i18n.getLocale() === "en" ? ", " : "、");
+const reasonSummary = (estimate = {}) => joinList([...new Set((estimate.reasons || []).map((reason) => reasonText(reason.kind)))]);
 
 function toast(message, isError = false) {
   const node = $("#toast");
@@ -487,16 +462,29 @@ function toast(message, isError = false) {
   toast.timer = setTimeout(() => node.classList.add("hidden"), 4200);
 }
 
-function renderQualityBanner() {
-  const banner = $("#coverageBanner");
-  const notes = [...new Set([...state.statusQualityNotes, ...state.dataQualityNotes].filter(Boolean))];
-  banner.classList.toggle("hidden", notes.length === 0);
-  $("#coverageText").textContent = notes.join("；");
+// Marks the chosen one of a group of buttons. A group the arrow keys go
+// through keeps only that one in the tab order.
+function markChosen(buttons, isChosen, { name = "selected", aria = "aria-selected", roving = true } = {}) {
+  for (const button of buttons) {
+    const chosen = isChosen(button);
+    button.classList.toggle(name, chosen);
+    button.setAttribute(aria, String(chosen));
+    if (roving) button.tabIndex = chosen ? 0 : -1;
+  }
+}
+
+// The place in a row of count buttons a key moves to, or undefined for a key
+// that does not move.
+function keyTarget(event, current, count, { wrap = false } = {}) {
+  const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+  const next = event.key === "Home" ? 0 : event.key === "End" ? count - 1 : step && current + step;
+  if (next === undefined) return undefined;
+  event.preventDefault();
+  return wrap ? (next + count) % count : Math.max(0, Math.min(count - 1, next));
 }
 
 async function loadStatus() {
   const payload = await api("/api/v1/status");
-  state.status = payload;
   const status = payload.status || {};
   if (status.accounting_timezone && status.accounting_timezone !== measurementTimezone) {
     measurementTimezone = status.accounting_timezone;
@@ -527,20 +515,22 @@ async function loadStatus() {
   $(".scan-icon").classList.toggle("spin", Boolean(payload.scanning));
 
   const notes = [];
-  if (status.accounting_upgrade_note) notes.push(t("accounting.upgradeNote"));
   if (status.warning_count) notes.push(t("dynamic.warningCount", { count: i18n.formatNumber(status.warning_count) }));
   for (const home of status.codex_homes || []) {
     if (home.warning) notes.push(serverText(home.warning));
   }
-  state.statusQualityNotes = notes;
-  renderQualityBanner();
+  for (const { label, problems } of payload.ledgers || []) {
+    for (const problem of problems || []) notes.push(t("dynamic.sourceProblem", { source: label, problem: serverText(problem) }));
+  }
+  $("#coverageBanner").classList.toggle("hidden", !notes.length);
+  $("#coverageText").textContent = [...new Set(notes)].join(i18n.getLocale() === "en" ? "; " : "；");
   return changed;
 }
 
 function hydrateSelect(selector, items, placeholder) {
   const select = $(selector);
   const selected = select.value || state.filters[Object.entries(FILTER_FIELDS).find(([, item]) => item.selector === selector)?.[0]] || "";
-  const values = [...new Set((items || []).map((item) => typeof item === "string" ? item : item.key).filter((key) => key && key !== "未知" && key !== "Unknown"))];
+  const values = (items || []).filter((value) => value !== UNKNOWN);
   select.innerHTML = `<option value="">${escapeHTML(placeholder)}</option>${values.map((value) => `<option value="${escapeHTML(value)}">${escapeHTML(value)}</option>`).join("")}`;
   if (values.includes(selected)) select.value = selected;
 }
@@ -582,10 +572,7 @@ function renderFilterChips() {
   }).join("");
   $$('[data-remove-filter]').forEach((button) => button.addEventListener("click", () => {
     delete state.filters[button.dataset.removeFilter];
-    resetDataSelections();
-    renderFilterChips();
-    syncFilterForm();
-    loadCurrentView();
+    filtersChanged();
   }));
   syncRangeControls();
 }
@@ -596,19 +583,23 @@ function syncFilterForm() {
 }
 
 function resetDataSelections() {
+  const date = state.filters.date || "";
   state.hourlyPointDate = "";
   state.pulseDate = "";
-  const filteredDate = state.filters.date || "";
-  const parsed = dateFromKey(filteredDate);
-  if (filteredDate && !Number.isNaN(parsed.getTime()) && dateKey(parsed) === filteredDate) {
-    state.hourlyDate = filteredDate;
-    state.monthCursor = monthStart(parsed);
-    state.selectedDate = filteredDate;
-    state.dailyInitialSelection = false;
-    return;
+  state.selectedDate = date;
+  state.dailyInitialSelection = !date;
+  if (date) {
+    state.hourlyDate = date;
+    state.monthCursor = monthStart(dateFromKey(date));
   }
-  state.selectedDate = "";
-  state.dailyInitialSelection = true;
+}
+
+// Shows the filters as they now are and loads what they select.
+function filtersChanged() {
+  resetDataSelections();
+  syncFilterForm();
+  renderFilterChips();
+  loadCurrentView();
 }
 
 function applyFiltersFromForm() {
@@ -619,18 +610,8 @@ function applyFiltersFromForm() {
     if (value) filters[key] = value;
   }
   state.filters = filters;
-  resetDataSelections();
-  renderFilterChips();
   closeDialog($("#filterSheet"));
-  loadCurrentView();
-}
-
-function clearAllFilters() {
-  state.filters = {};
-  resetDataSelections();
-  syncFilterForm();
-  renderFilterChips();
-  loadCurrentView();
+  filtersChanged();
 }
 
 function setLoading(element, label = null) {
@@ -669,12 +650,10 @@ async function loadOverview({ preserve = false } = {}) {
   await Promise.all([
     api(apiURL("/api/v1/summary", bounds)).then((summary) => {
       if (serial !== state.requestSerial.overview) return;
-      state.overview = { ...(state.overview || {}), summary };
       renderOverviewSummary(summary);
     }).catch((error) => { firstError ||= error; }),
-    api(apiURL("/api/v1/cost-estimate", { ...bounds, bucket: "day", ...(custom ? { fill_days: "0" } : {}) })).then((cost) => {
+    api(apiURL("/api/v1/cost-estimate", { ...bounds, ...(custom ? { fill_days: "0" } : {}) })).then((cost) => {
       if (serial !== state.requestSerial.overview) return;
-      state.overview = { ...(state.overview || {}), cost };
       renderOverviewCost(cost);
     }).catch((error) => { firstError ||= error; })
   ]);
@@ -846,7 +825,7 @@ function renderHourlyContext(report, point) {
     const modelEstimate = item.estimate || {};
     const modelCost = estimateTokens(modelEstimate) && !Number(modelEstimate.priced_tokens || 0)
       ? t("dynamic.unpriced") : estimateDisplay(modelEstimate);
-    return `<span class="hourly-model-chip" title="${escapeHTML(`${serverText(item.key)} · ${fullToken(tokens)} Token · ${modelCost}`)}"><strong>${escapeHTML(serverText(item.key) || t("common.unknownModel"))}</strong><small>${escapeHTML(`${formatToken(tokens)} · ${modelCost}`)}</small></span>`;
+    return `<span class="hourly-model-chip" title="${escapeHTML(`${nameText(item.key)} · ${fullToken(tokens)} Token · ${modelCost}`)}"><strong>${escapeHTML(nameText(item.key))}</strong><small>${escapeHTML(`${formatToken(tokens)} · ${modelCost}`)}</small></span>`;
   }).join("") + (models.length > visibleModels.length ? `<span class="hourly-model-more">${escapeHTML(t("hourly.moreModels", { count: i18n.formatNumber(models.length - visibleModels.length) }))}</span>` : "")
     : `<span class="hourly-placeholder">${escapeHTML(t("hourly.noModels"))}</span>`;
 
@@ -953,12 +932,7 @@ function renderHourlyLine(points) {
     const selectedPoint = points[index];
     if (!selectedPoint) return;
     state.hourlyPointDate = selectedPoint.date;
-    $$('[data-hour-point]', pointLayer).forEach((button) => {
-      const selected = Number(button.dataset.hourPoint) === index;
-      button.classList.toggle("selected", selected);
-      button.setAttribute("aria-pressed", String(selected));
-      button.tabIndex = selected ? 0 : -1;
-    });
+    markChosen($$("[data-hour-point]", pointLayer), (button) => Number(button.dataset.hourPoint) === index, { aria: "aria-pressed" });
     const guide = $("#hourSelectionGuide");
     guide?.setAttribute("x1", coordinates[index].x.toFixed(2));
     guide?.setAttribute("x2", coordinates[index].x.toFixed(2));
@@ -971,10 +945,7 @@ function renderHourlyLine(points) {
     button.addEventListener("focus", () => selectPoint(index, { immediateContext: true }));
     button.addEventListener("click", () => selectPoint(index, { immediateContext: true }));
     button.addEventListener("keydown", (event) => {
-      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-      event.preventDefault();
-      const next = event.key === "Home" ? 0 : event.key === "End" ? points.length - 1 : Math.max(0, Math.min(points.length - 1, index + (event.key === "ArrowRight" ? 1 : -1)));
-      $(`[data-hour-point="${next}"]`, pointLayer)?.focus();
+      $(`[data-hour-point="${keyTarget(event, index, points.length)}"]`, pointLayer)?.focus();
     });
   });
   let scrubIndex = -1;
@@ -1000,13 +971,7 @@ function renderHourlyLine(points) {
 }
 
 function switchTrendView(next) {
-  if (!["hourly", "daily"].includes(next)) return;
-  $$('[data-trend-view]').forEach((button) => {
-    const selected = button.dataset.trendView === next;
-    button.classList.toggle("selected", selected);
-    button.setAttribute("aria-selected", String(selected));
-    button.tabIndex = selected ? 0 : -1;
-  });
+  markChosen($$("[data-trend-view]"), (button) => button.dataset.trendView === next);
   $("#trendHourlyPane").hidden = next !== "hourly";
   $("#trendDailyPane").hidden = next !== "daily";
   if (next === "hourly" && state.hourlyPoints.length) renderHourlyLine(state.hourlyPoints);
@@ -1026,8 +991,6 @@ function renderOverviewSummary(summary) {
     ["Input", usage.input], ["Cached", usage.cached_input], ["Cache Write", usage.cache_write_input],
     ["Output", usage.output], ["Reasoning", usage.reasoning_output]
   ].map(([label, value]) => `<span>${label}<b title="${fullToken(value)}">${formatToken(value)}</b></span>`).join("");
-  state.dataQualityNotes = [];
-  renderQualityBanner();
 }
 
 function renderOverviewCost(cost) {
@@ -1050,8 +1013,7 @@ function renderPulse(allPoints) {
   let points = allPoints;
   const limited = points.length > 90;
   if (limited) points = points.slice(-90);
-  const caption = $("#pulseCaption");
-  if (caption) caption.textContent = limited ? t("dynamic.pulseLimited")
+  $("#pulseCaption").textContent = limited ? t("dynamic.pulseLimited")
     : state.overviewRange === "custom" && !state.filters.date ? t("range.pulseCaption") : t("pulse.caption");
   const belt = $("#pulseBelt");
   if (!points.length) {
@@ -1076,24 +1038,15 @@ function renderPulse(allPoints) {
   }).join("");
   const selectPoint = (date) => {
     state.pulseDate = date;
-    $$('[data-pulse-date]', belt).forEach((button) => {
-      const selected = button.dataset.pulseDate === date;
-      button.classList.toggle("selected", selected);
-      button.setAttribute("aria-selected", String(selected));
-      button.tabIndex = selected ? 0 : -1;
-    });
+    markChosen($$("[data-pulse-date]", belt), (button) => button.dataset.pulseDate === date);
     renderPulseInspector(points.find((point) => point.date === date));
   };
   $$('[data-pulse-date]', belt).forEach((button) => {
     button.addEventListener("click", () => selectPoint(button.dataset.pulseDate));
     button.addEventListener("focus", () => selectPoint(button.dataset.pulseDate));
     button.addEventListener("keydown", (event) => {
-      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-      event.preventDefault();
-      const buttons = $$('[data-pulse-date]', belt);
-      const current = buttons.indexOf(button);
-      const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : Math.max(0, Math.min(buttons.length - 1, current + (event.key === "ArrowRight" ? 1 : -1)));
-      buttons[next].focus();
+      const buttons = $$("[data-pulse-date]", belt);
+      buttons[keyTarget(event, buttons.indexOf(button), buttons.length)]?.focus();
     });
   });
   renderPulseInspector(points.find((point) => point.date === state.pulseDate));
@@ -1132,7 +1085,7 @@ function renderOverviewModels(models) {
     const total = usageTotal(item.usage);
     const cost = estimateDisplay(item.estimate);
     const coverage = estimateTokens(item.estimate) ? formatPercent(item.estimate.coverage_ratio) : t("dynamic.unpriced");
-    return `<div class="rank-row"><span class="rank-name" title="${escapeHTML(serverText(item.key))}">${escapeHTML(serverText(item.key))}</span><span class="rank-signal" aria-hidden="true"><i style="width:${Math.max(1, total / max * 100)}%"></i></span><span class="rank-value" title="${fullToken(total)} Token">${formatToken(usageTotal(item.usage))}<small class="mode-fast">Fast ${formatToken(usageTotal(modesFor(item).fast))}</small><small>${cost} · ${coverage}</small></span></div>`;
+    return `<div class="rank-row"><span class="rank-name" title="${escapeHTML(nameText(item.key))}">${escapeHTML(nameText(item.key))}</span><span class="rank-signal" aria-hidden="true"><i style="width:${Math.max(1, total / max * 100)}%"></i></span><span class="rank-value" title="${fullToken(total)} Token">${formatToken(usageTotal(item.usage))}<small class="mode-fast">Fast ${formatToken(usageTotal(modesFor(item).fast))}</small><small>${cost} · ${coverage}</small></span></div>`;
   }).join("");
 }
 
@@ -1146,7 +1099,7 @@ async function loadDaily({ preserve = false } = {}) {
   if (!preserve) $("#calendarGrid").innerHTML = `<div class="empty-state">${escapeHTML(t("dynamic.monthLoading"))}</div>`;
   $("#view-daily").setAttribute("aria-busy", "true");
   try {
-    const report = await api(apiURL("/api/v1/cost-estimate", { ...bounds, bucket: "day", date: "" }));
+    const report = await api(apiURL("/api/v1/cost-estimate", { ...bounds, date: "" }));
     if (serial !== state.requestSerial.daily) return;
     if (state.dailyInitialSelection && !(report.points || []).some((point) => usageTotal(point.usage) > 0)) {
       // Finding the latest active day only needs the lightweight token series;
@@ -1154,7 +1107,7 @@ async function loadDaily({ preserve = false } = {}) {
       const history = await api(apiURL("/api/v1/timeseries", { bucket: "day", date: "" }));
       if (serial !== state.requestSerial.daily) return;
       const latestPoint = [...(history.points || [])].reverse().find((point) => usageTotal(point.usage) > 0);
-      const latest = latestPoint && (latestPoint.date || dateKey(new Date(latestPoint.time)));
+      const latest = latestPoint?.date;
       state.dailyInitialSelection = false;
       if (latest && !latest.startsWith(bounds.since.slice(0, 7))) {
         state.monthCursor = monthStart(dateFromKey(latest));
@@ -1177,10 +1130,7 @@ async function loadDaily({ preserve = false } = {}) {
 }
 
 function chooseDailySelection(points) {
-  const selected = state.selectedDate && dateFromKey(state.selectedDate);
-  if (selected && !Number.isNaN(selected.getTime())
-    && selected.getFullYear() === state.monthCursor.getFullYear()
-    && selected.getMonth() === state.monthCursor.getMonth()) return;
+  if (inShownMonth(state.selectedDate)) return;
   const today = points.find((point) => point.date === todayKey());
   if (today && usageTotal(today.usage) > 0) {
     state.selectedDate = today.date;
@@ -1189,10 +1139,11 @@ function chooseDailySelection(points) {
   state.selectedDate = [...points].reverse().find((point) => usageTotal(point.usage) > 0)?.date || today?.date || points[0]?.date || "";
 }
 
+const inShownMonth = (date) => date.slice(0, 7) === dateKey(state.monthCursor).slice(0, 7);
+
 function syncDailyNavigator() {
   const picker = $("#dailyDatePicker");
-  const fallback = dateKey(state.monthCursor);
-  picker.value = state.selectedDate || fallback;
+  picker.value = state.selectedDate || dateKey(state.monthCursor);
   picker.max = todayKey();
   syncDatePickerDisplay("dailyDate", picker.value);
   $("#nextMonth").disabled = state.monthCursor >= currentMonth();
@@ -1201,7 +1152,6 @@ function syncDailyNavigator() {
 
 function syncDatePickerDisplay(prefix, value) {
   const date = dateFromKey(value);
-  if (!value || Number.isNaN(date.getTime()) || dateKey(date) !== value) return;
   $(`#${prefix}Year`).textContent = i18n.formatDate(date, { year: "numeric" });
   $(`#${prefix}Label`).textContent = i18n.formatDate(date, { month: "short", day: "numeric" });
 }
@@ -1219,19 +1169,16 @@ function enableNativeDatePicker(picker) {
 }
 
 function navigateDailyDate(value) {
-  const parsed = dateFromKey(value);
-  if (!value || Number.isNaN(parsed.getTime()) || dateKey(parsed) !== value || value > todayKey()) {
+  if (!isDateKey(value) || value > todayKey()) {
     syncDailyNavigator();
     return;
   }
-  const sameMonth = parsed.getFullYear() === state.monthCursor.getFullYear() && parsed.getMonth() === state.monthCursor.getMonth();
   state.dailyInitialSelection = false;
-  if (sameMonth && state.monthReport) {
+  if (inShownMonth(value) && state.monthReport) {
     selectCalendarDate(value);
-    syncDailyNavigator();
     return;
   }
-  state.monthCursor = monthStart(parsed);
+  state.monthCursor = monthStart(dateFromKey(value));
   state.selectedDate = value;
   loadDaily();
 }
@@ -1258,7 +1205,7 @@ function renderCalendar(report) {
   while (cells.length % 7) cells.push(`<span class="calendar-blank" aria-hidden="true"></span>`);
   const grid = $("#calendarGrid");
   grid.innerHTML = cells.join("");
-  const monthlyTokens = usageTotal(report.summary?.usage) || points.reduce((sum, point) => sum + usageTotal(point.usage), 0);
+  const monthlyTokens = points.reduce((sum, point) => sum + usageTotal(point.usage), 0);
   $("#monthSummary").textContent = `${modeText({usage: {total: monthlyTokens}, modes: report.modes})} / ${estimateDisplay(report.summary)}`;
   $$('[data-calendar-date]', grid).forEach((button) => {
     button.addEventListener("click", () => selectCalendarDate(button.dataset.calendarDate));
@@ -1287,23 +1234,16 @@ function selectCalendarDate(date) {
   }
   state.selectedDate = date;
   syncDailyNavigator();
-  $$('[data-calendar-date]').forEach((button) => {
-    const selected = button.dataset.calendarDate === date;
-    button.classList.toggle("selected", selected);
-    button.setAttribute("aria-selected", String(selected));
-    button.tabIndex = selected ? 0 : -1;
-  });
-  const point = state.monthReport?.points?.find((item) => item.date === date);
-  renderDayDetail(point || { date, usage: emptyUsage(), estimate: {} }, null);
+  markChosen($$("[data-calendar-date]"), (button) => button.dataset.calendarDate === date);
   loadDailySelection(date);
 }
 
 async function loadDailySelection(date) {
   const serial = ++state.requestSerial.day;
   const point = state.monthReport?.points?.find((item) => item.date === date) || { date, usage: emptyUsage(), estimate: {} };
-  renderDayDetail(point, null, true);
+  renderDayDetail(point, null);
   try {
-    const report = await api(apiURL("/api/v1/cost-estimate", { since: date, until: dateKey(addDays(date, 1)), bucket: "day", date: "" }));
+    const report = await api(apiURL("/api/v1/cost-estimate", { since: date, until: dateKey(addDays(date, 1)), date: "" }));
     if (serial !== state.requestSerial.day || date !== state.selectedDate) return;
     renderDayDetail(report.points?.find((item) => item.date === date) || point, report);
   } catch (error) {
@@ -1311,14 +1251,14 @@ async function loadDailySelection(date) {
   }
 }
 
-function renderDayDetail(point, report, loadingModels = false) {
+// Without a report yet, the day's models are still loading.
+function renderDayDetail(point, report) {
   const date = dateFromKey(point.date);
   const usage = point.usage || emptyUsage();
   const total = usageTotal(usage);
   const estimate = point.estimate || {};
   const title = i18n.formatDate(date, { month: "long", day: "numeric", weekday: "long" });
   $("#selectedDateTitle").textContent = title;
-  $("#selectedDateTitle").dataset.loadedDate = report ? point.date : "";
   $("#selectedDayStatus").textContent = total ? t("dynamic.hasUsage") : t("dynamic.zeroUsage");
   $("#dayTotal").textContent = formatToken(total);
   $("#dayModes").innerHTML = modeDetail(point);
@@ -1336,14 +1276,14 @@ function renderDayDetail(point, report, loadingModels = false) {
   $("#dayCost").textContent = estimateDisplay(estimate);
   $("#dayCost").title = costModes(estimate);
   $("#dayCoverage").textContent = `${estimateLabel(estimate)} · ${costModes(estimate)}`;
-  if (loadingModels) {
+  if (!report) {
     $("#dayModels").innerHTML = `<div class="empty-state">${escapeHTML(t("dynamic.modelsLoading"))}</div>`;
     $("#dayModelCount").textContent = "";
     return;
   }
-  const models = report?.models || [];
+  const models = report.models || [];
   $("#dayModelCount").textContent = models.length ? t("common.modelShort", { count: i18n.formatNumber(models.length) }) : "";
-  $("#dayModels").innerHTML = models.length ? models.map((item) => `<div class="mini-model-row"><span title="${escapeHTML(serverText(item.key))}">${escapeHTML(serverText(item.key))}</span><strong title="${fullToken(usageTotal(item.usage))}">${formatToken(usageTotal(item.usage))}<small class="mode-fast">Fast ${formatToken(usageTotal(modesFor(item).fast))}</small></strong></div>`).join("") : `<div class="empty-state">${escapeHTML(t("dynamic.noModelsDay"))}</div>`;
+  $("#dayModels").innerHTML = models.length ? models.map((item) => `<div class="mini-model-row"><span title="${escapeHTML(nameText(item.key))}">${escapeHTML(nameText(item.key))}</span><strong title="${fullToken(usageTotal(item.usage))}">${formatToken(usageTotal(item.usage))}<small class="mode-fast">Fast ${formatToken(usageTotal(modesFor(item).fast))}</small></strong></div>`).join("") : `<div class="empty-state">${escapeHTML(t("dynamic.noModelsDay"))}</div>`;
 }
 
 async function loadBreakdown({ preserve = false } = {}) {
@@ -1366,13 +1306,15 @@ async function loadBreakdown({ preserve = false } = {}) {
 
 async function loadSessions({ preserve = false } = {}) {
   const serial = ++state.requestSerial.sessions;
-  const estimateSerial = ++state.requestSerial.estimates;
   const bounds = rangeBounds(state.detailRange);
-  const query = { ...bounds, limit: 100, compact: 1, q: state.sessionSearch };
+  const query = { ...bounds, limit: 100, q: state.sessionSearch };
   const tree = state.sessionView === "tree";
-  const filterKey=JSON.stringify({query,filters:state.filters});
-  if(state.treeFilterKey!==filterKey) {state.treeFilterKey=filterKey;state.treeOffset=0;}
-  const rowsURL = apiURL(tree ? "/api/v1/session-tree" : "/api/v1/sessions", { ...query, ...(tree ? {limit:20,offset:state.treeOffset} : {include_estimate:0}) });
+  const filterKey = JSON.stringify({ query, filters: state.filters });
+  if (state.treeFilterKey !== filterKey) {
+    state.treeFilterKey = filterKey;
+    state.treeOffset = 0;
+  }
+  const rowsURL = tree ? apiURL("/api/v1/session-tree", { ...query, limit: TREE_PAGE, offset: state.treeOffset }) : apiURL("/api/v1/sessions", query);
   const estimatesURL = apiURL("/api/v1/session-estimates", query);
   if (!preserve) $("#sessionRows").innerHTML = `<div class="empty-state">${escapeHTML(t("details.sessionsLoading"))}</div>`;
   $("#sessionsPanel").setAttribute("aria-busy", "true");
@@ -1384,9 +1326,9 @@ async function loadSessions({ preserve = false } = {}) {
     renderSessions(items, { estimatesPending: !tree && items.length > 0 });
     $("#treePagination").hidden = !tree;
     $("#treePrevious").disabled = state.treeOffset === 0;
-    $("#treeNext").disabled = state.treeOffset + 20 >= Number(sessions.root_count || 0);
-    $("#treeCount").textContent = t("tree.roots",{count:sessions.root_count||0});
-    if (!tree && items.length) loadSessionEstimates(estimatesURL, serial, estimateSerial, sessions.data_revision);
+    $("#treeNext").disabled = state.treeOffset + TREE_PAGE >= Number(sessions.root_count || 0);
+    $("#treeCount").textContent = t("tree.roots", { count: sessions.root_count || 0 });
+    if (!tree && items.length) loadSessionEstimates(estimatesURL, serial, sessions.data_revision);
   } catch (error) {
     if (serial === state.requestSerial.sessions) toast(t("dynamic.sessionsError", { error: error.message }), true);
   } finally {
@@ -1394,25 +1336,24 @@ async function loadSessions({ preserve = false } = {}) {
   }
 }
 
-async function loadSessionEstimates(url, sessionSerial, estimateSerial, revision) {
+async function loadSessionEstimates(url, serial, revision) {
   try {
     const payload = await api(url);
-    if (sessionSerial !== state.requestSerial.sessions || estimateSerial !== state.requestSerial.estimates) return;
-    if (revision != null && payload.data_revision != null && revision !== payload.data_revision) { invalidateDataCache(); return loadSessions({preserve:true}); }
-    patchSessionEstimates(payload.items || []);
+    if (serial !== state.requestSerial.sessions) return;
+    // Estimates of a newer list than the one shown: load that one.
+    if (revision !== payload.data_revision) {
+      invalidateDataCache();
+      return loadSessions({ preserve: true });
+    }
+    showSessionEstimates(payload.items || []);
   } catch (error) {
-    if (sessionSerial !== state.requestSerial.sessions || estimateSerial !== state.requestSerial.estimates) return;
-    markSessionEstimatesUnavailable();
+    if (serial !== state.requestSerial.sessions) return;
+    showSessionEstimates([]);
     toast(t("dynamic.sessionEstimateError", { error: error.message }), true);
   }
 }
 
-async function loadDetails({ preserve = false, breakdown = true, sessions = true } = {}) {
-  const tasks = [];
-  if (breakdown) tasks.push(loadBreakdown({ preserve }));
-  if (sessions) tasks.push(loadSessions({ preserve }));
-  await Promise.all(tasks);
-}
+const loadDetails = (options) => Promise.all([loadBreakdown(options), loadSessions(options)]);
 
 function renderBreakdown(items, dimension) {
   const container = $("#detailBreakdown");
@@ -1423,75 +1364,46 @@ function renderBreakdown(items, dimension) {
     return;
   }
   const max = Math.max(...items.map((item) => usageTotal(item.usage)), 1);
-  const canFilter = dimension !== "thread";
   container.innerHTML = items.map((item) => {
+    const canFilter = dimension !== "thread" && item.key !== UNKNOWN;
     const totalTokens = usageTotal(item.usage);
     const active = state.filters[dimension] === item.key;
     const title = active
       ? t("dynamic.drillCancelTitle", { dimension: dimensionLabel(dimension) })
       : t("dynamic.drillTitle", { dimension: dimensionLabel(dimension) });
     const aria = active
-      ? t("dynamic.drillCancelAria", { value: serverText(item.key) })
-      : t("dynamic.drillAria", { value: serverText(item.key) });
-    return `<div class="breakdown-row"><span class="breakdown-name" title="${escapeHTML(serverText(item.key))}">${escapeHTML(serverText(item.key))}</span><span class="breakdown-track" aria-hidden="true"><i style="width:${Math.max(1, totalTokens / max * 100)}%"></i></span><span class="breakdown-value" title="${fullToken(totalTokens)} Token">${formatToken(usageTotal(item.usage))}<small class="mode-fast">Fast ${formatToken(usageTotal(modesFor(item).fast))}</small></span>${canFilter ? `<button class="breakdown-filter pressable ${active ? "active" : ""}" type="button" data-drill-value="${escapeHTML(item.key)}" title="${escapeHTML(title)}" aria-label="${escapeHTML(aria)}" aria-pressed="${active}">${active ? "×" : "＋"}</button>` : "<span></span>"}</div>`;
+      ? t("dynamic.drillCancelAria", { value: nameText(item.key) })
+      : t("dynamic.drillAria", { value: nameText(item.key) });
+    return `<div class="breakdown-row"><span class="breakdown-name" title="${escapeHTML(nameText(item.key))}">${escapeHTML(nameText(item.key))}</span><span class="breakdown-track" aria-hidden="true"><i style="width:${Math.max(1, totalTokens / max * 100)}%"></i></span><span class="breakdown-value" title="${fullToken(totalTokens)} Token">${formatToken(usageTotal(item.usage))}<small class="mode-fast">Fast ${formatToken(usageTotal(modesFor(item).fast))}</small></span>${canFilter ? `<button class="breakdown-filter pressable ${active ? "active" : ""}" type="button" data-drill-value="${escapeHTML(item.key)}" title="${escapeHTML(title)}" aria-label="${escapeHTML(aria)}" aria-pressed="${active}">${active ? "×" : "＋"}</button>` : "<span></span>"}</div>`;
   }).join("");
   $$('[data-drill-value]', container).forEach((button) => button.addEventListener("click", () => {
     if (state.filters[dimension] === button.dataset.drillValue) delete state.filters[dimension];
     else state.filters[dimension] = button.dataset.drillValue;
-    renderFilterChips();
-    syncFilterForm();
-    resetDataSelections();
-    loadDetails();
+    filtersChanged();
   }));
 }
 
-function sessionEstimatePresentation(estimate = {}) {
-  const totalEstimateTokens = estimateTokens(estimate);
-  const pricedTokens = Number(estimate.priced_tokens || 0);
-  const cost = totalEstimateTokens && !pricedTokens ? t("dynamic.unpriced") : estimateDisplay(estimate);
-  const partialCoverage = pricedTokens > 0 && Number(estimate.coverage_ratio || 0) < 1
-    ? formatPercent(estimate.coverage_ratio) : "";
-  const title = [estimateLabel(estimate), costModes(estimate), reasonSummary(estimate)].filter(Boolean).join(" · ");
-  return { cost, partialCoverage, title };
+// Fills a session's cost cell: "pending" while its estimate is worked out,
+// nothing when there is none to show.
+function renderSessionCost(cell, estimate) {
+  const pending = estimate === "pending";
+  const total = estimateTokens(estimate);
+  const priced = Number(estimate?.priced_tokens || 0);
+  const cost = pending ? t("details.costPending") : !estimate ? t("details.costUnavailable")
+    : total && !priced ? t("dynamic.unpriced") : estimateDisplay(estimate);
+  const partial = priced > 0 && Number(estimate.coverage_ratio || 0) < 1 ? formatPercent(estimate.coverage_ratio) : "";
+  cell.classList.toggle("pending", pending);
+  cell.classList.toggle("unavailable", !estimate);
+  cell.ariaBusy = pending ? "true" : null;
+  cell.title = pending ? "" : !estimate ? cost : [estimateLabel(estimate), costModes(estimate), reasonSummary(estimate)].filter(Boolean).join(" · ");
+  cell.innerHTML = `<small class="session-mobile-label">API</small><strong>${escapeHTML(cost)}</strong>${partial ? `<small>${escapeHTML(partial)}</small>` : ""}`;
 }
 
-function renderSessionEstimate(cell, estimate) {
-  const presentation = sessionEstimatePresentation(estimate);
-  cell.classList.remove("pending", "unavailable");
-  cell.removeAttribute("aria-busy");
-  cell.title = presentation.title;
-  cell.innerHTML = `<small class="session-mobile-label">API</small><strong>${escapeHTML(presentation.cost)}</strong>${presentation.partialCoverage ? `<small>${escapeHTML(presentation.partialCoverage)}</small>` : ""}`;
-}
-
-function patchSessionEstimates(items) {
-  const rows = new Map($$('[data-session-id]', $("#sessionRows")).map((row) => [row.dataset.sessionId, row]));
-  const received = new Set();
-  for (const item of items) {
-    const row = rows.get(item.session_id);
-    if (!row) continue;
-    const cell = $('[data-session-cost]', row);
-    if (cell) {
-      received.add(item.session_id);
-      renderSessionEstimate(cell, item.estimate || {});
-    }
-  }
-  for (const [sessionID, row] of rows) {
-    if (received.has(sessionID)) continue;
-    const cell = $('[data-session-cost].pending', row);
-    if (cell) renderSessionEstimateUnavailable(cell);
-  }
-}
-
-function renderSessionEstimateUnavailable(cell) {
-  cell.classList.remove("pending");
-  cell.classList.add("unavailable");
-  cell.removeAttribute("aria-busy");
-  cell.title = t("details.costUnavailable");
-  cell.innerHTML = `<small class="session-mobile-label">API</small><strong>${escapeHTML(t("details.costUnavailable"))}</strong>`;
-}
-
-function markSessionEstimatesUnavailable() {
-  $$('[data-session-cost].pending', $("#sessionRows")).forEach(renderSessionEstimateUnavailable);
+// Shows the estimates that arrived after the list; a session without one has
+// none to wait for any more.
+function showSessionEstimates(items) {
+  const estimates = new Map(items.map((item) => [item.session_id, item.estimate]));
+  for (const row of $$("[data-session-id]", $("#sessionRows"))) renderSessionCost($(".session-cost", row), estimates.get(row.dataset.sessionId));
 }
 
 function renderSessions(items, { estimatesPending = false } = {}) {
@@ -1502,33 +1414,46 @@ function renderSessions(items, { estimatesPending = false } = {}) {
     return;
   }
   const tree = state.sessionView === "tree";
-  const ancestors = [];
-  if (tree) items = items.filter(item => { ancestors.length = item.depth;const visible = !ancestors.some(id => state.treeCollapsed.has(id));ancestors.push(item.session_id);return visible; });
+  if (tree) {
+    const ancestors = [];
+    items = items.filter((item) => {
+      ancestors.length = item.depth;
+      const visible = !ancestors.some((id) => state.treeCollapsed.has(id));
+      ancestors.push(item.session_id);
+      return visible;
+    });
+  }
   container.innerHTML = items.map((item) => {
-    const presentation = sessionEstimatePresentation(item.estimate || {});
     const active = state.filters.session_id === item.session_id;
-    const costCell = estimatesPending
-      ? `<div class="session-metric session-cost pending" data-session-cost aria-busy="true"><small class="session-mobile-label">API</small><strong>${escapeHTML(t("details.costPending"))}</strong></div>`
-      : `<div class="session-metric session-cost" data-session-cost title="${escapeHTML(presentation.title)}"><small class="session-mobile-label">API</small><strong>${escapeHTML(presentation.cost)}</strong>${presentation.partialCoverage ? `<small>${escapeHTML(presentation.partialCoverage)}</small>` : ""}</div>`;
+    const collapsed = state.treeCollapsed.has(item.session_id);
+    const title = item.title || item.session_id;
+    const toggle = tree && item.children
+      ? `<button type="button" class="tree-toggle pressable" data-tree-toggle="${escapeHTML(item.session_id)}" aria-expanded="${!collapsed}" aria-label="${escapeHTML(t("tree.toggle", { title }))}">${collapsed ? "＋" : "−"}</button>` : "";
+    const notes = [t(item.context_only ? "tree.context" : "tree.own"), item.relationship_status && t(`tree.${item.relationship_status}`), item.forked_from_id && t("tree.fork", { id: shortId(item.forked_from_id) })];
+    const treeNote = tree ? `<small class="tree-note">${escapeHTML(notes.filter(Boolean).join(" · "))}</small>` : "";
     return `<article class="session-row ${tree ? "task-tree-row" : ""}" style="--task-depth:${Math.min(item.depth||0,6)}" data-session-id="${escapeHTML(item.session_id)}">
-    <div class="session-cell task-name">${tree && item.children ? `<button type="button" class="tree-toggle pressable" data-tree-toggle="${escapeHTML(item.session_id)}" aria-expanded="${!state.treeCollapsed.has(item.session_id)}" aria-label="${escapeHTML(t("tree.toggle", {title:serverText(item.title) || item.session_id}))}">${state.treeCollapsed.has(item.session_id) ? "＋" : "−"}</button>` : ""}<strong title="${escapeHTML(serverText(item.title) || item.session_id)}">${escapeHTML(serverText(item.title) || t("dynamic.untitledThread"))}</strong><small title="${escapeHTML(item.session_id)}">${escapeHTML(shortId(item.session_id))}</small>${tree ? `<small class="tree-note">${escapeHTML(item.context_only ? t("tree.context") : t("tree.own"))}${item.relationship_status ? ` · ${escapeHTML(t(`tree.${item.relationship_status}`))}` : ""}${item.forked_from_id ? ` · ${escapeHTML(t("tree.fork", {id:shortId(item.forked_from_id)}))}` : ""}</small>` : ""}</div>
+    <div class="session-cell task-name">${toggle}<strong title="${escapeHTML(title)}">${escapeHTML(item.title || t("dynamic.untitledThread"))}</strong><small title="${escapeHTML(item.session_id)}">${escapeHTML(shortId(item.session_id))}</small>${treeNote}</div>
     <div class="session-cell"><span title="${escapeHTML(item.project_path || t("common.notRecorded"))}">${escapeHTML(shortPath(item.project_path))}</span><small title="${escapeHTML(item.project_path || "")}">${escapeHTML(item.project_path || t("common.notRecorded"))}</small></div>
     <div class="session-cell"><strong title="${escapeHTML(item.model || t("common.unknownModel"))}">${escapeHTML(item.model || t("common.unknownModel"))}</strong><span>${escapeHTML(item.source || t("common.unknownSource"))}</span></div>
     <div class="session-cell"><span class="agent-badge">${escapeHTML(item.agent_type || "main")}</span><span class="confidence-badge ${escapeHTML(item.confidence)}">${confidenceLabel(item.confidence)}</span></div>
-    <div class="session-metric session-token" title="${fullToken(usageTotal(item.usage))} Token"><small class="session-mobile-label">${t("mode.totalTokens")}</small><strong>${formatToken(usageTotal(item.usage))}</strong><div class="mode-row-detail">${modeDetail(item,true)}</div>${tree && item.children ? `<small class="tree-subtotal" title="${fullToken(usageTotal(item.subtree_usage))}">${escapeHTML(t("tree.subtotal"))} ${formatToken(usageTotal(item.subtree_usage))}</small>` : ""}</div>
-    ${costCell}
+    <div class="session-metric" title="${fullToken(usageTotal(item.usage))} Token"><small class="session-mobile-label">${t("mode.totalTokens")}</small><strong>${formatToken(usageTotal(item.usage))}</strong><div class="mode-row-detail">${modeDetail(item,true)}</div>${tree && item.children ? `<small class="tree-subtotal" title="${fullToken(usageTotal(item.subtree_usage))}">${escapeHTML(t("tree.subtotal"))} ${formatToken(usageTotal(item.subtree_usage))}</small>` : ""}</div>
+    <div class="session-metric session-cost"></div>
     <div class="session-cell"><span>${escapeHTML(localTime(item.last_usage))}</span></div>
     <button class="session-filter pressable ${active ? "active" : ""}" type="button" data-session-filter="${escapeHTML(item.session_id)}" aria-pressed="${active}">${escapeHTML(t(active ? "details.cancelSessionFilter" : "details.onlySession"))}</button>
   </article>`;
   }).join("");
-  $$('[data-tree-toggle]', container).forEach(button => button.addEventListener("click", () => {const id=button.dataset.treeToggle;if(state.treeCollapsed.has(id)) state.treeCollapsed.delete(id);else state.treeCollapsed.add(id);renderSessions(state.treeItems);const toggle=$$('[data-tree-toggle]',container).find(b=>b.dataset.treeToggle===id);toggle?.focus();}));
+  $$(".session-cost", container).forEach((cell, index) => renderSessionCost(cell, estimatesPending ? "pending" : items[index].estimate));
+  $$("[data-tree-toggle]", container).forEach((button) => button.addEventListener("click", () => {
+    const id = button.dataset.treeToggle;
+    if (state.treeCollapsed.has(id)) state.treeCollapsed.delete(id);
+    else state.treeCollapsed.add(id);
+    renderSessions(state.treeItems);
+    $$("[data-tree-toggle]", container).find((toggle) => toggle.dataset.treeToggle === id)?.focus();
+  }));
   $$('[data-session-filter]', container).forEach((button) => button.addEventListener("click", () => {
     if (state.filters.session_id === button.dataset.sessionFilter) delete state.filters.session_id;
     else state.filters.session_id = button.dataset.sessionFilter;
-    renderFilterChips();
-    syncFilterForm();
-    resetDataSelections();
-    loadDetails();
+    filtersChanged();
   }));
 }
 
@@ -1541,810 +1466,6 @@ function applySessionSearch() {
   loadSessions();
 }
 
-// Limits show the rate-limit windows each tool reports. It follows the shared
-// source switch; "all" charts every tool's limits together.
-const CLAUDE_LIMIT_ORDER = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_oauth_apps", "seven_day_cowork"];
-const LIMIT_STATES = ["idle", "running", "ok", "disabled", "signed_out", "closed", "error"];
-const LIMIT_STATE_DOTS = { ok: "live", running: "live", signed_out: "warn", error: "warn" };
-const LIMIT_PROVIDER_NAMES = { codex: "Codex", claude: "Claude Code", antigravity: "Antigravity" };
-const LIMIT_CODES = {
-  command: "claude auth login",
-  credentials: "~/.claude/.credentials.json",
-  configCredentials: "$CLAUDE_CONFIG_DIR/.credentials.json",
-  rateLimits: "rate_limits",
-  auth: "auth.json",
-  usage: "/usage",
-  anthropicHost: "api.anthropic.com",
-  platformHost: "platform.claude.com"
-};
-const LIMIT_NOTE_KEYS = {
-  codex: ["limits.note.codex.source", "limits.note.codex.account", "limits.note.codex.history"],
-  claude: ["limits.note.claude.source", "limits.note.claude.login", "limits.note.claude.scope"],
-  antigravity: ["limits.note.antigravity.source", "limits.note.antigravity.closed", "limits.note.antigravity.pools"]
-};
-
-// Go reports a missing time as year 1, which lands before the Unix epoch.
-const validTime = (value) => {
-  const time = value ? new Date(value).getTime() : NaN;
-  return Number.isFinite(time) && time > 0;
-};
-const limitPercentValue = (value) => Math.min(100, Math.max(0, Number(value) || 0));
-const limitPercent = (value) => `${i18n.formatNumber(limitPercentValue(value), { maximumFractionDigits: 1 })}%`;
-const joinList = (items) => items.join(i18n.getLocale() === "en" ? ", " : "、");
-// Codex reports ChatGPT's internal plan ids; these are the names its own UI
-// shows. "team" is ChatGPT Business since its rename, while "business" is an
-// Enterprise plan. Claude and Antigravity already send display names.
-const CODEX_PLAN_NAMES = {
-  free: "Free", free_workspace: "Free", go: "Go", plus: "Plus", prolite: "Pro 100", pro: "Pro 200", promax: "Pro 500",
-  team: "Business", self_serve_business_usage_based: "Business", self_serve_business_prolite: "Business Premium",
-  business: "Enterprise", ent26: "Enterprise", enterprise: "Enterprise", hc: "Enterprise", enterprise_cbp_usage_based: "Enterprise",
-  enterprise_cbp_automation: "Enterprise (Automation)", enterprise_cbp_trial: "Enterprise (Trial)", finserv: "Enterprise",
-  edu: "Edu", education: "Edu", edu_plus: "Edu Plus", edu_pro: "Edu Pro", sci: "Academic Researchers", sci_plus: "Academic Researchers Plus",
-  k12: "K-12", guest: "Guest"
-};
-const planName = (value = "", provider = "") => {
-  if (!value || value === "unknown") return "";
-  if (provider === "codex" && CODEX_PLAN_NAMES[value.toLowerCase()]) return CODEX_PLAN_NAMES[value.toLowerCase()];
-  return value.charAt(0).toUpperCase() + value.slice(1);
-};
-const translatedOr = (key, fallback) => { const text = t(key); return text === key ? fallback : text; };
-
-// Escapes a catalog entry, then renders its {name} slots as inline code.
-function codeText(key, codes = LIMIT_CODES) {
-  const slots = Object.fromEntries(Object.keys(codes).map((name) => [name, `{${name}}`]));
-  let html = escapeHTML(t(key, slots));
-  for (const [name, value] of Object.entries(codes)) html = html.replaceAll(`{${name}}`, `<code>${escapeHTML(value)}</code>`);
-  return html;
-}
-
-function limitTime(value, options = {}) {
-  if (!validTime(value)) return "—";
-  const date = new Date(value);
-  // The year is shown when it differs from this year in the measurement time zone.
-  const year = measuredDateKey(date).slice(0, 4) === measuredDateKey(new Date()).slice(0, 4) ? {} : { year: "numeric" };
-  return i18n.formatDateTime(date, { timeZone: measurementTimezone, ...year, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", ...options });
-}
-
-function limitPeriod(start, end) {
-  if (!validTime(start)) return limitTime(end);
-  if (!validTime(end)) return limitTime(start);
-  const sameDay = measuredDateKey(new Date(start)) === measuredDateKey(new Date(end));
-  const endText = sameDay
-    ? i18n.formatDateTime(new Date(end), { timeZone: measurementTimezone, hour: "2-digit", minute: "2-digit" })
-    : limitTime(end);
-  return `${limitTime(start)} – ${endText}`;
-}
-
-function limitDuration(milliseconds) {
-  const total = Math.max(1, Math.ceil(milliseconds / 60_000));
-  const days = Math.floor(total / 1440);
-  const hours = Math.floor((total % 1440) / 60);
-  const minutes = total % 60;
-  if (days) return t("limits.duration.days", { days: i18n.formatNumber(days), hours: i18n.formatNumber(hours) });
-  if (hours) return t("limits.duration.hours", { hours: i18n.formatNumber(hours), minutes: i18n.formatNumber(minutes) });
-  return t("limits.duration.minutes", { minutes: i18n.formatNumber(minutes) });
-}
-
-function limitWindowName(minutes) {
-  const value = Number(minutes) || 0;
-  if (value === 300) return t("limits.window.fiveHour");
-  if (value === 10080) return t("limits.window.weekly");
-  if (value > 0 && value % 1440 === 0) return t("limits.window.days", { count: i18n.formatNumber(value / 1440) });
-  if (value > 0 && value % 60 === 0) return t("limits.window.hours", { count: i18n.formatNumber(value / 60) });
-  if (value > 0) return t("limits.window.minutes", { count: i18n.formatNumber(value) });
-  return t("limits.window.unknown");
-}
-
-// Claude names each limit by key; Codex and Antigravity name the window length
-// and list the folded limits (Antigravity model names) underneath.
-function limitTitle(provider, window) {
-  const keys = window.keys || [];
-  const labels = window.labels || [];
-  if (provider === "claude") {
-    const names = keys.map((key, index) => {
-      const id = String(key).split(":").pop();
-      // Scoped meters (a model's or a surface's own limit) carry their name.
-      if (String(key).includes(":")) return t("limits.claude.scoped", { window: limitWindowName(window.window_minutes), name: labels[index] || id });
-      return translatedOr(`limits.claude.${id}`, labels[index] || id);
-    });
-    return { title: joinList([...new Set(names)]) || limitWindowName(window.window_minutes), detail: "" };
-  }
-  // Antigravity names its model groups in English; known ones are translated.
-  const detail = labels.filter((label) => label && label.toLowerCase() !== provider)
-    .map((label) => provider === "antigravity" ? translatedOr(`limits.agGroup.${label}`, label) : label);
-  return { title: limitWindowName(window.window_minutes), detail: joinList([...new Set(detail)]) };
-}
-
-function limitOrder(provider, window) {
-  if (provider === "claude") {
-    const index = CLAUDE_LIMIT_ORDER.indexOf(String(window.keys?.[0] || "").split(":").pop());
-    return index < 0 ? CLAUDE_LIMIT_ORDER.length : index;
-  }
-  return Number(window.window_minutes) || Number.MAX_SAFE_INTEGER;
-}
-
-// Accounts seen before tracking began are still told apart by their plan and
-// the reset of their longest window, until a tracked reading claims them.
-// Each unidentified account spans one window, so the filter offers one choice
-// per plan ("history:<plan>:") while every row still names its own window.
-const LIMIT_UNKNOWN_FILTER = "history:";
-const isUnknownAccount = (id) => String(id).startsWith(LIMIT_UNKNOWN_FILTER);
-const limitAccountMatches = (filter, id = "") => filter === null || (filter.startsWith(LIMIT_UNKNOWN_FILTER) && filter.endsWith(":") ? id.startsWith(filter) : id === filter);
-
-function limitAccountLabel(payload, id) {
-  if (!id) return t("limits.account.unrecorded");
-  const account = (payload.accounts || []).find((item) => item.id === id);
-  // Unidentified accounts are only known by plan; each row names its own window.
-  if (account?.unknown || isUnknownAccount(id)) {
-    const plan = planName(account?.plan || id.split(":")[1] || "", payload.provider);
-    return plan ? t("limits.account.unknownPlan", { plan }) : t("limits.account.unknown");
-  }
-  return account?.email || id;
-}
-
-function limitAccountPlan(payload, id, window) {
-  if (isUnknownAccount(id)) return "";
-  const account = (payload.accounts || []).find((item) => item.id === id);
-  return planName(account?.plan || window?.plan || "", payload.provider);
-}
-
-// Signed-in accounts first, newest first; then the unknown ones.
-function limitAccountIds(payload) {
-  const accounts = [...(payload.accounts || [])]
-    .sort((a, b) => Number(Boolean(a.unknown)) - Number(Boolean(b.unknown)) || String(b.last_seen || "").localeCompare(String(a.last_seen || "")));
-  const seen = [...(payload.current || []), ...(payload.windows || [])].map((window) => window.account || "");
-  const ids = [...new Set([...accounts.map((account) => account.id), ...seen.filter((id) => id)])];
-  if (seen.includes("")) ids.push("");
-  return ids;
-}
-
-function renderLimitsAccounts(payload) {
-  const select = $("#limitsAccount");
-  const ids = limitAccountIds(payload);
-  const known = ids.filter((id) => !isUnknownAccount(id));
-  const plans = new Map();
-  for (const id of ids.filter(isUnknownAccount)) {
-    const prefix = `${LIMIT_UNKNOWN_FILTER}${id.split(":")[1] || ""}:`;
-    plans.set(prefix, (plans.get(prefix) || 0) + 1);
-  }
-  const choices = [...known, ...plans.keys()];
-  if (state.limitsAccount !== null && !choices.includes(state.limitsAccount)) state.limitsAccount = null;
-  select.innerHTML = `<option value="">${escapeHTML(t("limits.allAccounts"))}</option>${choices.map((id) => {
-    if (plans.has(id)) {
-      const plan = planName(id.split(":")[1] || "", payload.provider);
-      const label = plan ? t("limits.account.unknownPlanAll", { plan, count: i18n.formatNumber(plans.get(id)) }) : t("limits.account.unknownNoPlanAll", { count: i18n.formatNumber(plans.get(id)) });
-      return `<option value="a:${escapeHTML(id)}">${escapeHTML(label)}</option>`;
-    }
-    const plan = limitAccountPlan(payload, id);
-    const label = plan ? `${limitAccountLabel(payload, id)} · ${plan}` : limitAccountLabel(payload, id);
-    return `<option value="a:${escapeHTML(id)}">${escapeHTML(label)}</option>`;
-  }).join("")}`;
-  select.value = state.limitsAccount === null ? "" : `a:${state.limitsAccount}`;
-  select.disabled = choices.length === 0;
-}
-
-function renderLimitsStatus(payload) {
-  const provider = payload.provider;
-  const status = payload.status || {};
-  const name = status.state || "idle";
-  const label = LIMIT_STATES.includes(name) ? t(`limits.state.${name}`) : name;
-  const detailKey = translatedOr(`limits.stateDetail.${provider}.${name}`, "") ? `limits.stateDetail.${provider}.${name}` : `limits.stateDetail.${name}`;
-  const detail = t(detailKey) === detailKey ? "" : codeText(detailKey);
-  const meta = [];
-  if (name !== "disabled" || validTime(status.last_success)) {
-    meta.push([t("limits.lastSuccess"), validTime(status.last_success) ? limitTime(status.last_success) : t("limits.never")]);
-  }
-  if (name === "error" && validTime(status.last_attempt)) meta.push([t("limits.lastAttempt"), limitTime(status.last_attempt)]);
-  const error = status.error ? `<p class="limits-error">${escapeHTML(serverText(status.error))}</p>` : "";
-  $("#limitsStatus").innerHTML = `<div class="limits-status-row">
-      <span class="status-dot ${LIMIT_STATE_DOTS[name] || "neutral"}" aria-hidden="true"></span>
-      <div class="limits-status-copy"><strong>${escapeHTML(label)}</strong>${detail ? `<p>${detail}</p>` : ""}${error}</div>
-      ${meta.length ? `<dl class="limits-status-meta">${meta.map(([term, value]) => `<div><dt>${escapeHTML(term)}</dt><dd>${escapeHTML(value)}</dd></div>`).join("")}</dl>` : ""}
-    </div>${provider === "claude" ? claudeLimitsControl(payload) : ""}`;
-}
-
-// Enabling reads and refreshes Claude Code's saved login, so the switch spells
-// out exactly what happens before the button and stays reachable afterwards.
-function claudeLimitsControl(payload) {
-  if (payload.claude_enabled) {
-    return `<div class="limits-claude-toggle"><p>${escapeHTML(t("limits.claude.enabledNote"))}</p><button class="action-button quiet pressable" type="button" data-claude-limits="off">${escapeHTML(t("limits.claude.disable"))}</button></div>`;
-  }
-  const items = ["limits.consent.reads", "limits.consent.refresh", "limits.consent.hosts", "limits.consent.login", "limits.consent.macos", "limits.consent.scope"];
-  return `<div class="limits-consent">
-      <h3>${escapeHTML(t("limits.consent.title"))}</h3>
-      <p>${codeText("limits.consent.intro")}</p>
-      <ul>${items.map((key) => `<li>${codeText(key)}</li>`).join("")}</ul>
-      <div class="limits-consent-actions"><button class="action-button primary pressable" type="button" data-claude-limits="on">${escapeHTML(t("limits.claude.enable"))}</button><small>${escapeHTML(t("limits.consent.reversible"))}</small></div>
-    </div>`;
-}
-
-function limitsEmptyText(payload, kind) {
-  const name = payload.status?.state;
-  if (state.limitsAccount !== null) return t(`limits.empty.${kind}Account`);
-  if (kind === "current") {
-    if (payload.provider === "claude" && !payload.claude_enabled) return t("limits.empty.claudeDisabled");
-    if (payload.provider === "claude" && name === "signed_out") return t("limits.empty.claudeSignedOut");
-    if (payload.provider === "antigravity" && name === "closed") return t("limits.empty.antigravityClosed");
-    if (name === "idle" || name === "running") return t("limits.empty.idle");
-    if (payload.provider === "codex") return t("limits.empty.codexCurrent");
-  }
-  return t(`limits.empty.${kind}`);
-}
-
-// Tokens used so far in a window and their API-equivalent cost; absent when
-// the limit's models can't be told apart.
-function limitTokensLine(window) {
-  if (window.tokens == null) return "";
-  const cost = window.estimate ? `<small class="limit-tokens" title="${escapeHTML(estimateLabel(window.estimate))}">${escapeHTML(t("limits.windowCost", { cost: estimateDisplay(window.estimate) }))}</small>` : "";
-  return `<small class="limit-tokens" title="${escapeHTML(t("limits.tokensExact", { tokens: fullToken(window.tokens) }))}">${escapeHTML(t("limits.windowTokens", { tokens: formatToken(window.tokens) }))}</small>${cost}`;
-}
-
-// What both card layouts show for one window: usage level, reset countdown and
-// whether the reading is stale.
-function limitWindowState(window) {
-  const last = limitPercentValue(window.last_percent);
-  const max = limitPercentValue(window.max_percent);
-  const resetsAt = validTime(window.resets_at) ? new Date(window.resets_at) : null;
-  const remaining = resetsAt ? resetsAt.getTime() - Date.now() : NaN;
-  return {
-    last,
-    max,
-    level: last >= 90 ? " critical" : last >= 70 ? " high" : "",
-    resetText: resetsAt ? t("limits.resetsAt", { time: limitTime(window.resets_at) }) : t("limits.resetUnknown"),
-    countdown: !resetsAt ? "" : remaining > 0 ? t("limits.countdown", { time: limitDuration(remaining) }) : t("limits.resetDue"),
-    // A tool may stop reporting a limit while another one binds (Antigravity's
-    // weekly quota under its 5-hour one); show when this one was last read.
-    stale: validTime(window.last_seen) && Date.now() - new Date(window.last_seen).getTime() > 15 * 60_000
-  };
-}
-
-function limitMeter(title, { last, max }) {
-  return `<div class="limit-meter" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${last}" aria-label="${escapeHTML(t("limits.usedAria", { title, percent: limitPercent(last) }))}"><i style="width:${last}%"></i>${max > last ? `<span class="limit-peak" style="left:${max}%" title="${escapeHTML(t("limits.peak", { percent: limitPercent(max) }))}"></span>` : ""}</div>`;
-}
-
-function limitStaleLine(window, { stale }) {
-  return stale ? `<small class="limit-card-stale">${escapeHTML(t("limits.readAt", { time: limitTime(window.last_seen) }))}</small>` : "";
-}
-
-// In a model row the row names the group, so a card names only its window.
-function limitCard(payload, window, { inRow = false } = {}) {
-  const named = limitTitle(payload.provider, window);
-  const title = inRow ? limitWindowName(window.window_minutes) : named.title;
-  const detail = inRow ? "" : named.detail;
-  const reading = limitWindowState(window);
-  return `<article class="limit-card${reading.level}">
-      <div class="limit-card-head">
-        <div class="limit-card-title"><strong>${escapeHTML(title)}</strong>${detail ? `<small title="${escapeHTML(detail)}">${escapeHTML(detail)}</small>` : ""}</div>
-        <div class="limit-card-value"><b>${escapeHTML(limitPercent(reading.last))}</b>${reading.max > reading.last ? `<small>${escapeHTML(t("limits.peak", { percent: limitPercent(reading.max) }))}</small>` : ""}</div>
-      </div>
-      ${limitMeter(title, reading)}
-      <div class="limit-card-foot">
-        <time datetime="${escapeHTML(window.resets_at || "")}">${escapeHTML(reading.resetText)}</time>
-        ${reading.countdown ? `<strong>${escapeHTML(reading.countdown)}</strong>` : ""}
-      </div>
-      ${limitTokensLine(window)}
-      ${limitStaleLine(window, reading)}
-    </article>`;
-}
-
-// The overview's merged card: one model group, its 5-hour and weekly limits read together.
-function limitModelCard(row) {
-  const lines = row.slots.filter(Boolean).map((window) => {
-    const title = limitWindowName(window.window_minutes);
-    const reading = limitWindowState(window);
-    return `<div class="limit-line${reading.level}">
-        <div class="limit-line-head"><span>${escapeHTML(title)}</span><b>${escapeHTML(limitPercent(reading.last))}</b></div>
-        ${limitMeter(`${row.name || t("limits.window.allModels")} · ${title}`, reading)}
-        <div class="limit-line-foot">${reading.countdown ? `<strong>${escapeHTML(reading.countdown)}</strong>` : ""}</div>
-        ${limitTokensLine(window)}
-        ${limitStaleLine(window, reading)}
-      </div>`;
-  }).join("");
-  return `<article class="limit-card limit-model-card">
-      <h4>${escapeHTML(row.name || t("limits.window.allModels"))}</h4>
-      ${lines}
-    </article>`;
-}
-
-// Current is each limit's latest reading, untouched ones at 0% included; one past
-// its reset reads 0% until the next reading.
-function renderLimitsCurrent(payload, active) {
-  const container = $("#limitsCurrent");
-  $("#limitsCurrentMeta").textContent = active.length ? t("limits.currentMeta", { count: i18n.formatNumber(active.length) }) : "";
-  // A removed account picked in the filter says so and can be returned.
-  const picked = state.limitsAccount === null ? null : (payload.accounts || []).find((account) => account.id === state.limitsAccount);
-  if (picked?.hidden) {
-    container.innerHTML = `<div class="empty-state">${escapeHTML(t("limits.hiddenNote"))}
-        <div><button class="action-button quiet pressable" type="button" data-limits-unhide="${escapeHTML(picked.id)}">${escapeHTML(t("limits.unhide"))}</button></div>
-      </div>`;
-    bindLimitHide(container, payload);
-    return;
-  }
-  if (!active.length) {
-    container.innerHTML = `<div class="empty-state">${escapeHTML(limitsEmptyText(payload, "current"))}</div>`;
-    return;
-  }
-  const groups = new Map(limitAccountIds(payload).map((id) => [id, []]));
-  for (const window of active) {
-    const id = window.account || "";
-    if (!groups.has(id)) groups.set(id, []);
-    groups.get(id).push(window);
-  }
-  container.innerHTML = [...groups].filter(([, items]) => items.length).map(([id, items]) => {
-    const plan = limitAccountPlan(payload, id, items[0]);
-    const label = limitAccountLabel(payload, id);
-    const rows = limitModelRows(payload.provider, items);
-    const remove = id && !isUnknownAccount(id)
-      ? `<button class="text-button pressable limits-hide" type="button" data-limits-hide="${escapeHTML(id)}" title="${escapeHTML(t("limits.hideTitle"))}">${escapeHTML(t("limits.hide"))}</button>`
-      : "";
-    return `<section class="limits-account-group">
-        <h3 class="limits-account-head"><span title="${escapeHTML(label)}">${escapeHTML(label)}</span>${plan ? `<b class="limits-plan">${escapeHTML(plan)}</b>` : ""}${remove}</h3>
-        ${rows.map((row) => `<div class="limits-model-row">
-            ${rows.length > 1 || row.name ? `<h4>${escapeHTML(row.name || t("limits.window.allModels"))}</h4>` : ""}
-            <div class="limits-cards limits-row-cards">${row.slots.map((window) => window
-              ? limitCard(payload, window, { inRow: true })
-              : `<div class="limit-card limit-card-empty">${escapeHTML(t("limits.window.none"))}</div>`).join("")}</div>
-          </div>`).join("")}
-      </section>`;
-  }).join("");
-  bindLimitHide(container, payload);
-}
-
-// Removing an account takes it out of current here and in the overview until
-// a newer reading of it arrives; returning it undoes that.
-function bindLimitHide(container, payload) {
-  const update = async (button, account, hidden) => {
-    button.disabled = true;
-    const label = limitAccountLabel(payload, account);
-    try {
-      await api("/api/v1/limits/hidden", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider: payload.provider, account, hidden })
-      });
-      toast(t(hidden ? "limits.hiddenToast" : "limits.unhiddenToast", { account: label }));
-      await loadLimits({ preserve: true });
-    } catch (error) {
-      button.disabled = false;
-      toast(t("limits.hideError", { error: error.message }), true);
-    }
-  };
-  $$("[data-limits-hide]", container).forEach((button) => button.addEventListener("click", () => update(button, button.dataset.limitsHide, true)));
-  $$("[data-limits-unhide]", container).forEach((button) => button.addEventListener("click", () => update(button, button.dataset.limitsUnhide, false)));
-}
-
-// One row per model group (Antigravity's groups, Claude's model-specific
-// limits), with the 5-hour limit and the weekly one side by side.
-function limitModelRows(provider, items) {
-  const rows = new Map();
-  for (const window of items) {
-    const { detail } = limitTitle(provider, window);
-    let name = detail;
-    if (provider === "claude") {
-      const key = String(window.keys?.[0] || "");
-      name = ["five_hour", "seven_day"].includes(key) ? "" : key.includes(":") ? window.labels?.[0] || key : translatedOr(`limits.claudeModel.${key}`, key);
-    }
-    if (!rows.has(name)) rows.set(name, []);
-    rows.get(name).push(window);
-  }
-  return [...rows].map(([name, windows]) => {
-    const fiveHour = windows.find((window) => Number(window.window_minutes) === 300);
-    const weekly = windows.find((window) => Number(window.window_minutes) === 10080);
-    const rest = windows.filter((window) => window !== fiveHour && window !== weekly);
-    // Keep the columns aligned when a group has only one of the two limits.
-    const slots = fiveHour || weekly ? [fiveHour || null, weekly || null, ...rest] : rest;
-    return { name, slots, order: Math.min(...windows.map((window) => limitOrder(provider, window))) };
-  }).sort((a, b) => Number(Boolean(a.name)) - Number(Boolean(b.name)) || a.order - b.order || a.name.localeCompare(b.name));
-}
-
-// Windows split by length: 5-hour and weekly limits read differently, so the
-// history and the chart each show one kind at a time.
-const LIMIT_KINDS = [
-  { key: "fiveHour", match: (minutes) => minutes === 300 },
-  { key: "weekly", match: (minutes) => minutes === 10080 },
-  { key: "other", match: (minutes) => minutes !== 300 && minutes !== 10080 }
-];
-
-// The 5-hour and weekly limits are shown one at a time, switched by buttons;
-// the chart and the history share the choice.
-function limitKindSwitch(kinds) {
-  if (kinds.length < 2) return "";
-  return `<div class="segmented limits-kind" role="tablist" aria-label="${escapeHTML(t("limits.kindAria"))}">${kinds.map((kind) => `<button class="pressable${kind.key === state.limitsKind ? " selected" : ""}" type="button" role="tab" aria-selected="${kind.key === state.limitsKind}" data-limits-kind="${kind.key}">${escapeHTML(t(`limits.chart.group.${kind.key}`))}<small>${escapeHTML(i18n.formatNumber(kind.count))}</small></button>`).join("")}</div>`;
-}
-
-// Keeps the shared choice on a kind that has data, preferring the current one.
-function pickLimitKind(kinds) {
-  if (kinds.length && !kinds.some((kind) => kind.key === state.limitsKind)) state.limitsKind = kinds[0].key;
-}
-
-function bindLimitKindSwitch(container, redraw) {
-  $$("[data-limits-kind]", container).forEach((button) => button.addEventListener("click", () => {
-    state.limitsKind = button.dataset.limitsKind;
-    redraw();
-  }));
-}
-
-function renderLimitsHistory(payload, windows) {
-  const container = $("#limitsHistory");
-  const past = windows.filter((window) => !window.active);
-  $("#limitsHistoryMeta").textContent = past.length ? t("limits.historyMeta", { count: i18n.formatNumber(past.length) }) : "";
-  if (!past.length) {
-    container.innerHTML = `<div class="empty-state">${escapeHTML(limitsEmptyText(payload, "history"))}</div>`;
-    return;
-  }
-  const mobileLabel = (key) => `<span class="limits-mobile-label">${escapeHTML(t(key))}</span>`;
-  const head = `<div class="limits-history-head" aria-hidden="true"><span>${escapeHTML(t("limits.account"))}</span><span>${escapeHTML(t("limits.headerWindow"))}</span><span>${escapeHTML(t("limits.headerPeriod"))}</span><span>${escapeHTML(t("limits.headerMax"))}</span><span>${escapeHTML(t("limits.headerTokens"))}</span><span>${escapeHTML(t("limits.headerCost"))}</span></div>`;
-  // Both the 5-hour and the weekly button are always there, so every tool's
-  // history looks alike before its first weekly window has ended.
-  const kinds = LIMIT_KINDS.map((kind) => ({ ...kind, rows: past.filter((window) => kind.match(Number(window.window_minutes) || 0)) }))
-    .filter((kind) => kind.key !== "other" || kind.rows.length).map((kind) => ({ ...kind, count: kind.rows.length }));
-  pickLimitKind(kinds);
-  container.innerHTML = limitKindSwitch(kinds) + kinds.filter((kind) => kind.key === state.limitsKind).map((kind) => {
-    const rows = kind.rows;
-    if (!rows.length) return `<div class="empty-state">${escapeHTML(t(`limits.historyEmpty.${kind.key}`))}</div>`;
-    const limit = state.limitsHistoryLimit[kind.key] || LIMITS_HISTORY_PAGE;
-    const remaining = rows.length - limit;
-    const more = remaining > 0
-      ? `<div class="limits-more"><button class="action-button quiet pressable" type="button" data-limits-more="${kind.key}">${escapeHTML(t("limits.showMore", { count: i18n.formatNumber(Math.min(remaining, LIMITS_HISTORY_PAGE)), remaining: i18n.formatNumber(remaining) }))}</button></div>`
-      : "";
-    return `<section class="limits-history-block">
-        ${head}
-        <div class="limits-history-list">${rows.slice(0, limit).map((window) => {
-          const id = window.account || "";
-          const label = limitAccountLabel(payload, id);
-          const plan = limitAccountPlan(payload, id, window);
-          const { title, detail } = limitTitle(payload.provider, window);
-          const max = limitPercentValue(window.max_percent);
-          const hasTokens = window.tokens != null;
-          return `<div class="limits-history-row">
-              <div class="limits-cell">${mobileLabel("limits.account")}<strong title="${escapeHTML(label)}">${escapeHTML(label)}</strong>${plan ? `<small>${escapeHTML(plan)}</small>` : ""}</div>
-              <div class="limits-cell">${mobileLabel("limits.headerWindow")}<strong>${escapeHTML(detail || title)}</strong>${detail ? `<small>${escapeHTML(title)}</small>` : ""}</div>
-              <div class="limits-cell limits-period">${mobileLabel("limits.headerPeriod")}<span>${escapeHTML(limitPeriod(window.starts_at, window.ended_at || window.resets_at))}</span>${window.ended_at ? `<small title="${escapeHTML(t("limits.earlyResetDetail", { time: limitTime(window.resets_at) }))}">${escapeHTML(t("limits.earlyReset"))}</small>` : ""}</div>
-              <div class="limits-metric">${mobileLabel("limits.headerMax")}<strong>${escapeHTML(limitPercent(max))}</strong><span class="limit-mini${max >= 90 ? " critical" : max >= 70 ? " high" : ""}" aria-hidden="true"><i style="width:${max}%"></i></span></div>
-              <div class="limits-metric">${mobileLabel("limits.headerTokens")}<strong${hasTokens ? ` title="${escapeHTML(t("limits.tokensExact", { tokens: fullToken(window.tokens) }))}"` : ""}>${hasTokens ? escapeHTML(formatToken(window.tokens)) : "—"}</strong></div>
-              <div class="limits-metric">${mobileLabel("limits.headerCost")}<strong${window.estimate ? ` title="${escapeHTML(estimateLabel(window.estimate))}"` : ""}>${window.estimate ? escapeHTML(estimateDisplay(window.estimate)) : "—"}</strong></div>
-            </div>`;
-        }).join("")}${more}</div>
-      </section>`;
-  }).join("");
-  bindLimitKindSwitch(container, renderLimits);
-}
-
-function renderLimitsNote(provider) {
-  const keys = [...(LIMIT_NOTE_KEYS[provider] || []), "limits.note.tokens"];
-  $("#limitsNote").innerHTML = `<ul class="limits-note-list">${keys.map((key) => `<li>${codeText(key)}</li>`).join("")}</ul>`;
-}
-
-function renderLimits() {
-  const payload = state.limits;
-  if (!payload) return;
-  renderLimitsAccounts(payload);
-  const mine = (window) => limitAccountMatches(state.limitsAccount, window.account || "");
-  renderLimitsStatus(payload);
-  renderLimitsCurrent(payload, (payload.current || []).filter(mine));
-  renderLimitsHistory(payload, (payload.windows || []).filter(mine));
-}
-
-function scheduleLimitsRefresh(delay = LIMITS_REFRESH_MS) {
-  clearTimeout(limitsRefreshTimer);
-  if (state.view !== "limits" || document.visibilityState !== "visible") return;
-  limitsRefreshTimer = setTimeout(() => { if (state.view === "limits") loadLimits({ preserve: true }); }, delay);
-}
-
-// The overview chart: every limit's recorded readings, one color per tool and
-// one dash per window length. A change of reset time starts a new window, so
-// each window is its own step line that ends at its reset.
-const limitSeriesId = (series) => `${series.provider}|${series.account}|${series.key}`;
-
-function limitSeriesName(series, payloads) {
-  const payload = payloads[series.provider] || { provider: series.provider, accounts: [] };
-  const { title, detail } = limitTitle(series.provider, { keys: [series.key], labels: [series.label], window_minutes: series.window_minutes });
-  const accounts = new Set((payloads.series || []).filter((item) => item.provider === series.provider).map((item) => item.account));
-  const account = accounts.size > 1 ? series.email || limitAccountLabel(payload, series.account) : "";
-  return [LIMIT_PROVIDER_NAMES[series.provider], detail || title, detail ? title : "", account].filter(Boolean).join(" · ");
-}
-
-// Reported reset times drift by a few seconds within one window, as in the store.
-const LIMIT_RESET_TOLERANCE_MS = 2 * 60_000;
-
-// Splits a series into its windows. A window's line ends at its reset, or
-// where the next window began when an early reset started that one sooner.
-function limitSegments(series, until) {
-  const segments = [];
-  let last;
-  for (const point of [...(series.points || [])].sort((a, b) => new Date(a.t) - new Date(b.t))) {
-    // A reading with no reset time goes on from one like it just before, and
-    // runs until the chart's end.
-    const resets = validTime(point.resets_at) ? new Date(point.resets_at).getTime() : Infinity;
-    let segment = resets === Infinity
-      ? last?.resets === Infinity && last
-      : segments.find((item) => Math.abs(item.resets - resets) <= LIMIT_RESET_TOLERANCE_MS);
-    if (!segment) segments.push(segment = { resets, first: new Date(point.t).getTime(), points: [] });
-    segment.points.push(point);
-    last = segment;
-  }
-  return segments.map((segment, index) => {
-    const next = segments[index + 1];
-    let end = Math.min(segment.resets, until);
-    if (next && next.first < end) end = Math.max(segment.first, next.first);
-    return { points: segment.points, first: segment.first, end };
-  });
-}
-
-function limitValueAt(series, time, until) {
-  const segment = limitSegments(series, until).filter((item) => time >= item.first && time <= item.end).at(-1);
-  const point = segment && [...segment.points].reverse().find((item) => new Date(item.t).getTime() <= time);
-  return point ? { point, resets: point.resets_at } : null;
-}
-
-// Draws one chart per window length: 5-hour limits and weekly limits read
-// differently, and mixing them made both unreadable. Unidentified accounts
-// are hidden until asked for, so the signed-in accounts stay legible.
-
-function renderLimitsChart(data, payloads) {
-  const container = $("#limitsChart");
-  const since = new Date(data.since).getTime();
-  const until = new Date(data.until).getTime();
-  const all = (data.series || []).filter((item) => (item.points || []).length)
-    .sort((a, b) => LIMIT_PROVIDERS.indexOf(a.provider) - LIMIT_PROVIDERS.indexOf(b.provider) || String(a.account).localeCompare(String(b.account)) || String(a.key).localeCompare(String(b.key)));
-  payloads.series = all;
-  const unknown = all.filter((item) => isUnknownAccount(item.account));
-  const series = state.limitsShowUnknown ? all : all.filter((item) => !isUnknownAccount(item.account));
-  $("#limitsChartMeta").textContent = series.length ? t("limits.chart.meta", { count: i18n.formatNumber(series.length) }) : "";
-  const toggle = unknown.length
-    ? `<button class="text-button pressable limits-unknown-toggle" type="button" data-limits-unknown aria-pressed="${state.limitsShowUnknown}">${escapeHTML(t(state.limitsShowUnknown ? "limits.chart.hideUnknown" : "limits.chart.showUnknown", { count: i18n.formatNumber(unknown.length) }))}</button>`
-    : "";
-  const available = LIMIT_KINDS.map((group) => ({ ...group, series: series.filter((item) => group.match(Number(item.window_minutes) || 0)) }))
-    .filter((group) => group.series.length).map((group) => ({ ...group, count: group.series.length }));
-  pickLimitKind(available);
-  const groups = available.filter((group) => group.key === state.limitsKind);
-  container.innerHTML = limitKindSwitch(available) + (groups.length
-    ? groups.map((group) => `<section class="limits-chart-group" data-limits-group="${group.key}">
-        <div class="limits-chart-body"></div>
-        <div class="limits-legend"></div>
-      </section>`).join("")
-    : `<div class="empty-state">${escapeHTML(t(all.length ? "limits.chart.onlyUnknown" : "limits.chart.empty"))}</div>`) + toggle;
-  $("[data-limits-unknown]", container)?.addEventListener("click", () => {
-    state.limitsShowUnknown = !state.limitsShowUnknown;
-    renderLimitsChart(data, payloads);
-  });
-  bindLimitKindSwitch(container, () => renderLimitsChart(data, payloads));
-  for (const group of groups) {
-    const section = $(`[data-limits-group="${group.key}"]`, container);
-    drawLimitChart($(".limits-chart-body", section), $(".limits-legend", section), group.series, since, until, payloads, () => renderLimitsChart(data, payloads));
-  }
-}
-
-function drawLimitChart(body, legend, series, since, until, payloads, redraw) {
-  const plot = { top: 10, bottom: 190 };
-  const height = 200;
-  const x = (time) => (time - since) / Math.max(1, until - since) * 1000;
-  const y = (percent) => plot.bottom - (plot.bottom - plot.top) * limitPercentValue(percent) / 100;
-  const hidden = state.limitsHiddenSeries;
-  const visible = series.filter((item) => !hidden.has(limitSeriesId(item)));
-  // Within one chart the window length is fixed, so a shade of the tool's
-  // color and a dash tell its accounts apart.
-  const accounts = [...new Set(series.map((item) => `${item.provider}|${item.account}`))];
-  const accountIndex = (item) => Math.max(0, accounts.filter((id) => id.startsWith(`${item.provider}|`)).indexOf(`${item.provider}|${item.account}`));
-  const dashFor = (item) => ["", "6 4", "2 4", "10 3 2 3"][accountIndex(item) % 4];
-  const toneFor = (item) => `${item.provider}${["", " shade-1", " shade-2"][accountIndex(item) % 3]}`;
-  const paths = visible.map((item) => limitSegments(item, until).map((segment) => {
-    let d = "";
-    segment.points.forEach((point, index) => {
-      const px = x(Math.max(since, new Date(point.t).getTime())).toFixed(2);
-      const py = y(point.percent).toFixed(2);
-      d += index ? ` H ${px} V ${py}` : `M ${px} ${py}`;
-    });
-    d += ` H ${x(segment.end).toFixed(2)}`;
-    const dash = dashFor(item);
-    return `<path class="limits-line ${toneFor(item)}" d="${d}"${dash ? ` stroke-dasharray="${dash}"` : ""}></path>`;
-  }).join("")).join("");
-  const grid = [0, 25, 50, 75, 100].map((percent) => `<line class="limits-grid" x1="0" x2="1000" y1="${y(percent)}" y2="${y(percent)}"></line>`).join("");
-  const yLabels = [0, 50, 100].map((percent) => `<span style="top:${y(percent)}px">${escapeHTML(limitPercent(percent))}</span>`).join("");
-  const span = until - since;
-  const ticks = Array.from({ length: 5 }, (_, index) => since + span * index / 4);
-  const tickText = (time) => span <= 36 * 3600_000
-    ? i18n.formatDateTime(new Date(time), { timeZone: measurementTimezone, hour: "2-digit", minute: "2-digit" })
-    : i18n.formatDate(new Date(time), { timeZone: measurementTimezone, month: "short", day: "numeric" });
-  body.innerHTML = `<div class="limits-chart-frame">
-      <div class="limits-y-axis" aria-hidden="true">${yLabels}</div>
-      <div class="limits-plot" tabindex="0" role="img" aria-label="${escapeHTML(t("limits.chart.aria", { count: i18n.formatNumber(visible.length) }))}">
-        <svg viewBox="0 0 1000 ${height}" preserveAspectRatio="none" aria-hidden="true">${grid}${paths}<line class="limits-guide" x1="0" x2="0" y1="${plot.top}" y2="${plot.bottom}" visibility="hidden"></line></svg>
-        <div class="limits-tooltip" hidden></div>
-      </div>
-    </div>
-    <div class="limits-x-axis" aria-hidden="true">${ticks.map((time, index) => `<time class="${index === 0 ? "edge-start" : index === ticks.length - 1 ? "edge-end" : ""}" style="--label-x:${(index * 25).toFixed(2)}%">${escapeHTML(tickText(time))}</time>`).join("")}</div>`;
-  legend.innerHTML = series.map((item) => {
-    const id = limitSeriesId(item);
-    const name = limitSeriesName(item, payloads);
-    const dash = dashFor(item);
-    const off = hidden.has(id);
-    return `<button class="limits-legend-item pressable${off ? " off" : ""}" type="button" data-limits-series="${escapeHTML(id)}" aria-pressed="${!off}" title="${escapeHTML(t("limits.legend.toggle", { name }))}"><svg viewBox="0 0 24 8" aria-hidden="true"><line class="limits-line ${toneFor(item)}" x1="1" x2="23" y1="4" y2="4"${dash ? ` stroke-dasharray="${dash}"` : ""}></line></svg><span>${escapeHTML(name)}</span></button>`;
-  }).join("");
-  $$("[data-limits-series]", legend).forEach((button) => button.addEventListener("click", () => {
-    const id = button.dataset.limitsSeries;
-    if (hidden.has(id)) hidden.delete(id); else hidden.add(id);
-    redraw();
-  }));
-  const plotNode = $(".limits-plot", body);
-  const guide = $(".limits-guide", body);
-  const tooltip = $(".limits-tooltip", body);
-  let cursor = until;
-  const show = (time) => {
-    cursor = Math.min(until, Math.max(since, time));
-    const rows = visible.map((item) => ({ item, found: limitValueAt(item, cursor, until) })).filter((row) => row.found)
-      .sort((a, b) => b.found.point.percent - a.found.point.percent);
-    const position = x(cursor) / 10;
-    guide.setAttribute("x1", x(cursor).toFixed(2));
-    guide.setAttribute("x2", x(cursor).toFixed(2));
-    guide.setAttribute("visibility", "visible");
-    tooltip.hidden = false;
-    tooltip.classList.toggle("flip", position > 60);
-    tooltip.style.left = `${position}%`;
-    tooltip.innerHTML = `<strong>${escapeHTML(limitTime(new Date(cursor).toISOString()))}</strong>${rows.length ? rows.slice(0, 8).map(({ item, found }) => `<div class="limits-tooltip-row"><i class="limits-swatch ${toneFor(item)}" aria-hidden="true"></i><span>${escapeHTML(limitSeriesName(item, payloads))}</span><b>${escapeHTML(limitPercent(found.point.percent))}</b><small>${escapeHTML(t("limits.resetsAt", { time: limitTime(found.resets) }))}</small></div>`).join("") : `<div class="limits-tooltip-empty">${escapeHTML(t("limits.chart.noValue"))}</div>`}`;
-  };
-  const hide = () => { guide.setAttribute("visibility", "hidden"); tooltip.hidden = true; };
-  plotNode.addEventListener("pointermove", (event) => {
-    const rect = plotNode.getBoundingClientRect();
-    if (rect.width) show(since + (event.clientX - rect.left) / rect.width * (until - since));
-  });
-  plotNode.addEventListener("pointerleave", hide);
-  plotNode.addEventListener("blur", hide);
-  plotNode.addEventListener("focus", () => show(cursor));
-  plotNode.addEventListener("keydown", (event) => {
-    const step = (until - since) / 48;
-    const next = { ArrowLeft: cursor - step, ArrowRight: cursor + step, Home: since, End: until }[event.key];
-    if (next === undefined) return;
-    event.preventDefault();
-    show(next);
-  });
-}
-
-// Under the chart, each tool's current limits for signed-in accounts.
-function renderLimitsSummary(payloads) {
-  $("#limitsSummary").innerHTML = LIMIT_PROVIDERS.map((provider) => {
-    const payload = payloads[provider];
-    if (!payload) return "";
-    const name = payload.status?.state || "idle";
-    const rows = (payload.current || []).filter((window) => !isUnknownAccount(window.account))
-      .sort((a, b) => String(a.account).localeCompare(String(b.account)) || limitOrder(provider, a) - limitOrder(provider, b));
-    let body;
-    if (provider === "claude" && !payload.claude_enabled) body = `<p class="limits-summary-note">${escapeHTML(t("limits.empty.claudeDisabled"))}</p>`;
-    else if (provider === "antigravity" && name === "closed" && !rows.length) body = `<p class="limits-summary-note">${escapeHTML(t("limits.empty.antigravityClosed"))}</p>`;
-    else if (!rows.length) body = `<p class="limits-summary-note">${escapeHTML(limitsEmptyText(payload, "current"))}</p>`;
-    else {
-      // Per account, one row per model group with its 5-hour and weekly limits side by side.
-      const accounts = new Map();
-      for (const window of rows) {
-        if (!accounts.has(window.account)) accounts.set(window.account, []);
-        accounts.get(window.account).push(window);
-      }
-      body = [...accounts].map(([id, windows]) => {
-        const plan = limitAccountPlan(payload, id, windows[0]);
-        const label = limitAccountLabel(payload, id);
-        return `<div class="limits-summary-account">
-            <div class="limits-summary-who"><span title="${escapeHTML(label)}">${escapeHTML(label)}</span>${plan ? `<b class="limits-plan">${escapeHTML(plan)}</b>` : ""}</div>
-            <div class="limits-summary-cards">${limitModelRows(provider, windows).map(limitModelCard).join("")}</div>
-          </div>`;
-      }).join("");
-    }
-    return `<section class="limits-summary-tool">
-        <h3><i class="limits-swatch ${provider}" aria-hidden="true"></i><button class="text-button pressable" type="button" data-limits-open="${provider}">${escapeHTML(LIMIT_PROVIDER_NAMES[provider])}</button><span class="limits-summary-state">${escapeHTML(LIMIT_STATES.includes(name) ? t(`limits.state.${name}`) : name)}</span></h3>
-        ${body}
-      </section>`;
-  }).join("");
-  $$("[data-limits-open]", $("#limitsSummary")).forEach((button) => button.addEventListener("click", () => switchProvider(button.dataset.limitsOpen)));
-}
-
-// A chosen range uses the dashboard's custom-range form; it starts from the
-// range on screen.
-function openLimitsRange() {
-  if (!state.limitsCustom) {
-    const now = new Date();
-    const days = Number(state.limitsDays) || 7;
-    state.limitsCustom = { since: measuredMinute(new Date(now.getTime() - days * 24 * 3600_000)), until: measuredMinute(now) };
-  }
-  $("#limitsRangeStart").value = state.limitsCustom.since;
-  $("#limitsRangeEnd").value = state.limitsCustom.until;
-  $("#limitsRangeHint").textContent = t("range.hint", { zone: measurementTimezone });
-  $("#limitsRangeError").hidden = true;
-  $("#limitsRangeForm").hidden = false;
-  $("#limitsRangeStart").focus();
-}
-
-// The selected button is the range on screen: a custom one once it is sent.
-function chooseLimitsRange(days) {
-  state.limitsDays = days;
-  $$("[data-limits-days]").forEach((button) => button.classList.toggle("selected", button.dataset.limitsDays === days));
-  loadLimits();
-}
-
-async function loadLimitsOverview({ preserve = false } = {}) {
-  const serial = ++state.requestSerial.limits;
-  if (!preserve) {
-    const loading = `<div class="empty-state">${escapeHTML(t("common.loading"))}</div>`;
-    $("#limitsChart").innerHTML = loading;
-    $("#limitsSummary").innerHTML = loading;
-  }
-  try {
-    const [data, ...list] = await Promise.all([
-      api(state.limitsDays === "custom" && state.limitsCustom
-        ? `/api/v1/limits/series?since=${encodeURIComponent(state.limitsCustom.since)}&until=${encodeURIComponent(state.limitsCustom.until)}`
-        : `/api/v1/limits/series?days=${state.limitsDays}`),
-      ...LIMIT_PROVIDERS.map((provider) => api(`/api/v1/limits?provider=${provider}&current_only=1`))
-    ]);
-    if (serial !== state.requestSerial.limits) return;
-    const payloads = Object.fromEntries(LIMIT_PROVIDERS.map((provider, index) => [provider, list[index]]));
-    state.limitsOverview = { data, payloads };
-    renderLimitsChart(data, payloads);
-    renderLimitsSummary(payloads);
-  } catch (error) {
-    if (serial !== state.requestSerial.limits || preserve) return;
-    $("#limitsChart").innerHTML = `<div class="empty-state">${escapeHTML(t("limits.loadError", { error: error.message }))}</div>`;
-    toast(t("limits.loadError", { error: error.message }), true);
-  } finally {
-    if (serial === state.requestSerial.limits) scheduleLimitsRefresh();
-  }
-}
-
-async function loadLimits({ preserve = false } = {}) {
-  clearTimeout(limitsRefreshTimer);
-  const provider = state.provider;
-  const overview = provider === "all";
-  $("#limitsOverview").hidden = !overview;
-  $("#limitsSourcePane").hidden = overview;
-  $("#limitsRange").hidden = !overview;
-  $(".limits-account").hidden = overview;
-  if (overview) return loadLimitsOverview({ preserve });
-  const serial = ++state.requestSerial.limits;
-  renderLimitsNote(provider);
-  const keepVisible = preserve && state.limits?.provider === provider;
-  if (!keepVisible) {
-    const loading = `<div class="empty-state">${escapeHTML(t("common.loading"))}</div>`;
-    $("#limitsStatus").innerHTML = loading;
-    $("#limitsCurrent").innerHTML = loading;
-    $("#limitsHistory").innerHTML = loading;
-    $("#limitsCurrentMeta").textContent = "";
-    $("#limitsHistoryMeta").textContent = "";
-  }
-  try {
-    const payload = await api(`/api/v1/limits?provider=${encodeURIComponent(provider)}`);
-    if (serial !== state.requestSerial.limits) return;
-    state.limits = payload;
-    renderLimits();
-  } catch (error) {
-    if (serial !== state.requestSerial.limits) return;
-    // Background refreshes keep the last reading on screen and stay quiet, like status polling.
-    if (!keepVisible) {
-      const message = `<div class="empty-state">${escapeHTML(t("limits.loadError", { error: error.message }))}</div>`;
-      $("#limitsStatus").innerHTML = message;
-      $("#limitsCurrent").innerHTML = "";
-      $("#limitsHistory").innerHTML = "";
-      toast(t("limits.loadError", { error: error.message }), true);
-    }
-  } finally {
-    if (serial === state.requestSerial.limits) scheduleLimitsRefresh();
-  }
-}
-
-async function setClaudeLimits(enabled, button) {
-  button.disabled = true;
-  try {
-    const result = await api("/api/v1/limits/claude", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled })
-    });
-    toast(t(result?.claude_enabled ? "limits.claude.enabledToast" : "limits.claude.disabledToast"));
-    await loadLimits({ preserve: true });
-    // The first reading arrives shortly after enabling, so look again sooner than a minute.
-    if (result?.claude_enabled) scheduleLimitsRefresh(5000);
-  } catch (error) {
-    button.disabled = false;
-    toast(t("limits.claude.toggleError", { error: error.message }), true);
-  }
-}
-
 async function loadCurrentView(options = {}) {
   if (state.view === "daily") return loadDaily(options);
   if (state.view === "details") return loadDetails(options);
@@ -2353,20 +1474,14 @@ async function loadCurrentView(options = {}) {
 }
 
 function switchView(next) {
-  if (!next || next === state.view) return;
+  if (next === state.view) return;
   const currentPanel = $(`[data-view-panel="${state.view}"]`);
   const nextPanel = $(`[data-view-panel="${next}"]`);
   const preserve = Boolean(state.viewVisited[next]);
   state.view = next;
   document.documentElement.dataset.view = next;
   if (next !== "limits") clearTimeout(limitsRefreshTimer);
-  renderProviderTabs();
-  $$('.nav-tab').forEach((tab) => {
-    const selected = tab.dataset.view === next;
-    tab.classList.toggle("active", selected);
-    tab.setAttribute("aria-selected", String(selected));
-    tab.tabIndex = selected ? 0 : -1;
-  });
+  markChosen($$(".nav-tab"), (tab) => tab.dataset.view === next, { name: "active" });
   history.replaceState(null, "", `#${next}`);
   currentPanel.hidden = true;
   currentPanel.classList.remove("active", "entering");
@@ -2414,352 +1529,8 @@ async function loadWarnings() {
 
 function setExportLinks() {
   const bounds = currentBounds();
-  const csvPath = apiURL("/api/v1/export", { ...bounds, format: "csv" });
-  const jsonPath = apiURL("/api/v1/export", { ...bounds, format: "json" });
-  $("#exportCsv").href = window.TokenUsageDemo?.createExportURL?.("csv", csvPath) || csvPath;
-  $("#exportJson").href = window.TokenUsageDemo?.createExportURL?.("json", jsonPath) || jsonPath;
-}
-
-async function openPricingDialog() {
-  openDialog($("#pricingDialog"));
-  await loadPricing(state.provider === "all" ? "codex" : state.provider);
-}
-
-async function loadPricing(provider) {
-  state.pricingProvider = provider;
-  for (const tab of $$("[data-pricing-provider]")) {
-    const selected = tab.dataset.pricingProvider === provider;
-    tab.classList.toggle("selected", selected);
-    tab.setAttribute("aria-selected", String(selected));
-  }
-  const ledger = provider !== "codex";
-  $("#pricingIntro").textContent = t(ledger ? `pricing.intro.${provider}` : "pricing.intro");
-  $("#pricingMeta").textContent = t("pricing.loading");
-  $("#pricingNotes").hidden = true;
-  $("#pricingOverrideList").innerHTML = `<div class="empty-state">${escapeHTML(t("pricing.loading"))}</div>`;
-  $("#pricingCatalog").innerHTML = "";
-  $("#pricingAutoMap").innerHTML = "";
-  $("#pricingAutoHint").textContent = "";
-  state.pricing = null;
-  try {
-    const payload = await api(`/api/v1/pricing${ledger ? `?provider=${encodeURIComponent(provider)}` : ""}`);
-    if (state.pricingProvider !== provider) return;
-    state.pricing = payload;
-    if (ledger) renderLedgerPricing(payload);
-    else renderPricing(payload);
-  } catch (error) {
-    $("#pricingOverrideList").innerHTML = `<div class="empty-state">${escapeHTML(error.message)}</div>`;
-  }
-}
-
-function renderLedgerPricing(payload) {
-  const unpriced = payload.unpriced_models || [];
-  $("#pricingMeta").textContent = t("pricing.ledgerMeta", {
-    currency: payload.currency, count: i18n.formatNumber(unpriced.length), tokens: fullToken(payload.unpriced_tokens || 0)
-  });
-  const notes = $("#pricingNotes");
-  notes.innerHTML = (payload.notes || []).map((key) => `<li>${escapeHTML(t(`pricing.note.${key}`))}</li>`).join("");
-  notes.hidden = !notes.children.length;
-  renderLedgerCatalog(payload);
-  const list = $("#pricingOverrideList");
-  list.innerHTML = "";
-  for (const item of unpriced) {
-    if (item.reason_kind === "manual_unpriced") continue; // its manual card follows
-    const card = document.createElement("article");
-    card.className = "override-card unpriced-card";
-    card.innerHTML = `<div class="override-card-head"><div><strong>${escapeHTML(item.model || t("pricing.unknownName"))}</strong><small>${escapeHTML(t("pricing.unpricedRequests", { requests: i18n.formatNumber(item.requests), tokens: fullToken(item.tokens) }))}</small></div>${item.model && item.reason_kind === "unverified_rate" ? `<button class="text-button copper pressable" type="button">${escapeHTML(t("pricing.setRate"))}</button>` : ""}</div><p class="override-hint">${escapeHTML(reasonText(item.reason_kind, item.reason))}</p>`;
-    $("button", card)?.addEventListener("click", () => appendLedgerOverrideCard({ model: item.model }));
-    list.appendChild(card);
-  }
-  for (const row of payload.overrides || []) appendLedgerOverrideCard(row);
-  if (!list.children.length) list.innerHTML = `<div class="empty-state">${escapeHTML(t("pricing.ledgerEmpty"))}</div>`;
-  renderAutoMap();
-}
-
-function renderLedgerCatalog(payload) {
-  const separate = payload.separate_1h_cache_write;
-  const columns = separate ? "ledger-1h" : "ledger";
-  const tier = (entry) => entry.min_prompt_tokens > 0 ? t("pricing.tier", { tokens: i18n.formatNumber(entry.min_prompt_tokens - 1) }) : "";
-  const head = `<div class="catalog-row header ${columns}"><span>${escapeHTML(t("pricing.catalogModel"))}</span><span>${escapeHTML(t("pricing.validFrom"))}</span><span>Input</span><span>Cached</span><span>${separate ? "Write 5m" : "Write"}</span>${separate ? "<span>Write 1h</span>" : ""}<span>Output</span></div>`;
-  const rows = (payload.catalog || []).map((entry) => `<div class="catalog-row ${columns}"><span><a href="${escapeHTML(entry.source)}" target="_blank" rel="noreferrer">${escapeHTML(entry.model)}</a>${tier(entry) ? `<small>${escapeHTML(tier(entry))}</small>` : ""}</span><span>${escapeHTML(entry.valid_from || t("pricing.sinceLaunch"))}</span><span>${entry.input}</span><span>${entry.cache_read}</span><span>${entry.cache_write || "—"}</span>${separate ? `<span>${entry.cache_write_1h ?? "—"}</span>` : ""}<span>${entry.output}</span></div>`).join("");
-  $("#pricingCatalog").innerHTML = head + rows;
-}
-
-function appendLedgerOverrideCard(row) {
-  const list = $("#pricingOverrideList");
-  if ($(".empty-state", list)) list.innerHTML = "";
-  const separate = state.pricing?.separate_1h_cache_write;
-  const value = (key) => row[key] == null ? "" : escapeHTML(String(row[key]));
-  const card = document.createElement("article");
-  card.className = "override-card";
-  card.dataset.ledgerOverride = "";
-  const mode = row.unpriced ? "unpriced" : row.alias_of ? "alias" : "custom";
-  const targets = [...new Set((state.pricing?.catalog || []).map((entry) => entry.model))];
-  const aliasOptions = targets.map((model) => `<option value="${escapeHTML(model)}" ${row.alias_of === model ? "selected" : ""}>${escapeHTML(model)}</option>`).join("");
-  card.innerHTML = `<div class="override-card-head"><div><input class="override-model" data-field="model" value="${value("model")}" placeholder="${escapeHTML(t("pricing.placeholder"))}" aria-label="${escapeHTML(t("pricing.catalogModel"))}"><small>${escapeHTML(t("pricing.localCustom"))}</small></div><button class="remove-override pressable" type="button"></button></div>
-    <div class="override-mode">
-      <label>${escapeHTML(t("pricing.mode"))}<select data-rate-mode><option value="alias" ${mode === "alias" ? "selected" : ""}>${escapeHTML(t("pricing.alias"))}</option><option value="custom" ${mode === "custom" ? "selected" : ""}>${escapeHTML(t("pricing.custom"))}</option><option value="unpriced" ${mode === "unpriced" ? "selected" : ""}>${escapeHTML(t("pricing.keepUnpriced"))}</option></select></label>
-      <label class="alias-field">${escapeHTML(t("pricing.publicModel"))}<select data-alias><option value="">${escapeHTML(t("pricing.chooseModel"))}</option>${aliasOptions}</select></label>
-    </div>
-    <div class="custom-rate-grid">
-      <label>${escapeHTML(t("pricing.validFrom"))}<input type="date" data-field="valid_from" value="${value("valid_from")}"></label>
-      <label>${escapeHTML(t("pricing.validTo"))}<input type="date" data-field="valid_to" value="${value("valid_to")}"></label>
-      <label>${escapeHTML(t("pricing.minPrompt"))}<input data-field="min_prompt_tokens" inputmode="numeric" value="${value("min_prompt_tokens")}" placeholder="0"></label>
-      <span></span>
-      <label>Input<input data-rate="input" inputmode="decimal" value="${value("input")}" placeholder="USD / 1M"></label>
-      <label>Cached<input data-rate="cache_read" inputmode="decimal" value="${value("cache_read")}" placeholder="USD / 1M"></label>
-      <label>${separate ? "Write 5m" : "Cache Write"}<input data-rate="cache_write" inputmode="decimal" value="${value("cache_write")}" placeholder="USD / 1M"></label>
-      ${separate ? `<label>Write 1h<input data-rate="cache_write_1h" inputmode="decimal" value="${value("cache_write_1h")}" placeholder="USD / 1M"></label>` : ""}
-      <label>Output<input data-rate="output" inputmode="decimal" value="${value("output")}" placeholder="USD / 1M"></label>
-    </div>
-    <p class="override-hint"></p>`;
-  list.appendChild(card);
-  const modelInput = $("[data-field=model]", card);
-  const removeButton = $(".remove-override", card);
-  // A model that maps automatically gets "restore" instead of "remove": it
-  // drops every manual card of the model, so the automatic mapping applies.
-  const updateRemove = () => { removeButton.textContent = t(autoTargetOf(modelInput.value) ? "pricing.restoreAuto" : "action.remove"); };
-  const updateMode = () => {
-    const value = $("[data-rate-mode]", card).value;
-    $(".alias-field", card).classList.toggle("hidden", value !== "alias");
-    $(".custom-rate-grid", card).classList.toggle("hidden", value !== "custom");
-    $(".override-hint", card).textContent = t(value === "alias" ? "pricing.aliasLedgerHint" : value === "unpriced" ? "pricing.unpricedHint" : "pricing.ledgerRateHint");
-  };
-  $("[data-rate-mode]", card).addEventListener("change", updateMode);
-  modelInput.addEventListener("input", () => { updateRemove(); renderAutoMap(); });
-  removeButton.addEventListener("click", () => {
-    const key = modelInput.value.trim().toLowerCase();
-    if (autoTargetOf(key)) {
-      for (const other of $$("[data-ledger-override]", list)) {
-        if ($("[data-field=model]", other).value.trim().toLowerCase() === key) other.remove();
-      }
-    } else {
-      card.remove();
-    }
-    renderAutoMap();
-  });
-  updateRemove();
-  updateMode();
-  modelInput.focus();
-}
-
-function collectLedgerOverrides() {
-  const decimal = /^\d+(?:\.\d{1,4})?$/;
-  return $$("[data-ledger-override]", $("#pricingOverrideList")).map((card) => {
-    const separate = Boolean($("[data-rate=cache_write_1h]", card));
-    const field = (name) => $(`[data-field=${name}]`, card).value.trim();
-    const model = field("model");
-    if (!model) throw new Error(t("pricing.modelRequired"));
-    const mode = $("[data-rate-mode]", card).value;
-    if (mode === "unpriced") return { model, unpriced: true };
-    if (mode === "alias") {
-      const alias = $("[data-alias]", card).value;
-      if (!alias) throw new Error(t("pricing.aliasMissing", { model }));
-      return { model, alias_of: alias };
-    }
-    const validFrom = field("valid_from");
-    if (!validFrom) throw new Error(t("pricing.validFromMissing", { model }));
-    const row = { model, valid_from: validFrom, valid_to: field("valid_to") || null, min_prompt_tokens: 0 };
-    const minPrompt = field("min_prompt_tokens");
-    if (minPrompt) {
-      if (!/^\d+$/.test(minPrompt)) throw new Error(t("pricing.minPromptInvalid", { model }));
-      row.min_prompt_tokens = Number(minPrompt);
-    }
-    const required = ["input", "cache_read", "cache_write", "output", ...(separate ? ["cache_write_1h"] : [])];
-    for (const key of required) {
-      const rate = $(`[data-rate=${key}]`, card).value.trim();
-      if (!rate) throw new Error(t("pricing.rateMissing", { model, rate: key }));
-      if (!decimal.test(rate)) throw new Error(t("pricing.rateInvalid", { model }));
-      row[key] = Number(rate);
-    }
-    return row;
-  });
-}
-
-function renderPricing(payload) {
-  const unpriced = payload.unpriced_models || [];
-  $("#pricingMeta").textContent = t("pricing.meta", { currency: payload.currency, date: payload.catalog_as_of, count: i18n.formatNumber(unpriced.length) });
-  renderCatalog(payload.catalog || []);
-  const overrides = payload.overrides || {};
-  const models = new Set([...unpriced.map((item) => item.key), ...Object.keys(overrides)]);
-  const observed = new Map(unpriced.map((item) => [item.key, usageTotal(item.usage)]));
-  const list = $("#pricingOverrideList");
-  list.innerHTML = "";
-  for (const model of models) {
-    if (!model) continue;
-    if (model === "未知") {
-      const tokens = observed.get(model) || 0;
-      list.insertAdjacentHTML("beforeend", `<article class="override-card"><div class="override-card-head"><div><strong>${escapeHTML(t("pricing.unknownName"))}</strong><small>${escapeHTML(t("pricing.observed", { tokens: fullToken(tokens) }))}</small></div></div><p class="override-hint">${escapeHTML(t("pricing.unknownHint"))}</p></article>`);
-      continue;
-    }
-    appendOverrideCard(model, overrides[model], observed.get(model));
-  }
-  if (!list.children.length) list.innerHTML = `<div class="empty-state">${escapeHTML(t("pricing.empty"))}</div>`;
-  renderAutoMap();
-}
-
-// autoTargetOf returns the built-in model a model name maps to automatically,
-// or "" when it has none.
-function autoTargetOf(model) {
-  const key = String(model || "").trim().toLowerCase();
-  return (state.pricing?.auto_mapped || []).find((row) => row.model.toLowerCase() === key)?.target || "";
-}
-
-function manualCardModels() {
-  const list = $("#pricingOverrideList");
-  const ledger = state.pricingProvider && state.pricingProvider !== "codex";
-  const names = ledger
-    ? $$("[data-ledger-override] [data-field=model]", list).map((input) => input.value)
-    : $$("[data-pricing-model]", list).map((card) => card.dataset.pricingModel);
-  return new Set(names.map((name) => name.trim().toLowerCase()));
-}
-
-// ledgerTodayRate returns the base rate row of a ledger model in effect today.
-function ledgerTodayRate(model) {
-  const today = new Date().toISOString().slice(0, 10);
-  let best = null;
-  for (const row of state.pricing?.catalog || []) {
-    if (row.model !== model || row.min_prompt_tokens > 0 || (row.valid_from || "") > today) continue;
-    if (!best || (row.valid_from || "") >= (best.valid_from || "")) best = row;
-  }
-  return best;
-}
-
-// renderAutoMap lists the automatically mapped models that no manual card in
-// the dialog overrides, with the prices they are charged at.
-function renderAutoMap() {
-  const box = $("#pricingAutoMap");
-  if (!box) return;
-  const ledger = state.pricingProvider && state.pricingProvider !== "codex";
-  $("#pricingAutoHint").textContent = ledger ? `${t("pricing.autoHint")} ${t("pricing.autoLedgerHint")}` : t("pricing.autoHint");
-  const manual = manualCardModels();
-  const rows = (state.pricing?.auto_mapped || []).filter((row) => !manual.has(row.model.toLowerCase()));
-  if (!rows.length) {
-    box.innerHTML = `<div class="empty-state">${escapeHTML(t("pricing.autoEmpty"))}</div>`;
-    return;
-  }
-  const separate = ledger && state.pricing?.separate_1h_cache_write;
-  const columns = separate ? "auto-1h" : "auto";
-  const head = `<div class="catalog-row header ${columns}"><span>${escapeHTML(t("pricing.catalogModel"))}</span><span>${escapeHTML(t("pricing.autoTarget"))}</span><span>Input</span><span>Cached</span><span>${separate ? "Write 5m" : "Write"}</span>${separate ? "<span>Write 1h</span>" : ""}<span>Output</span></div>`;
-  box.innerHTML = head + rows.map((row) => {
-    let name = row.target;
-    let rates;
-    if (ledger) {
-      const rate = ledgerTodayRate(row.target) || {};
-      rates = [rate.input, rate.cache_read, rate.cache_write || "—", ...(separate ? [rate.cache_write_1h ?? "—"] : []), rate.output];
-    } else {
-      const entry = (state.pricing?.catalog || []).find((item) => item.model === row.target) || {};
-      name = entry.display_name || row.target;
-      rates = [entry.input_usd_per_million, entry.cached_input_usd_per_million, entry.cache_write_input_usd_per_million || "—", entry.output_usd_per_million];
-    }
-    const tokens = row.tokens ? `<small>${escapeHTML(t("pricing.observed", { tokens: fullToken(row.tokens) }))}</small>` : "";
-    return `<div class="catalog-row ${columns}"><span class="auto-model">${escapeHTML(row.model)}${tokens}<button class="remove-override pressable" type="button" data-remove-auto="${escapeHTML(row.model)}">${escapeHTML(t("pricing.removeAuto"))}</button></span><span>${escapeHTML(name)}</span>${rates.map((value) => `<span>${escapeHTML(String(value ?? "—"))}</span>`).join("")}</div>`;
-  }).join("");
-  for (const button of $$("[data-remove-auto]", box)) {
-    button.addEventListener("click", () => {
-      const model = button.dataset.removeAuto;
-      const row = rows.find((item) => item.model === model);
-      if (ledger) appendLedgerOverrideCard({ model, unpriced: true });
-      else appendOverrideCard(model, { unpriced: true }, row?.tokens ?? null);
-      renderAutoMap();
-    });
-  }
-}
-
-function renderCatalog(catalog) {
-  $("#pricingCatalog").innerHTML = `<div class="catalog-row header"><span>${escapeHTML(t("pricing.catalogModel"))}</span><span>Input</span><span>Cached</span><span>Write</span><span>Output</span></div>${catalog.map((entry) => `<div class="catalog-row">${entry.source ? `<a href="${escapeHTML(entry.source)}" target="_blank" rel="noreferrer">${escapeHTML(entry.display_name)}</a>` : `<span>${escapeHTML(entry.display_name)}</span>`}<span>${escapeHTML(entry.input_usd_per_million)}</span><span>${escapeHTML(entry.cached_input_usd_per_million)}</span><span>${escapeHTML(entry.cache_write_input_usd_per_million || "—")}</span><span>${escapeHTML(entry.output_usd_per_million)}</span></div>`).join("")}`;
-}
-
-function appendOverrideCard(model, override = null, observedTokens = null) {
-  const list = $("#pricingOverrideList");
-  if ($('.empty-state', list)) list.innerHTML = "";
-  if ($$('[data-pricing-model]', list).some((card) => card.dataset.pricingModel.toLowerCase() === model.toLowerCase())) {
-    toast(t("pricing.duplicate"), true);
-    return;
-  }
-  const mode = override?.unpriced ? "unpriced" : override?.alias_of ? "alias" : override ? "custom" : "unpriced";
-  const auto = autoTargetOf(model);
-  const aliasOptions = (state.pricing?.catalog || []).map((entry) => `<option value="${escapeHTML(entry.model)}" ${override?.alias_of === entry.model ? "selected" : ""}>${escapeHTML(entry.display_name)}</option>`).join("");
-  const card = document.createElement("article");
-  card.className = "override-card";
-  card.dataset.pricingModel = model;
-  card.innerHTML = `<div class="override-card-head"><div><strong>${escapeHTML(model)}</strong><small>${observedTokens == null ? escapeHTML(t("pricing.localCustom")) : escapeHTML(t("pricing.observed", { tokens: fullToken(observedTokens) }))}</small></div><button class="remove-override pressable" type="button">${escapeHTML(t(auto ? "pricing.restoreAuto" : "action.remove"))}</button></div>
-    <div class="override-mode">
-      <label>${escapeHTML(t("pricing.mode"))}<select data-rate-mode><option value="unpriced" ${mode === "unpriced" ? "selected" : ""}>${escapeHTML(t(model.toLowerCase() === "codex-auto-review" ? "pricing.defaultZero" : "pricing.keepUnpriced"))}</option><option value="alias" ${mode === "alias" ? "selected" : ""}>${escapeHTML(t("pricing.alias"))}</option><option value="custom" ${mode === "custom" ? "selected" : ""}>${escapeHTML(t("pricing.custom"))}</option></select></label>
-      <label class="alias-field">${escapeHTML(t("pricing.publicModel"))}<select data-alias><option value="">${escapeHTML(t("pricing.chooseModel"))}</option>${aliasOptions}</select></label>
-      <div class="custom-rate-grid">
-        <label>Input<input data-rate="input_usd_per_million" inputmode="decimal" value="${escapeHTML(override?.input_usd_per_million || "")}" placeholder="USD / 1M"></label>
-        <label>Cached<input data-rate="cached_input_usd_per_million" inputmode="decimal" value="${escapeHTML(override?.cached_input_usd_per_million || "")}" placeholder="USD / 1M"></label>
-        <label>Cache Write<input data-rate="cache_write_input_usd_per_million" inputmode="decimal" value="${escapeHTML(override?.cache_write_input_usd_per_million || "")}" placeholder="USD / 1M"></label>
-        <label>Output<input data-rate="output_usd_per_million" inputmode="decimal" value="${escapeHTML(override?.output_usd_per_million || "")}" placeholder="USD / 1M"></label>
-      </div>
-      <p class="override-hint">${escapeHTML(t("pricing.rateHint"))}</p>
-    </div>`;
-  list.appendChild(card);
-  const updateMode = () => {
-    const value = $('[data-rate-mode]', card).value;
-    $('.alias-field', card).classList.toggle("hidden", value !== "alias");
-    $('.custom-rate-grid', card).classList.toggle("hidden", value !== "custom");
-    $('.override-hint', card).classList.toggle("hidden", value === "unpriced");
-  };
-  $('[data-rate-mode]', card).addEventListener("change", updateMode);
-  $('.remove-override', card).addEventListener("click", () => { card.remove(); renderAutoMap(); });
-  updateMode();
-}
-
-function collectPricingOverrides() {
-  const overrides = {};
-  const decimal = /^\d+(?:\.\d{1,3})?$/;
-  for (const card of $$('[data-pricing-model]', $("#pricingOverrideList"))) {
-    const model = card.dataset.pricingModel.trim();
-    const mode = $('[data-rate-mode]', card).value;
-    if (mode === "unpriced") {
-      // An explicit entry stops the model from mapping automatically.
-      if (autoTargetOf(model)) overrides[model] = { unpriced: true };
-      continue;
-    }
-    if (mode === "alias") {
-      const alias = $('[data-alias]', card).value;
-      if (!alias) throw new Error(t("pricing.aliasMissing", { model }));
-      overrides[model] = { alias_of: alias };
-      continue;
-    }
-    const value = {};
-    for (const input of $$('[data-rate]', card)) {
-      const rate = input.value.trim();
-      if (rate) value[input.dataset.rate] = rate;
-    }
-    for (const key of ["input_usd_per_million", "cached_input_usd_per_million", "cache_write_input_usd_per_million", "output_usd_per_million"]) {
-      if (!value[key]) throw new Error(t("pricing.rateMissing", { model, rate: key.replace("_usd_per_million", "") }));
-    }
-    for (const rate of Object.values(value)) if (!decimal.test(rate)) throw new Error(t("pricing.rateInvalid", { model }));
-    overrides[model] = value;
-  }
-  return overrides;
-}
-
-async function savePricing() {
-  const provider = state.pricingProvider || "codex";
-  const ledger = provider !== "codex";
-  let overrides;
-  try { overrides = ledger ? collectLedgerOverrides() : collectPricingOverrides(); } catch (error) { toast(error.message, true); return; }
-  const button = $("#savePricing");
-  button.disabled = true;
-  try {
-    state.pricing = await api(`/api/v1/pricing/overrides${ledger ? `?provider=${encodeURIComponent(provider)}` : ""}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ overrides })
-    });
-    invalidateDataCache();
-    toast(t("pricing.saved"));
-    closeDialog($("#pricingDialog"));
-    await loadCurrentView();
-  } catch (error) {
-    toast(error.message, true);
-  } finally {
-    button.disabled = false;
-  }
+  $("#exportCsv").href = apiURL("/api/v1/export", { ...bounds, format: "csv" });
+  $("#exportJson").href = apiURL("/api/v1/export", { ...bounds, format: "json" });
 }
 
 function setupDialogBehavior() {
@@ -2788,15 +1559,10 @@ function setupPressFeedback() {
 
 function tablistKeydown(event, tabs, activate) {
   if (!tabs.includes(event.target)) return;
-  const keys = ["ArrowLeft", "ArrowRight", "Home", "End"];
-  if (!keys.includes(event.key)) return;
-  event.preventDefault();
-  const current = Math.max(0, tabs.indexOf(event.target));
-  const next = event.key === "Home" ? 0
-    : event.key === "End" ? tabs.length - 1
-      : (current + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
-  tabs[next].focus();
-  activate(tabs[next]);
+  const next = tabs[keyTarget(event, tabs.indexOf(event.target), tabs.length, { wrap: true })];
+  if (!next) return;
+  next.focus();
+  activate(next);
 }
 
 function initialProvider() {
@@ -2807,19 +1573,14 @@ function initialProvider() {
 }
 
 function renderProviderTabs() {
-  $$('.provider-tab').forEach((tab) => {
-    const selected = tab.dataset.provider === state.provider;
-    tab.classList.toggle("active", selected);
-    tab.setAttribute("aria-selected", String(selected));
-    tab.tabIndex = selected ? 0 : -1;
-  });
+  markChosen($$(".provider-tab"), (tab) => tab.dataset.provider === state.provider, { name: "active" });
   document.documentElement.dataset.provider = state.provider;
 }
 
 // Each source has its own models, sources and sessions, so switching clears
 // source-specific filters and every cached response before reloading.
 function switchProvider(next) {
-  if (!PROVIDERS.includes(next) || next === state.provider) return;
+  if (next === state.provider) return;
   state.provider = next;
   writeStorage(PROVIDER_KEY, next);
   const url = new URL(location.href);
@@ -2830,64 +1591,39 @@ function switchProvider(next) {
   state.filterOptions = null;
   state.filters = {};
   state.sessionSearch = "";
-  if ($("#sessionSearch")) $("#sessionSearch").value = "";
+  $("#sessionSearch").value = "";
+  $("#sessionSearchClear").classList.add("hidden");
   state.treeOffset = 0;
-  resetDataSelections();
-  syncFilterForm();
-  renderFilterChips();
   state.limitsAccount = null;
   state.limitsHistoryLimit = {};
-  state.viewVisited = { overview: false, daily: false, details: false, limits: false, [state.view]: true };
-  loadCurrentView();
+  state.viewVisited = { [state.view]: true };
+  filtersChanged();
 }
 
 function setupEvents() {
   $$('.provider-tab').forEach((button) => button.addEventListener("click", () => switchProvider(button.dataset.provider)));
   $("#providerSwitch").addEventListener("keydown", (event) => tablistKeydown(event, $$('.provider-tab'), (button) => switchProvider(button.dataset.provider)));
-  $$("[data-session-view]").forEach(button=>button.addEventListener("click",()=>{state.sessionView=button.dataset.sessionView;state.treeOffset=0;$$("[data-session-view]").forEach(b=>{const selected=b===button;b.classList.toggle("selected",selected);b.setAttribute("aria-pressed",String(selected));});loadSessions();}));
-  $("#treePrevious").addEventListener("click",()=>{state.treeOffset=Math.max(0,state.treeOffset-20);loadSessions();});
-  $("#treeNext").addEventListener("click",()=>{state.treeOffset+=20;loadSessions();});
+  $$("[data-session-view]").forEach((button) => button.addEventListener("click", () => {
+    state.sessionView = button.dataset.sessionView;
+    state.treeOffset = 0;
+    markChosen($$("[data-session-view]"), (item) => item === button, { aria: "aria-pressed", roving: false });
+    loadSessions();
+  }));
+  $("#treePrevious").addEventListener("click", () => {
+    state.treeOffset = Math.max(0, state.treeOffset - TREE_PAGE);
+    loadSessions();
+  });
+  $("#treeNext").addEventListener("click", () => {
+    state.treeOffset += TREE_PAGE;
+    loadSessions();
+  });
   setupPressFeedback();
   setupDialogBehavior();
+  setupLimits();
+  setupPricing();
   $$('.nav-tab').forEach((button) => button.addEventListener("click", () => switchView(button.dataset.view)));
   $(".primary-nav").addEventListener("keydown", (event) => tablistKeydown(event, $$('.nav-tab'), (button) => switchView(button.dataset.view)));
   $("#brandButton").addEventListener("click", () => switchView("overview"));
-  $$("[data-limits-days]").forEach((button) => button.addEventListener("click", () => {
-    const value = button.dataset.limitsDays;
-    if (value === "custom") return openLimitsRange();
-    $("#limitsRangeForm").hidden = true;
-    chooseLimitsRange(value);
-  }));
-  $("#limitsRangeNow").addEventListener("click", () => { $("#limitsRangeEnd").value = measuredMinute(new Date()); });
-  $("#limitsRangeForm").addEventListener("submit", (event) => {
-    event.preventDefault();
-    if (!$("#limitsRangeForm").reportValidity()) return;
-    const since = $("#limitsRangeStart").value;
-    const until = $("#limitsRangeEnd").value;
-    const error = since >= until ? t("range.orderError") : "";
-    $("#limitsRangeError").textContent = error;
-    $("#limitsRangeError").hidden = !error;
-    if (error) return $("#limitsRangeEnd").focus();
-    state.limitsCustom = { since, until };
-    chooseLimitsRange("custom");
-  });
-  $("#limitsAccount").addEventListener("change", (event) => {
-    const value = event.target.value;
-    state.limitsAccount = value.startsWith("a:") ? value.slice(2) : null;
-    state.limitsHistoryLimit = {};
-    renderLimits();
-  });
-  $("#limitsHistory").addEventListener("click", (event) => {
-    const button = event.target.closest("[data-limits-more]");
-    if (!button) return;
-    const kind = button.dataset.limitsMore;
-    state.limitsHistoryLimit[kind] = (state.limitsHistoryLimit[kind] || LIMITS_HISTORY_PAGE) + LIMITS_HISTORY_PAGE;
-    renderLimits();
-  });
-  $("#limitsStatus").addEventListener("click", (event) => {
-    const button = event.target.closest("[data-claude-limits]");
-    if (button && !button.disabled) setClaudeLimits(button.dataset.claudeLimits === "on", button);
-  });
   $$('[data-trend-view]').forEach((button) => button.addEventListener("click", () => switchTrendView(button.dataset.trendView)));
   $("#usageTrendPanel").querySelector('[role="tablist"]').addEventListener("keydown", (event) => tablistKeydown(event, $$('[data-trend-view]'), (button) => switchTrendView(button.dataset.trendView)));
   $("#previousHourDay").addEventListener("click", () => navigateHourlyDate(dateKey(addDays(state.hourlyDate, -1)), -1));
@@ -2899,10 +1635,7 @@ function setupEvents() {
     state.overviewRange = button.dataset.overviewRange;
     if (state.overviewRange === "custom") openCustomRange();
     delete state.filters.date;
-    resetDataSelections();
-    renderFilterChips();
-    syncFilterForm();
-    loadOverview();
+    filtersChanged();
   }));
   $("#customRangeForm").addEventListener("submit", queryCustomRange);
   $("#customRangeForm").addEventListener("input", () => {
@@ -2917,34 +1650,22 @@ function setupEvents() {
   $$('[data-detail-range]').forEach((button) => button.addEventListener("click", () => {
     state.detailRange = button.dataset.detailRange;
     delete state.filters.date;
-    resetDataSelections();
-    renderFilterChips();
-    syncFilterForm();
-    loadDetails();
+    filtersChanged();
   }));
   $("#detailDatePicker").addEventListener("change", (event) => {
     const value = event.target.value;
-    const parsed = dateFromKey(value);
-    if (value && (Number.isNaN(parsed.getTime()) || dateKey(parsed) !== value || value > todayKey())) {
+    if (value && (!isDateKey(value) || value > todayKey())) {
       syncRangeControls();
       return;
     }
     if (value) state.filters.date = value;
     else delete state.filters.date;
-    resetDataSelections();
-    renderFilterChips();
-    syncFilterForm();
-    loadDetails();
+    filtersChanged();
   });
   enableNativeDatePicker($("#detailDatePicker"));
   $$('[data-dimension]').forEach((button) => button.addEventListener("click", () => {
     state.detailDimension = button.dataset.dimension;
-    $$('[data-dimension]').forEach((item) => {
-      const selected = item === button;
-      item.classList.toggle("selected", selected);
-      item.setAttribute("aria-selected", String(selected));
-      item.tabIndex = selected ? 0 : -1;
-    });
+    markChosen($$("[data-dimension]"), (item) => item === button);
     loadBreakdown();
   }));
   $(".dimension-tabs").addEventListener("keydown", (event) => tablistKeydown(event, $$('[data-dimension]'), (button) => button.click()));
@@ -2971,7 +1692,10 @@ function setupEvents() {
   $("#resetFilters").addEventListener("click", () => {
     for (const meta of Object.values(FILTER_FIELDS)) $(meta.selector).value = "";
   });
-  $("#clearFilters").addEventListener("click", clearAllFilters);
+  $("#clearFilters").addEventListener("click", () => {
+    state.filters = {};
+    filtersChanged();
+  });
   $("#sessionSearch").addEventListener("input", () => {
     const value = $("#sessionSearch").value;
     $("#sessionSearchClear").classList.toggle("hidden", !value);
@@ -3002,22 +1726,6 @@ function setupEvents() {
   });
   $("#resetSettings").addEventListener("click", resetDisplayPreferences);
   $("#warningButton").addEventListener("click", () => { openDialog($("#warningsDialog")); loadWarnings(); });
-  $("#pricingButton").addEventListener("click", openPricingDialog);
-  $("#addOverride").addEventListener("click", () => {
-    const input = $("#newOverrideModel");
-    const model = input.value.trim().toLowerCase();
-    if (!model) { toast(t("pricing.modelRequired"), true); return; }
-    if (state.pricingProvider && state.pricingProvider !== "codex") appendLedgerOverrideCard({ model });
-    else appendOverrideCard(model);
-    input.value = "";
-  });
-  for (const tab of $$("[data-pricing-provider]")) {
-    tab.addEventListener("click", () => { if (tab.dataset.pricingProvider !== state.pricingProvider) loadPricing(tab.dataset.pricingProvider); });
-  }
-  $("#newOverrideModel").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") { event.preventDefault(); $("#addOverride").click(); }
-  });
-  $("#savePricing").addEventListener("click", savePricing);
   $("#exportButton").addEventListener("click", () => { setExportLinks(); openDialog($("#exportDialog")); });
   const runScan = async (rebuild = false) => {
     const button = $("#scanButton");
@@ -3027,11 +1735,7 @@ function setupEvents() {
     $(".scan-icon").classList.add("spin");
     try {
       const refreshFilterOptions = Boolean(state.filterOptions);
-      const result = await api("/api/v1/rescan", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ rebuild })
-      });
+      const result = await send("/api/v1/rescan", { rebuild });
       invalidateDataCache();
       state.filterOptions = null;
       toast(t("scan.complete", { inserted: i18n.formatNumber(result.events_inserted || 0), duplicates: i18n.formatNumber(result.duplicates || 0) }));
@@ -3114,25 +1818,17 @@ async function boot() {
   i18n.applyStatic();
   state.provider = initialProvider();
   renderProviderTabs();
-  if (window.TOKEN_USAGE_DEMO || window.TokenUsageDemo) $("#demoBanner").classList.remove("hidden");
   setupEvents();
   renderFilterChips();
   const requestedView = location.hash.slice(1);
   if (["daily", "details", "limits"].includes(requestedView)) {
-    const initial = state.view;
-    state.view = requestedView;
-    state.viewVisited[requestedView] = true;
-    $(`[data-view-panel="${initial}"]`).hidden = true;
+    $(`[data-view-panel="${state.view}"]`).hidden = true;
     $(`[data-view-panel="${requestedView}"]`).hidden = false;
-    $$('.nav-tab').forEach((tab) => {
-      const selected = tab.dataset.view === requestedView;
-      tab.classList.toggle("active", selected);
-      tab.setAttribute("aria-selected", String(selected));
-      tab.tabIndex = selected ? 0 : -1;
-    });
+    state.view = requestedView;
+    state.viewVisited = { [requestedView]: true };
+    markChosen($$(".nav-tab"), (tab) => tab.dataset.view === requestedView, { name: "active" });
   }
   document.documentElement.dataset.view = state.view;
-  renderProviderTabs();
   await loadStatus().catch((error) => toast(error.message, true));
   await loadCurrentView();
   startStatusPolling();

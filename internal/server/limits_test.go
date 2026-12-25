@@ -39,11 +39,11 @@ func TestLimitsAPIFoldsSharedQuotasAndTogglesClaude(t *testing.T) {
 		}
 	}
 	enabled := false
-	s := &Server{
+	s := testServer(t, &Server{
 		Limits:            &limits.Manager{Store: st},
 		ClaudeUsageAPI:    func() bool { return enabled },
 		SetClaudeUsageAPI: func(value bool) error { enabled = value; return nil },
-	}
+	})
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1:43189/api/v1/limits?provider=antigravity", nil))
 	var body limitsResponse
@@ -261,7 +261,7 @@ func TestLimitWindowsCarryTokensAndCost(t *testing.T) {
 		UsedPercent: 40, ResetsAt: now.Add(3 * time.Hour), ObservedAt: now}); err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{Store: data, Limits: &limits.Manager{Store: st}}
+	s := testServer(t, &Server{Store: data, Limits: &limits.Manager{Store: st}})
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1:43189/api/v1/limits?provider=codex", nil))
 	var body limitsResponse
@@ -289,7 +289,7 @@ func TestLimitSeriesCustomRange(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s := &Server{Limits: &limits.Manager{Store: st}}
+	s := testServer(t, &Server{Limits: &limits.Manager{Store: st}})
 	get := func(query string) (int, string) {
 		w := httptest.NewRecorder()
 		s.Handler().ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1:43189/api/v1/limits/series?"+query, nil))
@@ -405,7 +405,7 @@ func TestClaudeLimitWindowsCountOnlySubscriptionRequests(t *testing.T) {
 		UsedPercent: 10, ResetsAt: now.Add(3 * time.Hour), ObservedAt: now}); err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{Store: data, Limits: &limits.Manager{Store: st}, Ledgers: []*ledger.Provider{claude}}
+	s := testServer(t, &Server{Store: data, Limits: &limits.Manager{Store: st}, Ledgers: []*ledger.Provider{claude}})
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1:43189/api/v1/limits?provider=claude", nil))
 	var body limitsResponse
@@ -468,7 +468,7 @@ func TestClaudeCurrentLimitStartsAtAnEarlyReset(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s := &Server{Store: data, Limits: &limits.Manager{Store: st}, Ledgers: []*ledger.Provider{claude}}
+	s := testServer(t, &Server{Store: data, Limits: &limits.Manager{Store: st}, Ledgers: []*ledger.Provider{claude}})
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1:43189/api/v1/limits?provider=claude", nil))
 	var body limitsResponse
@@ -539,7 +539,7 @@ func TestAntigravityLimitWindowsSplitByAccount(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s := &Server{Store: data, Limits: &limits.Manager{Store: st}, Ledgers: []*ledger.Provider{antigravity}}
+	s := testServer(t, &Server{Store: data, Limits: &limits.Manager{Store: st}, Ledgers: []*ledger.Provider{antigravity}})
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1:43189/api/v1/limits?provider=antigravity", nil))
 	var body limitsResponse
@@ -613,7 +613,7 @@ func TestClaudeLimitWindowsSplitByAccount(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s := &Server{Store: data, Limits: &limits.Manager{Store: st}, Ledgers: []*ledger.Provider{claude}}
+	s := testServer(t, &Server{Store: data, Limits: &limits.Manager{Store: st}, Ledgers: []*ledger.Provider{claude}})
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1:43189/api/v1/limits?provider=claude", nil))
 	var body limitsResponse

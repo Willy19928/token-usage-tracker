@@ -66,7 +66,7 @@
     pending = true;
     render();
     try {
-      status = await api(`/api/v1/updates/${endpoint}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      status = await send(`/api/v1/updates/${endpoint}`, body);
       if (endpoint === "preferences" && Object.hasOwn(body, "download_dir")) { directoryDirty = false; toast(t("update.directorySaved")); }
     } catch (error) {
       if (status && endpoint === "preferences") status.auto_check = previousAutoCheck;

@@ -3,7 +3,7 @@ set -euo pipefail
 
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dist="$project_root/dist"
-version="${VERSION:-1.1.27}"
+version="${VERSION:-}" # internal/app/app.go names it unless given
 build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 commit="$(git -C "$project_root" rev-parse --short HEAD 2>/dev/null || printf source)"
 if git -C "$project_root" rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
@@ -11,6 +11,7 @@ if git -C "$project_root" rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
   commit="${commit}-dirty"
 fi
 go_bin="${GO:-go}"
+app="tokenusage/internal/app"
 mkdir -p "$dist"
 
 cd "$project_root"
@@ -24,7 +25,7 @@ for target in windows/amd64 windows/arm64 linux/amd64 linux/arm64 darwin/amd64 d
   output="$dist/token-usage-$os-$arch$suffix"
   CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" "$go_bin" build \
     -trimpath -buildvcs=false \
-    -ldflags "-s -w -X tokenusage/internal/app.Version=$version -X tokenusage/internal/app.Commit=$commit -X tokenusage/internal/app.BuildDate=$build_date" \
+    -ldflags "-s -w -X $app.Commit=$commit -X $app.BuildDate=$build_date${version:+ -X $app.Version=$version}" \
     -o "$output" ./cmd/token-usage
 done
 

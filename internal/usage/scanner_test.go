@@ -62,7 +62,7 @@ func TestScannerCumulativeDedupeModelSwitchResetAndPartialAppend(t *testing.T) {
 	if summary.Usage != (model.TokenUsage{Input: 170, CachedInput: 32, CacheWriteInput: 11, Output: 55, ReasoningOutput: 11, Total: 225}) {
 		t.Fatalf("unexpected usage: %+v", summary.Usage)
 	}
-	models, err := st.Breakdown(context.Background(), model.Filter{}, "model", 10)
+	models, err := st.Breakdown(context.Background(), model.Filter{}, "model")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,10 +87,7 @@ func TestScannerCumulativeDedupeModelSwitchResetAndPartialAppend(t *testing.T) {
 			t.Fatalf("exact new-turn reset was incorrectly reported: %+v", warnings)
 		}
 	}
-	events, err := st.Events(context.Background(), store.EventQuery{Limit: 20})
-	if err != nil {
-		t.Fatal(err)
-	}
+	events := listEvents(t, st)
 	foundExactReset := false
 	for _, event := range events {
 		if event.Usage.Total == 25 && event.Confidence == model.ConfidenceExact {
@@ -297,7 +294,7 @@ func TestScannerStateFallbackAndSchemaChange(t *testing.T) {
 	if summary.Usage.Total != 100 || summary.GrandTotal != 100 {
 		t.Fatalf("state tokens_used affected JSONL-only totals: %+v", summary)
 	}
-	sessions, err := st.Sessions(context.Background(), model.Filter{}, 10, 0)
+	sessions, err := st.Sessions(context.Background(), model.Filter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,7 +501,7 @@ func TestForkReplayPrefixIsSkippedAndFileOwnerNeverChanges(t *testing.T) {
 	if summary.Modes.Fast.Total != 170 || summary.Modes.Regular.Total != 40 || summary.Modes.Unknown.Total != 10 {
 		t.Fatalf("fork children inherited parent mode: %+v", summary.Modes)
 	}
-	sessions, err := st.Sessions(context.Background(), model.Filter{}, 10, 0)
+	sessions, err := st.Sessions(context.Background(), model.Filter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -690,7 +687,7 @@ func TestModernForkReplayBeforeChildTaskIsSkipped(t *testing.T) {
 	if summary.GrandTotal != 350 || second.EventsInserted != 2 {
 		t.Fatalf("modern child continuation was not isolated from replay: scan=%+v summary=%+v", second, summary)
 	}
-	sessions, err := st.Sessions(context.Background(), model.Filter{}, 10, 0)
+	sessions, err := st.Sessions(context.Background(), model.Filter{})
 	if err != nil {
 		t.Fatal(err)
 	}

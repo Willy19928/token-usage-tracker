@@ -82,7 +82,7 @@ func TestUnchangedRolloutBackfillsPlansAndProviderWithoutChangingUsage(t *testin
 		t.Fatalf("api total after the first scan = %d", got)
 	}
 	// Simulate a database filled by a version that kept neither.
-	db, err := sql.Open("sqlite", st.DBPath())
+	db, err := sql.Open("sqlite", dbPath(t, st))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestProviderLostByEarlierRebuildIsReadAgain(t *testing.T) {
 	if _, err := (&Scanner{Store: st}).Scan(ctx, []string{home}, false); err != nil {
 		t.Fatal(err)
 	}
-	path := st.DBPath()
+	path := dbPath(t, st)
 	st.Close()
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -207,7 +207,7 @@ func TestForkPlanBackfillSkipsReplayedParent(t *testing.T) {
 	if _, err := scan.Scan(ctx, []string{home}, false); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", st.DBPath())
+	db, err := sql.Open("sqlite", dbPath(t, st))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +247,7 @@ func TestPlanBackfillCorrectsReviewTurns(t *testing.T) {
 		t.Fatalf("api total = %d", got)
 	}
 	// Simulate a database filled by an earlier version, then a removed rollout.
-	db, err := sql.Open("sqlite", st.DBPath())
+	db, err := sql.Open("sqlite", dbPath(t, st))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +291,7 @@ func TestPlanBackfillMatchesLiveScan(t *testing.T) {
 	if _, err := scan.Scan(ctx, []string{home}, false); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", st.DBPath())
+	db, err := sql.Open("sqlite", dbPath(t, st))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,8 +320,9 @@ func TestPlanBackfillMatchesLiveScan(t *testing.T) {
 	if _, err := db.Exec(`DELETE FROM turn_plans; DELETE FROM plan_backfills; UPDATE meta SET value='2' WHERE key='plan_backfill_version'`); err != nil {
 		t.Fatal(err)
 	}
+	path := dbPath(t, st)
 	st.Close()
-	if st, err = store.Open(st.DBPath()); err != nil {
+	if st, err = store.Open(path); err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()

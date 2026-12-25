@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,12 +23,22 @@ func accountingFixture(t *testing.T) (*store.Store, string, string) {
 	if err := os.MkdirAll(filepath.Join(home, "sessions"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	st, err := store.Open(filepath.Join(root, "usage.sqlite"))
+	return openLedger(t, filepath.Join(root, "usage.sqlite")), home, filepath.Join(home, "sessions", "a.jsonl")
+}
+
+// ledgerFiles are the files of the ledgers openLedger opened.
+var ledgerFiles sync.Map
+
+// openLedger opens a ledger until the test ends; dbPath names its file.
+func openLedger(t *testing.T, path string) *store.Store {
+	t.Helper()
+	st, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	ledgerFiles.Store(st, path)
 	t.Cleanup(func() { st.Close() })
-	return st, home, filepath.Join(home, "sessions", "a.jsonl")
+	return st
 }
 
 func appendAccounting(t *testing.T, path, value string) {
@@ -42,6 +51,28 @@ func appendAccounting(t *testing.T, path, value string) {
 	if _, err := f.WriteString(value); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// dbPath is the file of a test's ledger.
+func dbPath(t *testing.T, st *store.Store) string {
+	t.Helper()
+	path, ok := ledgerFiles.Load(st)
+	if !ok {
+		t.Fatal("not a ledger of openLedger")
+	}
+	return path.(string)
+}
+
+// listEvents returns the ledger's events, newest first.
+func listEvents(t *testing.T, st *store.Store) (events []model.UsageEvent) {
+	t.Helper()
+	if err := st.WalkEvents(context.Background(), model.Filter{}, func(event model.UsageEvent) error {
+		events = append(events, event)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return events
 }
 
 func accountingTotal(t *testing.T, st *store.Store, want int64) {
@@ -154,7 +185,7 @@ func TestMissingFirstSnapshotDoesNotSilentlyAssumeAnotherTurnReset(t *testing.T)
 	if err != nil || len(warnings) != 1 || warnings[0].Kind != "cumulative_boundary_unverified" {
 		t.Fatalf("uncertain boundary was silently treated as exact: %v, %v", warnings, err)
 	}
-	rows, err := st.Sessions(ctx, model.Filter{}, 100, 0)
+	rows, err := st.Sessions(ctx, model.Filter{})
 	if err != nil || len(rows) != 1 || rows[0].Confidence != model.ConfidenceGapFallback {
 		t.Fatalf("uncertain usage confidence: %v, %v", rows, err)
 	}
@@ -230,7 +261,7 @@ func TestIngestFailureRollsBackEventModesAndCursor(t *testing.T) {
 				t.Fatal(err)
 			}
 			before, _, _ := st.GetCursor(ctx, path)
-			db, err := sql.Open("sqlite", st.DBPath())
+			db, err := sql.Open("sqlite", dbPath(t, st))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -274,7 +305,7 @@ func TestFailingFileDoesNotBlockLaterFilesOrHomes(t *testing.T) {
 		t.Fatal(err)
 	}
 	appendAccounting(t, filepath.Join(other, "sessions", "c.jsonl"), `{"type":"session_meta","payload":{"id":"later-home"}}`+"\n"+accountingToken(3, 3))
-	db, err := sql.Open("sqlite", st.DBPath())
+	db, err := sql.Open("sqlite", dbPath(t, st))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,7 +366,7 @@ func TestTurnCounterReplayAndConcurrentWriters(t *testing.T) {
 	// A copied physical rollout starts from its own replay position and adds only
 	// the previously unseen tail, even after the turn counter scope is known.
 	appendAccounting(t, filepath.Join(filepath.Dir(path), "b.jsonl"), content+accountingToken(250, 50))
-	other, err := store.Open(st.DBPath())
+	other, err := store.Open(dbPath(t, st))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,23 +417,6 @@ func TestTurnClassificationAfterPartialPhysicalRestore(t *testing.T) {
 	}
 }
 
-func TestPreUpgradeReplayPreservesLedgerUntilExplicitRebuild(t *testing.T) {
-	st, home, path := accountingFixture(t)
-	ctx := context.Background()
-	if err := st.PutSessionProgress(ctx, "scope-test", 0, model.TokenUsage{Input: 100, Total: 100}, store.AccountingState{LegacyHistory: true}); err != nil {
-		t.Fatal(err)
-	}
-	appendAccounting(t, path, accountingMeta+accountingTurn("one")+accountingToken(100, 100))
-	_, err := (&Scanner{Store: st}).Scan(ctx, []string{home}, false)
-	var rebuild *RebuildRequiredError
-	if !errors.As(err, &rebuild) {
-		t.Fatalf("unverified legacy replay did not stop: %v", err)
-	}
-	if _, ok, _ := st.GetCursor(ctx, path); ok {
-		t.Fatal("ambiguous replay cursor committed")
-	}
-}
-
 func TestTurnResumeWithoutCopiedSnapshotsUsesSharedTurnProgress(t *testing.T) {
 	st, home, path := accountingFixture(t)
 	ctx := context.Background()
@@ -436,7 +450,7 @@ func TestUnchangedRolloutBackfillsRelationshipsWithoutChangingUsage(t *testing.T
 		t.Fatal(err)
 	}
 	// Simulate the relationship columns added to an already ingested database.
-	db, err := sql.Open("sqlite", st.DBPath())
+	db, err := sql.Open("sqlite", dbPath(t, st))
 	if err != nil {
 		t.Fatal(err)
 	}

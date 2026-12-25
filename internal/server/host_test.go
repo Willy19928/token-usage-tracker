@@ -18,7 +18,7 @@ func TestRequestsForAnotherHostAreRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer data.Close()
-	srv := &Server{Store: data, Scanner: &usage.Scanner{Store: data}, Homes: func() ([]string, error) { return nil, nil }}
+	srv := testServer(t, &Server{Store: data, Scanner: &usage.Scanner{Store: data}, Homes: func() ([]string, error) { return nil, nil }})
 	handler := srv.Handler()
 	for _, target := range []string{"/", "/healthz", "/api/v1/status", "/api/v1/export?format=json", "/api/v1/limits"} {
 		for _, host := range []string{"rebind.example.test:43189", "rebind.example.test", "127.0.0.1.example.test:43189", "localhost.example.test", "0.0.0.0:43189", "[::ffff:7f00:1]:43189", ""} {

@@ -50,8 +50,9 @@ func isCompressedRollout(info os.FileInfo) bool {
 	return ok
 }
 
-// statRollout stats a logical rollout path, falling back to its compressed copy.
-func statRollout(path string) (os.FileInfo, error) {
+// StatRollout stats a logical rollout path, falling back to its compressed copy,
+// which reports its decompressed size.
+func StatRollout(path string) (os.FileInfo, error) {
 	info, err := os.Stat(path)
 	if err == nil || !errors.Is(err, os.ErrNotExist) {
 		return info, err

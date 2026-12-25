@@ -72,10 +72,7 @@ func TestUnchangedHistoricalJSONLBackfillsOnlyModeMetadata(t *testing.T) {
 	if _, err := s.Scan(ctx, []string{home}, false); err != nil {
 		t.Fatal(err)
 	}
-	before, err := st.Events(ctx, store.EventQuery{Limit: 100})
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := listEvents(t, st)
 	// Simulate an older scanner's complete token ledger and absent mode metadata.
 	db, err := sql.Open("sqlite", filepath.Join(data, "usage.sqlite"))
 	if err != nil {
@@ -93,11 +90,11 @@ func TestUnchangedHistoricalJSONLBackfillsOnlyModeMetadata(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	after, err := st.Events(ctx, store.EventQuery{Limit: 100})
-	if err != nil || !reflect.DeepEqual(before, after) || len(after) != 1 || after[0].ServiceMode.ServiceMode != model.ModeFast {
-		t.Fatalf("metadata-only pass changed history: before=%+v after=%+v err=%v", before, after, err)
+	after := listEvents(t, st)
+	if !reflect.DeepEqual(before, after) || len(after) != 1 || after[0].ServiceMode.ServiceMode != model.ModeFast {
+		t.Fatalf("metadata-only pass changed history: before=%+v after=%+v", before, after)
 	}
-	if !st.ModeFileChecked(ctx, path) {
+	if !modesBackfilled(t, st, path) {
 		t.Fatal("completed mode backfill not checkpointed")
 	}
 }
@@ -209,4 +206,13 @@ func TestScannerJSONLModeSwitchAndMissingDoNotInherit(t *testing.T) {
 	if x.Usage.Total != 170 || x.Modes.Fast.Total != 100 || x.Modes.Regular.Total != 70 || x.Modes.Unknown.Total != 20 {
 		t.Fatalf("%+v", x)
 	}
+}
+
+func modesBackfilled(t *testing.T, st *store.Store, path string) bool {
+	t.Helper()
+	done, err := st.Backfilled(context.Background(), store.BackfillModes, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return done
 }

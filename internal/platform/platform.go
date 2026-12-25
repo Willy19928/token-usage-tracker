@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"tokenusage/internal/fspath"
+	"tokenusage/internal/statedir"
 )
 
 type ServiceResult struct {
@@ -39,26 +39,22 @@ func serviceEnvironment() []string {
 // WritePID records this process as the service of stateDir. The function it
 // returns withdraws that, unless a later service has taken its place.
 func WritePID(stateDir string) (func(), error) {
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		return nil, err
-	}
-	path := filepath.Join(stateDir, "token-usage.pid")
+	path := pidPath(stateDir)
 	if err := os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
 		return nil, err
 	}
 	return func() {
-		if pid, err := readPIDFile(path); err == nil && pid == os.Getpid() {
+		if pid, err := ReadPID(stateDir); err == nil && pid == os.Getpid() {
 			_ = os.Remove(path)
 		}
 	}, nil
 }
 
-func ReadPID(stateDir string) (int, error) {
-	return readPIDFile(filepath.Join(stateDir, "token-usage.pid"))
-}
+func pidPath(stateDir string) string { return filepath.Join(stateDir, "token-usage.pid") }
 
-func readPIDFile(path string) (int, error) {
-	data, err := os.ReadFile(path)
+// ReadPID returns the process WritePID last recorded for stateDir.
+func ReadPID(stateDir string) (int, error) {
+	data, err := os.ReadFile(pidPath(stateDir))
 	if err != nil {
 		return 0, err
 	}
@@ -69,25 +65,20 @@ func readPIDFile(path string) (int, error) {
 	return pid, nil
 }
 
-func ValidatePurgeStateDir(stateDir string) error {
-	absolute, err := filepath.Abs(stateDir)
-	if err != nil {
-		return err
+// checkRemoval refuses to remove a program that is not this one, or a whole
+// service folder that is not marked as one.
+func checkRemoval(executable, stateDir string, purge bool) error {
+	if name := filepath.Base(executable); !strings.EqualFold(strings.TrimSuffix(name, filepath.Ext(name)), "token-usage") {
+		return fmt.Errorf("拒絕清理非 token-usage 執行檔")
 	}
-	clean := filepath.Clean(absolute)
-	root := filepath.VolumeName(clean) + string(os.PathSeparator)
-	if fspath.Same(clean, root) {
-		return fmt.Errorf("拒絕 purge：服務資料夾不能是檔案系統根目錄")
+	if !purge {
+		return nil
 	}
-	if home, homeErr := os.UserHomeDir(); homeErr == nil && fspath.Same(clean, home) {
-		return fmt.Errorf("拒絕 purge：服務資料夾不能是使用者主目錄")
+	if err := statedir.Check(stateDir); err != nil {
+		return fmt.Errorf("拒絕 purge：%w", err)
 	}
-	data, err := os.ReadFile(filepath.Join(absolute, ".token-usage-state"))
-	if err != nil {
-		return fmt.Errorf("拒絕 purge：%s 缺少 token-usage 狀態標記", absolute)
-	}
-	if strings.TrimSpace(string(data)) != "token-usage-state-v1" {
-		return fmt.Errorf("拒絕 purge：%s 狀態標記無效", absolute)
+	if !statedir.Marked(stateDir) {
+		return fmt.Errorf("拒絕 purge：%s 沒有 token-usage 的狀態標記", stateDir)
 	}
 	return nil
 }

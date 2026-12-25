@@ -8,116 +8,52 @@ import (
 	"tokenusage/internal/model"
 )
 
-func TestEvaluateGPT6AstraEventUsesPublishedRates(t *testing.T) {
-	event := model.UsageEvent{
-		Model: "gpt-6-astra", Confidence: model.ConfidenceExact,
-		Usage: model.TokenUsage{Input: 1000, CachedInput: 200, CacheWriteInput: 100, Output: 100, Total: 1100},
-	}
-	evaluated, err := evaluateEvent(event, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	aggregate := aggregate{}
-	if err := aggregate.add(evaluated); err != nil {
-		t.Fatal(err)
-	}
-	estimate := aggregate.estimate()
-	if estimate.USD != "0.013450000" || estimate.RegularInputUSD != "0.007000000" || estimate.CachedInputUSD != "0.000200000" || estimate.CacheWriteInputUSD != "0.001250000" || estimate.OutputUSD != "0.005000000" {
-		t.Fatalf("unexpected GPT-6 Astra estimate: %#v", estimate)
-	}
-	if estimate.PricedTokens != 1100 || estimate.UnpricedTokens != 0 || estimate.CoverageRatio != 1 {
-		t.Fatalf("unexpected GPT-6 Astra coverage: %#v", estimate)
-	}
-}
-
-func TestEvaluateEventSeparatesOverlappingTokenCategories(t *testing.T) {
-	event := model.UsageEvent{
-		Model: "gpt-5.6-sol", Confidence: model.ConfidenceExact,
-		Usage: model.TokenUsage{Input: 1000, CachedInput: 200, CacheWriteInput: 100, Output: 100, ReasoningOutput: 50, Total: 1100},
-	}
-	evaluated, err := evaluateEvent(event, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	aggregate := aggregate{}
-	if err := aggregate.add(evaluated); err != nil {
-		t.Fatal(err)
-	}
-	estimate := aggregate.estimate()
-	if estimate.USD != "0.007225000" {
-		t.Fatalf("unexpected estimate %s", estimate.USD)
-	}
-	if estimate.PricedTokens != 1100 || estimate.UnpricedTokens != 0 || estimate.CoverageRatio != 1 {
-		t.Fatalf("unexpected coverage: %#v", estimate)
-	}
-	if estimate.RegularInputUSD != "0.003500000" || estimate.CachedInputUSD != "0.000100000" || estimate.CacheWriteInputUSD != "0.000625000" || estimate.OutputUSD != "0.003000000" {
-		t.Fatalf("unexpected category estimates: %#v", estimate)
-	}
-}
-
-func TestGPT6SolAndLunaCategoryEstimates(t *testing.T) {
+// Each category is priced at its own rate, the cached and written parts of the
+// input not at the input's too, and in Fast mode at the model's multiple.
+func TestEvaluatePricesCategoriesOnce(t *testing.T) {
 	for _, tt := range []struct {
-		name, regular, cached, write, output, standard, fast string
+		name           string
+		standard, fast int64
 	}{
-		{"gpt-6-sol", "0.001400000", "0.000040000", "0.000250000", "0.001000000", "0.002690000", "0.006725000"},
-		{"gpt-6.1-sol", "0.001400000", "0.000020000", "0.000250000", "0.001000000", "0.002670000", "0.006675000"},
-		{"gpt-6-luna", "0.000070000", "0.000002000", "0.000012500", "0.000050000", "0.000134500", "0.000336250"},
+		{"gpt-6-astra", 13450000, 33625000},
+		{"gpt-5.6-sol", 7225000, 18062500},
+		{"gpt-6-sol", 2690000, 6725000},
+		{"gpt-6.1-sol", 2670000, 6675000},
+		{"gpt-6-luna", 134500, 336250},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			for _, basis := range []string{Basis, FastWeightedBasis} {
-				b, err := NewBuilderForBasis(nil, basis, time.Local)
-				if err != nil {
-					t.Fatal(err)
-				}
-				event := model.UsageEvent{
-					Model: tt.name, Confidence: model.ConfidenceExact,
-					ServiceMode: model.ModeFromTier("fast", "jsonl_turn_context"),
-					Usage:       model.TokenUsage{Input: 1000, CachedInput: 200, CacheWriteInput: 100, Output: 100, ReasoningOutput: 50, Total: 1100},
-				}
-				if err := b.Add(event); err != nil {
-					t.Fatal(err)
-				}
-				report := b.Report()
-				got := report.Summary
-				want := tt.standard
-				if basis == FastWeightedBasis {
-					want = tt.fast
-				} else if got.RegularInputUSD != tt.regular || got.CachedInputUSD != tt.cached || got.CacheWriteInputUSD != tt.write || got.OutputUSD != tt.output {
-					t.Fatalf("categories overlap: %+v", got)
-				}
-				if got.USD != want || got.StandardBaseUSD != tt.standard || got.PricedTokens != 1100 || got.UnpricedTokens != 0 || got.CoverageRatio != 1 || len(got.Reasons) != 0 {
-					t.Fatalf("%s: %+v", basis, got)
-				}
-				if !report.Modes.Fast.Equal(event.Usage) {
-					t.Fatalf("Fast weighting changed raw tokens: %+v", report.Modes)
-				}
+		for tier, want := range map[string]int64{"default": tt.standard, "fast": tt.fast} {
+			event := model.UsageEvent{Model: tt.name, ServiceMode: model.ModeFromTier(tier, "jsonl_turn_context"),
+				Usage: model.TokenUsage{Input: 1000, CachedInput: 200, CacheWriteInput: 100, Output: 100, ReasoningOutput: 50, Total: 1100}}
+			got, err := evaluate(event, nil)
+			if err != nil || got.nano != want || got.priced != 1100 || got.unpriced != 0 || len(got.reasons) != 0 || got.usage != event.Usage {
+				t.Errorf("%s %s: %+v, %v; want %d", tt.name, tier, got, err, want)
 			}
-		})
+		}
 	}
 }
 
-func TestEvaluateEventAlwaysUsesStandardShortContextRates(t *testing.T) {
-	event := model.UsageEvent{
-		Model: "gpt-5.6-sol", Confidence: model.ConfidenceGapFallback,
-		Usage: model.TokenUsage{Input: 300000, Output: 1000, Total: 301000},
-	}
-	evaluated, err := evaluateEvent(event, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	aggregate := aggregate{}
-	if err := aggregate.add(evaluated); err != nil {
-		t.Fatal(err)
-	}
-	if got := aggregate.estimate().USD; got != "1.530000000" {
-		t.Fatalf("unexpected short-context estimate %s", got)
-	}
-	if evaluated.pricedTokens != 301000 || evaluated.unpricedTokens != 0 || len(evaluated.reasons) != 0 {
-		t.Fatalf("unexpected short-context handling: %#v", evaluated)
+func TestEvaluateAlwaysUsesStandardShortContextRates(t *testing.T) {
+	got, err := evaluate(model.UsageEvent{Model: "gpt-5.6-sol", Usage: model.TokenUsage{Input: 300000, Output: 1000, Total: 301000}}, nil)
+	if err != nil || got.nano != 1530000000 || got.priced != 301000 || got.unpriced != 0 || len(got.reasons) != 0 {
+		t.Fatalf("%+v, %v", got, err)
 	}
 }
 
-func TestEvaluateEventReportsSpecificUnpricedReasons(t *testing.T) {
+func TestMultipleRoundsHalfUp(t *testing.T) {
+	for _, tt := range []struct{ base, want int64 }{{0, 0}, {1, 3}, {2, 5}, {3, 8}, {1000001, 2500003}} {
+		if got, err := (multiple{5, 2}).of(tt.base); err != nil || got != tt.want {
+			t.Errorf("%d: %d, %v; want %d", tt.base, got, err, tt.want)
+		}
+	}
+}
+
+func TestEvaluateRejectsCostOverflow(t *testing.T) {
+	if _, err := evaluate(model.UsageEvent{Model: "gpt-5.6-sol", Usage: model.TokenUsage{Input: 1 << 62, Total: 1 << 62}}, nil); err == nil {
+		t.Fatal("expected overflow error")
+	}
+}
+
+func TestEvaluateReportsSpecificUnpricedReasons(t *testing.T) {
 	tests := []struct {
 		name   string
 		event  model.UsageEvent
@@ -132,7 +68,7 @@ func TestEvaluateEventReportsSpecificUnpricedReasons(t *testing.T) {
 		},
 		{
 			name:   "total only fallback",
-			event:  model.UsageEvent{Model: "gpt-5.6-sol", Confidence: model.ConfidenceAggregateOnly, Usage: model.TokenUsage{Total: 100}},
+			event:  model.UsageEvent{Model: "gpt-5.6-sol", Usage: model.TokenUsage{Total: 100}},
 			reason: "missing_token_categories", missed: 100,
 		},
 		{
@@ -148,11 +84,11 @@ func TestEvaluateEventReportsSpecificUnpricedReasons(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			evaluated, err := evaluateEvent(test.event, nil)
+			evaluated, err := evaluate(test.event, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if evaluated.pricedTokens != test.priced || evaluated.unpricedTokens != test.missed || len(evaluated.reasons) != 1 || evaluated.reasons[0].Kind != test.reason {
+			if evaluated.priced != test.priced || evaluated.unpriced != test.missed || len(evaluated.reasons) != 1 || evaluated.reasons[0].Kind != test.reason {
 				t.Fatalf("unexpected result: %#v", evaluated)
 			}
 		})
@@ -164,10 +100,7 @@ func TestBuilderBucketsByLocalNaturalDayAndSortsModels(t *testing.T) {
 	time.Local = time.FixedZone("test", 8*60*60)
 	t.Cleanup(func() { time.Local = previousLocal })
 
-	builder, err := NewBuilder(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	builder := NewBuilder(nil, time.Local)
 	events := []model.UsageEvent{
 		{Timestamp: time.Date(2026, 7, 30, 16, 30, 0, 0, time.UTC), Model: "gpt-5.6-luna", Confidence: model.ConfidenceExact, Usage: model.TokenUsage{Input: 100, Output: 20, Total: 120}},
 		{Timestamp: time.Date(2026, 7, 31, 16, 30, 0, 0, time.UTC), Model: "gpt-5.6-sol", Confidence: model.ConfidenceExact, Usage: model.TokenUsage{Input: 200, Output: 20, Total: 220}},
@@ -186,17 +119,8 @@ func TestBuilderBucketsByLocalNaturalDayAndSortsModels(t *testing.T) {
 	}
 }
 
-func TestTokenCostRejectsOverflow(t *testing.T) {
-	if _, err := tokenCost(1<<62, 5000, 1, 1); err == nil {
-		t.Fatal("expected overflow error")
-	}
-}
-
 func TestLargeFixedPointAccumulationRemainsExact(t *testing.T) {
-	builder, err := NewBuilder(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	builder := NewBuilder(nil, time.Local)
 	for index := 0; index < 1000; index++ {
 		if err := builder.Add(model.UsageEvent{
 			Model: "gpt-5.4-mini", Confidence: model.ConfidenceExact,
@@ -212,7 +136,7 @@ func TestLargeFixedPointAccumulationRemainsExact(t *testing.T) {
 }
 
 func TestTokenCategorySumOverflowIsRejected(t *testing.T) {
-	_, err := evaluateEvent(model.UsageEvent{
+	_, err := evaluate(model.UsageEvent{
 		Model: "gpt-5.6-sol", Confidence: model.ConfidenceExact,
 		Usage: model.TokenUsage{Input: math.MaxInt64, Output: 1},
 	}, nil)
@@ -251,10 +175,7 @@ func TestFillDailyIncludesZeroDaysAndHonorsExclusiveUntil(t *testing.T) {
 // Every daily point starts at its local midnight, with usage or without.
 func TestDailyPointsStartAtLocalMidnight(t *testing.T) {
 	loc := time.FixedZone("test", 8*60*60)
-	b, err := NewBuilderForBasis(nil, Basis, loc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	b := NewBuilder(nil, loc)
 	if err := b.Add(model.UsageEvent{Timestamp: time.Date(2026, 7, 30, 1, 0, 0, 0, time.UTC), Model: "gpt-5.4",
 		Confidence: model.ConfidenceExact, Usage: model.TokenUsage{Input: 10, Total: 10}}); err != nil {
 		t.Fatal(err)
@@ -271,5 +192,130 @@ func TestDailyPointsStartAtLocalMidnight(t *testing.T) {
 		if !point.Time.Equal(day) || point.Time.Location() != time.UTC {
 			t.Errorf("%s starts at %v", point.Date, point.Time)
 		}
+	}
+}
+
+func TestFastWeightedPricing(t *testing.T) {
+	for _, tt := range []struct{ name, want string }{
+		{"gpt-6-astra", "150.000000000"}, {"gpt-5.6-sol", "87.500000000"},
+		{"gpt-6-sol", "30.000000000"}, {"gpt-6-luna", "1.500000000"},
+		{"gpt-6.1-sol", "30.000000000"}, {"gpt-6.1-sol-2026-09-29", "30.000000000"},
+		{"gpt-6.3-astra", "96.000000000"}, {"gpt-6.3-astra-2026-12-11", "96.000000000"}, {"gpt-6.1-terra", "15.000000000"},
+		{"gpt-6.2-astra", "96.000000000"}, {"gpt-6.2-sol", "24.000000000"}, {"gpt-6.2-sol-2026-11-12", "24.000000000"},
+		{"gpt-6-sol-2026-09-22", "30.000000000"}, {"gpt-6-luna-2026-09-22", "1.500000000"},
+		{"gpt-5.6-terra", "35.000000000"}, {"gpt-5.6-luna", "3.500000000"},
+		{"gpt-5.5", "87.500000000"}, {"gpt-5.6", "87.500000000"},
+		{"gpt-5.5-2026-09-01", "87.500000000"}, {"gpt-5.4", "35.000000000"}, {"gpt-5.4-mini", "0.000000000"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := NewBuilder(nil, time.Local)
+			e := model.UsageEvent{Model: tt.name, ServiceMode: model.ModeFromTier("priority", "jsonl_turn_context"), Usage: model.TokenUsage{Input: 1000000, Output: 1000000, Total: 2000000}}
+			if err := b.Add(e); err != nil {
+				t.Fatal(err)
+			}
+			r := b.Report()
+			if r.Summary.USD != tt.want {
+				t.Fatalf("%+v", r.Summary)
+			}
+			if tt.name == "gpt-5.4-mini" && r.Summary.UnpricedTokens != 2000000 {
+				t.Fatal("missing multiplier treated as free")
+			}
+		})
+	}
+	b := NewBuilder(nil, time.Local)
+	base := NewBuilder(nil, time.Local)
+	e := model.UsageEvent{Model: "gpt-6-astra", Usage: model.TokenUsage{Input: 1000000, CachedInput: 100000, CacheWriteInput: 100000, Output: 100000, Total: 1100000}}
+	base.Add(e)
+	b.Add(e)
+	e.ServiceMode = model.ModeFromTier("priority", "diagnostic_turn_input")
+	b.Add(e)
+	r := b.Report()
+	if r.Modes.Regular.Total != 1100000 || r.Modes.Fast.Total != 1100000 || r.Modes.Unknown.Total != 1100000 {
+		t.Fatal(r.Modes)
+	}
+	if r.Summary.RegularModeUSD != base.Report().Summary.USD || r.Summary.FastModeUSD != "35.875000000" || r.Summary.USD != "50.225000000" {
+		t.Fatalf("%+v", r.Summary)
+	}
+}
+
+func TestFastAliasOverridesAndOverflow(t *testing.T) {
+	b := NewBuilder(map[string]Override{"custom": {AliasOf: "gpt-6-astra"}}, time.Local)
+	e := model.UsageEvent{Model: "custom", ServiceMode: model.ModeFromTier("fast", "test"), Usage: model.TokenUsage{Input: 1000000, Total: 1000000}}
+	if err := b.Add(e); err != nil {
+		t.Fatal(err)
+	}
+	if b.Report().Summary.USD != "25.000000000" {
+		t.Fatal(b.Report())
+	}
+	e.Usage = model.TokenUsage{Input: math.MaxInt64 / 20000, Total: math.MaxInt64 / 20000}
+	if err := b.Add(e); err == nil {
+		t.Fatal("expected weighted overflow")
+	}
+	custom := NewBuilder(map[string]Override{"custom": {InputUSDPerMillion: "1", CachedInputUSDPerMillion: "0.1", CacheWriteInputUSDPerMillion: "1.25", OutputUSDPerMillion: "6"}}, time.Local)
+	e.Usage = model.TokenUsage{Input: 1000000, Total: 1000000}
+	if err := custom.Add(e); err != nil {
+		t.Fatal(err)
+	}
+	r := custom.Report().Summary
+	if r.USD != "0.000000000" || r.UnpricedTokens != 1000000 || len(r.Reasons) != 1 || r.Reasons[0].Kind != "fast_multiplier_missing" {
+		t.Fatalf("custom price invented a Fast multiplier: %+v", r)
+	}
+	// A custom price for a name that auto-matches a built-in model is still
+	// the user's own price, not that model's.
+	relay := NewBuilder(map[string]Override{"relay/gpt-5.5": {InputUSDPerMillion: "1", CachedInputUSDPerMillion: "0.1", CacheWriteInputUSDPerMillion: "1.25", OutputUSDPerMillion: "6"}}, time.Local)
+	e.Model = "relay/gpt-5.5"
+	if err := relay.Add(e); err != nil {
+		t.Fatal(err)
+	}
+	if r := relay.Report().Summary; r.USD != "0.000000000" || r.UnpricedTokens != 1000000 {
+		t.Fatalf("custom relay price took the built-in Fast multiplier: %+v", r)
+	}
+}
+
+func TestAutoReviewDefaultZeroPreservesUsage(t *testing.T) {
+	for _, tier := range []string{"default", "fast"} {
+		for _, usage := range []model.TokenUsage{
+			{Input: 1000, CachedInput: 200, CacheWriteInput: 100, Output: 100, ReasoningOutput: 50, Total: 1100},
+			{Total: 1100},
+		} {
+			b := NewBuilder(nil, time.Local)
+			e := model.UsageEvent{Model: " CODEX-AUTO-REVIEW ", Usage: usage, ServiceMode: model.ModeFromTier(tier, "test")}
+			if err := b.Add(e); err != nil {
+				t.Fatal(err)
+			}
+			r := b.Report()
+			if r.Summary.USD != "0.000000000" || r.Summary.PricedTokens != 1100 || r.Summary.UnpricedTokens != 0 || r.Summary.CoverageRatio != 1 || len(r.Summary.Reasons) != 0 {
+				t.Fatalf("%s: %+v", tier, r.Summary)
+			}
+			if len(r.Models) != 1 || !r.Models[0].Usage.Equal(usage) {
+				t.Fatalf("usage changed: %+v", r.Models)
+			}
+		}
+	}
+}
+
+func TestAutoReviewExplicitOverrideStillWins(t *testing.T) {
+	for _, override := range []Override{
+		{AliasOf: "gpt-6.1-sol"},
+		{InputUSDPerMillion: "2", CachedInputUSDPerMillion: "0.1", CacheWriteInputUSDPerMillion: "2.5", OutputUSDPerMillion: "10"},
+	} {
+		b := NewBuilder(map[string]Override{"codex-auto-review": override}, time.Local)
+		if err := b.Add(model.UsageEvent{Model: "codex-auto-review", Usage: model.TokenUsage{Input: 1000000, Total: 1000000}}); err != nil {
+			t.Fatal(err)
+		}
+		if got := b.Report().Summary; got.USD != "2.000000000" || got.UnpricedTokens != 0 {
+			t.Fatalf("override lost: %+v", got)
+		}
+	}
+}
+
+func TestAutoReviewDoesNotHideInvalidUsageOrMakeMainModelFree(t *testing.T) {
+	bad, err := evaluate(model.UsageEvent{Model: "codex-auto-review", Usage: model.TokenUsage{Input: 10, CachedInput: 11, Total: 10}}, nil)
+	if err != nil || bad.unpriced != 10 || len(bad.reasons) != 1 || bad.reasons[0].Kind != "invalid_token_categories" {
+		t.Fatalf("invalid usage hidden: %+v %v", bad, err)
+	}
+	main, err := evaluate(model.UsageEvent{Model: "gpt-6.1-sol", AgentType: "guardian", Usage: model.TokenUsage{Input: 1000000, Total: 1000000}}, nil)
+	if err != nil || main.nano != 2000000000 {
+		t.Fatalf("main model incorrectly free: %+v %v", main, err)
 	}
 }

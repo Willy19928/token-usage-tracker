@@ -44,7 +44,7 @@ type Manager struct {
 	mu       sync.Mutex
 	statuses map[string]Status
 	running  map[string]*sync.Mutex
-	wake     chan string
+	wakes    map[string]chan struct{}
 }
 
 func (m *Manager) init() {
@@ -53,7 +53,7 @@ func (m *Manager) init() {
 	if m.statuses == nil {
 		m.statuses = map[string]Status{}
 		m.running = map[string]*sync.Mutex{Codex: {}, Claude: {}, Antigravity: {}}
-		m.wake = make(chan string, 4)
+		m.wakes = map[string]chan struct{}{Codex: make(chan struct{}, 1), Claude: make(chan struct{}, 1), Antigravity: make(chan struct{}, 1)}
 	}
 }
 
@@ -61,19 +61,12 @@ func (m *Manager) init() {
 const claudeInterval = 5 * time.Minute
 
 // Run collects until ctx ends: Codex every minute, Antigravity every two
-// minutes and Claude every five minutes.
+// minutes and Claude every five minutes, and each at once when it is woken.
 func (m *Manager) Run(ctx context.Context) {
 	m.init()
-	schedules := map[string]time.Duration{Codex: time.Minute, Antigravity: 2 * time.Minute, Claude: claudeInterval}
 	var wg sync.WaitGroup
-	wakes := map[string]chan struct{}{}
-	for provider := range schedules {
-		wakes[provider] = make(chan struct{}, 1)
-	}
-	for provider, interval := range schedules {
-		wg.Add(1)
-		go func(provider string, interval time.Duration, wake <-chan struct{}) {
-			defer wg.Done()
+	for provider, interval := range map[string]time.Duration{Codex: time.Minute, Antigravity: 2 * time.Minute, Claude: claudeInterval} {
+		wg.Go(func() {
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			for {
@@ -82,32 +75,15 @@ func (m *Manager) Run(ctx context.Context) {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-				case <-wake:
+				case <-m.wakes[provider]:
 				}
 			}
-		}(provider, interval, wakes[provider])
+		})
 	}
 	if m.Codex != nil && m.Codex.Homes != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			m.watchCodexAuth(ctx)
-		}()
+		wg.Go(func() { m.watchCodexAuth(ctx) })
 	}
-	for {
-		select {
-		case <-ctx.Done():
-			wg.Wait()
-			return
-		case provider := <-m.wake:
-			if ch, ok := wakes[provider]; ok {
-				select {
-				case ch <- struct{}{}:
-				default:
-				}
-			}
-		}
-	}
+	wg.Wait()
 }
 
 // codexAuthCheck is how often auth.json is checked for a switch of account,
@@ -151,7 +127,7 @@ func (m *Manager) watchCodexAuth(ctx context.Context) {
 func (m *Manager) Wake(provider string) {
 	m.init()
 	select {
-	case m.wake <- provider:
+	case m.wakes[provider] <- struct{}{}:
 	default:
 	}
 }

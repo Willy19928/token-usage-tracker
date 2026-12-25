@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -11,10 +12,6 @@ const (
 
 	ConfidenceExact       = "exact"
 	ConfidenceGapFallback = "gap_fallback"
-	// ConfidenceAggregateOnly remains a public export/filter value for
-	// compatibility with pre-1.0 databases. JSONL-only accounting does not
-	// create new aggregate-only events.
-	ConfidenceAggregateOnly = "aggregate_only"
 )
 
 // TokenUsage keeps overlapping token categories separate. CachedInput is a
@@ -74,6 +71,15 @@ func (u TokenUsage) NonNegative() bool {
 
 func (u TokenUsage) IsZero() bool {
 	return u == TokenUsage{}
+}
+
+// Consistent reports whether the counts fit together: every subset within its
+// category, and the categories adding up to the total.
+func (u TokenUsage) Consistent() bool {
+	return u.NonNegative() &&
+		u.CachedInput <= u.Input && u.CacheWriteInput <= u.Input-u.CachedInput &&
+		u.ReasoningOutput <= u.Output &&
+		u.Input <= math.MaxInt64-u.Output && u.Input+u.Output == u.Total
 }
 
 // Compatible fills totals missing from older records. It never adds subset
@@ -151,7 +157,6 @@ type Warning struct {
 
 type Filter struct {
 	Mode       string
-	CostBasis  string
 	Since      time.Time
 	Until      time.Time
 	SinceDate  string
@@ -186,6 +191,10 @@ type Point struct {
 	Date  string     `json:"date,omitempty"`
 	Usage TokenUsage `json:"usage"`
 }
+
+// Unknown is the name of usage whose model, project or the like was not
+// recorded. The page shows it in its own language.
+const Unknown = "未知"
 
 type BreakdownItem struct {
 	Modes    ModeUsage  `json:"modes"`

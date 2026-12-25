@@ -27,7 +27,7 @@ func TestSessionCacheSeesAnotherWriterAndPricingChanges(t *testing.T) {
 	}
 	defer b.Close()
 	overrides := map[string]pricing.Override{"custom": {AliasOf: "gpt-5.4"}}
-	s := &Server{Store: a, LoadPricingOverrides: func() (map[string]pricing.Override, error) { return overrides, nil }}
+	s := testServer(t, &Server{Store: a, LoadPricingOverrides: func() (map[string]pricing.Override, error) { return overrides, nil }})
 	insert := func(id, modelName string, n int64) {
 		t.Helper()
 		_, err := b.InsertEvent(ctx, model.UsageEvent{ID: id, SessionID: "mixed", Model: modelName, Timestamp: time.Now(), Usage: model.TokenUsage{Input: n, Total: n}, Provenance: model.ProvenanceSessionJSONL, Confidence: model.ConfidenceExact}, "fixture")
@@ -35,38 +35,36 @@ func TestSessionCacheSeesAnotherWriterAndPricingChanges(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	get := func() sessionResponseItem {
+	handler := s.Handler()
+	get := func() (row store.SessionRow, estimate pricing.Estimate) {
 		t.Helper()
-		r := httptest.NewRequest("GET", "/api/v1/sessions?q=gpt-5.4", nil)
-		w := httptest.NewRecorder()
-		s.handleSessions(w, r)
-		if w.Code != 200 {
-			t.Fatal(w.Body.String())
+		var priced sessionEstimate
+		for path, item := range map[string]any{"sessions": &row, "session-estimates": &priced} {
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1/api/v1/"+path+"?q=gpt-5.4", nil))
+			var payload struct {
+				Items []json.RawMessage `json:"items"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil || w.Code != 200 || len(payload.Items) != 1 {
+				t.Fatalf("%s: %d %s", path, w.Code, w.Body.String())
+			}
+			if err := json.Unmarshal(payload.Items[0], item); err != nil {
+				t.Fatal(err)
+			}
 		}
-		var payload struct {
-			Items []sessionResponseItem `json:"items"`
-		}
-		if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
-			t.Fatal(err)
-		}
-		if len(payload.Items) != 1 {
-			t.Fatalf("rows=%+v", payload.Items)
-		}
-		return payload.Items[0]
+		return row, priced.Estimate
 	}
 	insert("one", "gpt-5.4", 100)
-	first := get()
-	if first.Usage.Total != 100 {
+	if first, _ := get(); first.Usage.Total != 100 {
 		t.Fatal(first)
 	}
 	insert("two", "custom", 200)
-	second := get()
-	if second.Usage.Total != 300 || second.Estimate.PricedTokens != 300 {
-		t.Fatalf("search/cache scope mismatch: %+v", second)
+	second, cost := get()
+	if second.Usage.Total != 300 || cost.PricedTokens != 300 {
+		t.Fatalf("search/cache scope mismatch: %+v %+v", second, cost)
 	}
 	overrides["custom"] = pricing.Override{AliasOf: "gpt-5.5"}
-	third := get()
-	if third.Estimate.USD == second.Estimate.USD {
+	if _, repriced := get(); repriced.USD == cost.USD {
 		t.Fatal("external pricing update reused old estimate")
 	}
 }

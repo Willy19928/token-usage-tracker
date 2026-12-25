@@ -156,12 +156,7 @@ func newRollbackHome(t *testing.T) (home, dir string, st *store.Store) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	st, err := store.Open(filepath.Join(root, "usage.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { st.Close() })
-	return home, dir, st
+	return home, dir, openLedger(t, filepath.Join(root, "usage.sqlite"))
 }
 
 func checkOutcome(t *testing.T, label string, got scanOutcome, want int64) {
@@ -328,7 +323,7 @@ func TestOrdinaryConversationStillCountsEachIncrement(t *testing.T) {
 // they existed.
 func forgetSessionPoints(t *testing.T, st *store.Store) {
 	t.Helper()
-	db, err := sql.Open("sqlite", st.DBPath())
+	db, err := sql.Open("sqlite", dbPath(t, st))
 	if err != nil {
 		t.Fatal(err)
 	}

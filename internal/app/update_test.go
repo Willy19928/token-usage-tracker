@@ -17,6 +17,7 @@ import (
 
 	"tokenusage/internal/config"
 	"tokenusage/internal/platform"
+	"tokenusage/internal/statedir"
 	"tokenusage/internal/updater"
 )
 
@@ -58,7 +59,7 @@ func TestUpdatePortableServicePreservesAllLedgers(t *testing.T) {
 	if err = config.Save(paths, cfg); err != nil {
 		t.Fatal(err)
 	}
-	if err = config.EnsureStateMarker(paths); err != nil {
+	if err = statedir.Mark(stateDir); err != nil {
 		t.Fatal(err)
 	}
 	if err = updater.WriteJSON(filepath.Join(stateDir, ".token-usage-updates.json"), map[string]bool{"auto_check": false}); err != nil {
@@ -80,7 +81,7 @@ func TestUpdatePortableServicePreservesAllLedgers(t *testing.T) {
 	}
 
 	installed := filepath.Join(appDir, "token-usage")
-	dir := filepath.Join(stateDir, ".token-usage-updates", "run-integration")
+	dir := filepath.Join(updater.WorkDir(stateDir), "run-integration")
 	if err = os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +120,7 @@ func TestUpdatePortableServicePreservesAllLedgers(t *testing.T) {
 		}
 	})
 	base := fmt.Sprintf("http://127.0.0.1:%d", port)
-	if err = waitUpdateHealth(base+"/healthz", "2.4.1"); err != nil {
+	if err = waitUpdateHealth(base, "2.4.1"); err != nil {
 		t.Fatal(err)
 	}
 	client := &http.Client{Timeout: 3 * time.Second}
@@ -176,7 +177,7 @@ func TestUpdatePortableServicePreservesAllLedgers(t *testing.T) {
 	if output, err := exec.CommandContext(ctx, helper, "_apply-update", jobPath).CombinedOutput(); err != nil {
 		t.Fatalf("helper: %v %s", err, output)
 	}
-	if err = waitUpdateHealth(base+"/healthz", "2.5.0"); err != nil {
+	if err = waitUpdateHealth(base, "2.5.0"); err != nil {
 		t.Fatal(err)
 	}
 	if codex, claude := total("codex"), total("claude"); codex != 100 || claude != 50 {

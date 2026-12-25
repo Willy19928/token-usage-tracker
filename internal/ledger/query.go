@@ -155,7 +155,7 @@ func (p *Provider) Breakdown(entries []Entry, dimension string) []model.Breakdow
 	items := map[string]*model.BreakdownItem{}
 	sessions := map[string]map[string]bool{}
 	for _, e := range entries {
-		key := "未知"
+		key := model.Unknown
 		switch dimension {
 		case "model":
 			key = e.Model
@@ -169,7 +169,7 @@ func (p *Provider) Breakdown(entries []Entry, dimension string) []model.Breakdow
 			key = e.TokenSource
 		}
 		if key == "" {
-			key = "未知"
+			key = model.Unknown
 		}
 		item := items[key]
 		if item == nil {

@@ -45,3 +45,13 @@ func TestInvalidGlobalLanguageReturnsUsageExitCode(t *testing.T) {
 		t.Fatalf("unexpected error: %q", stderr)
 	}
 }
+
+func TestEveryCommandDescribesItself(t *testing.T) {
+	t.Setenv("TOKEN_USAGE_HOME", t.TempDir())
+	for _, command := range []string{"open", "serve", "daemon", "install", "uninstall", "scan", "summary", "doctor", "config", "config add-home"} {
+		args := append(strings.Fields(command), "-h")
+		if code, _, stderr := runCLIForLocaleTest(t, append([]string{"--lang", "en"}, args...)...); code != 0 || !strings.Contains(strings.ToLower(stderr), "usage") {
+			t.Errorf("%s -h: code=%d stderr=%q", command, code, stderr)
+		}
+	}
+}

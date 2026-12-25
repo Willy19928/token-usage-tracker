@@ -46,7 +46,7 @@ func TestMinuteRangeAPIUsesEventBoundariesAndAccountingTimezone(t *testing.T) {
 	}, "undated-fixture.jsonl"); err != nil {
 		t.Fatal(err)
 	}
-	handler := (&Server{Store: st}).Handler()
+	handler := testServer(t, &Server{Store: st}).Handler()
 	for _, tc := range []struct {
 		name, since, until string
 		want, events       int64
@@ -124,7 +124,7 @@ func TestLocalMinuteDSTBoundaries(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := parseAbsoluteTimeIn(tc.value, loc)
+			got, err := parseTime(tc.value, loc)
 			if tc.want == "" {
 				if err == nil {
 					t.Fatalf("nonexistent minute accepted as %v", got)

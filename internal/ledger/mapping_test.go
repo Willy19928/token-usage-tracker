@@ -14,7 +14,7 @@ func claudeModelLine(id, modelName string) string {
 }
 
 func entryCost(e Entry) int64 {
-	return e.Price.RegularNano + e.Price.CachedNano + e.Price.CacheWriteNano + e.Price.OutputNano
+	return e.Price.Nano
 }
 
 func entryOf(t *testing.T, p *Provider, modelName string) Entry {
@@ -49,7 +49,10 @@ func TestClaudeRelayNamesPriceAsTheBuiltInModel(t *testing.T) {
 	if official.API {
 		t.Fatal("official model counted as API")
 	}
-	info := p.Pricing(context.Background())
+	info, err := p.Pricing(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 	got := map[string]string{}
 	for _, row := range info.AutoMapped {
 		if row.Overridden || row.Requests != 1 {
@@ -72,8 +75,8 @@ func TestClaudeManualMappingOverridesAutoMapping(t *testing.T) {
 	if e := entryOf(t, p, "relay/claude-opus-5.5:thinking"); !e.Price.Priced || entryCost(e) != entryCost(sonnet) {
 		t.Fatalf("manual alias = %+v, want %d", e.Price, entryCost(sonnet))
 	}
-	if rows := p.Pricing(ctx).AutoMapped; len(rows) != 1 || !rows[0].Overridden {
-		t.Fatalf("auto rows after alias = %+v", rows)
+	if info, err := p.Pricing(ctx); err != nil || len(info.AutoMapped) != 1 || !info.AutoMapped[0].Overridden {
+		t.Fatalf("auto rows after alias = %+v", info.AutoMapped)
 	}
 	if err := p.SetOverrides(ctx, []DatedOverride{{Model: "relay/claude-opus-5.5:thinking", Unpriced: true}}); err != nil {
 		t.Fatal(err)
@@ -119,7 +122,7 @@ func TestBillingFilterSplitsClaudeAPIRequests(t *testing.T) {
 func TestAntigravityRelayNamesPriceAsTheBuiltInModel(t *testing.T) {
 	at := mustDate("2026-11-20T00:00:00Z")
 	record := func(name string) AntigravityRecord {
-		return AntigravityRecord{Model: name, Totals: agTotals{Input: 1000, Output: 100, Total: 1100}}
+		return AntigravityRecord{Model: name, Totals: totals{Input: 1000, Output: 100, Total: 1100}}
 	}
 	official := priceAntigravity(record("gemini-4-neon"), at, nil, time.UTC)
 	relayed := priceAntigravity(record("relay-gemini-4-neon"), at, nil, time.UTC)
@@ -139,7 +142,7 @@ func TestAntigravityRelayNamesPriceAsTheBuiltInModel(t *testing.T) {
 // time zone, as Codex's do.
 func TestDatedOverrideStartsOnTheMeasurementDay(t *testing.T) {
 	at := mustDate("2026-11-30T20:00:00Z")
-	record := AntigravityRecord{Model: "glm-4.6", Totals: agTotals{Input: 1000, Output: 100, Total: 1100}}
+	record := AntigravityRecord{Model: "glm-4.6", Totals: totals{Input: 1000, Output: 100, Total: 1100}}
 	rows := []DatedOverride{{Model: "glm-4.6", ValidFrom: "2026-12-01", Input: 2, Output: 8}}
 	if p := priceAntigravity(record, at, rows, time.FixedZone("UTC-5", -5*3600)); p.Priced {
 		t.Fatalf("priced before its day: %+v", p)

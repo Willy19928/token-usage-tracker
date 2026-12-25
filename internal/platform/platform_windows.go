@@ -80,7 +80,6 @@ func LockDown(path string) error {
 func SetPrivateUmask() {}
 
 func UninstallService(executable, stateDir string) error {
-	pidPath := filepath.Join(stateDir, "token-usage.pid")
 	if err := stopWindowsExecutable(executable); err != nil {
 		return err
 	}
@@ -89,7 +88,7 @@ func UninstallService(executable, stateDir string) error {
 	if err := removeUninstallEntry(); err != nil {
 		return err
 	}
-	for _, path := range []string{pidPath, launcherPath(stateDir)} {
+	for _, path := range []string{pidPath(stateDir), launcherPath(stateDir)} {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -124,7 +123,7 @@ func stopWindowsExecutable(executable string) error {
 			processPath, queryErr := windowsProcessExecutable(pid)
 			if queryErr == nil && strings.EqualFold(filepath.Clean(processPath), target) {
 				if err := terminateWindowsProcessByPID(pid); err != nil {
-					return windowsProcessError("停止", pid, err)
+					return stopError(pid, err)
 				}
 			}
 		}
@@ -152,6 +151,24 @@ func windowsProcessExecutable(pid uint32) (string, error) {
 	return windows.UTF16ToString(buffer[:size]), nil
 }
 
+// ProcessRunsExecutable reports whether process pid is alive and runs one of
+// the given executables.
+func ProcessRunsExecutable(pid int, executables ...string) bool {
+	if pid <= 0 {
+		return false
+	}
+	path, err := windowsProcessExecutable(uint32(pid))
+	if err != nil {
+		return false
+	}
+	for _, executable := range executables {
+		if executable != "" && strings.EqualFold(filepath.Clean(path), filepath.Clean(executable)) {
+			return true
+		}
+	}
+	return false
+}
+
 func terminateWindowsProcess(pid uint32) error {
 	handle, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid)
 	if err != nil {
@@ -171,11 +188,11 @@ func terminateWindowsProcess(pid uint32) error {
 	return nil
 }
 
-func windowsProcessError(action string, pid uint32, err error) error {
+func stopError(pid uint32, err error) error {
 	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-		return fmt.Errorf("%s背景服務 PID %d 被拒絕存取；請右鍵選擇「以系統管理員身分執行」後重試 install: %w", action, pid, err)
+		return fmt.Errorf("停止背景服務 PID %d 被拒絕存取；請右鍵選擇「以系統管理員身分執行」後重試 install: %w", pid, err)
 	}
-	return fmt.Errorf("%s背景服務 PID %d: %w", action, pid, err)
+	return fmt.Errorf("停止背景服務 PID %d: %w", pid, err)
 }
 
 func StartDetached(executable string, args ...string) error {
@@ -184,9 +201,6 @@ func StartDetached(executable string, args ...string) error {
 		HideWindow:    true,
 		CreationFlags: detachedProcess | createNewProcessGroup,
 	}
-	command.Stdin = nil
-	command.Stdout = nil
-	command.Stderr = nil
 	return command.Start()
 }
 
@@ -220,14 +234,8 @@ func RemoveInstalledExecutable(executable, stateDir string, purge bool) error {
 	if err != nil {
 		return err
 	}
-	if !strings.EqualFold(filepath.Base(exeAbs), "token-usage.exe") ||
-		exeAbs == filepath.VolumeName(exeAbs)+string(os.PathSeparator) {
-		return fmt.Errorf("拒絕清理非 token-usage 執行檔")
-	}
-	if purge {
-		if err := ValidatePurgeStateDir(stateAbs); err != nil {
-			return err
-		}
+	if err := checkRemoval(exeAbs, stateAbs, purge); err != nil {
+		return err
 	}
 	// The paths reach the script as variables: cmd reads the script itself in
 	// the system code page, which cannot spell every path.

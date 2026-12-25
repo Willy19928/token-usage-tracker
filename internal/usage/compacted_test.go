@@ -76,10 +76,7 @@ func rewriteLines(t *testing.T) []string {
 
 func allEvents(t *testing.T, st *store.Store) []model.UsageEvent {
 	t.Helper()
-	events, err := st.Events(context.Background(), store.EventQuery{Limit: 100})
-	if err != nil {
-		t.Fatal(err)
-	}
+	events := listEvents(t, st)
 	sort.Slice(events, func(i, j int) bool { return events[i].ID < events[j].ID })
 	return events
 }

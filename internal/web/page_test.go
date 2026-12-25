@@ -7,20 +7,22 @@ import (
 	"testing"
 )
 
-// pageSource returns the named top-level functions and constants of app.js.
+// pageSource returns the named top-level functions and constants of the page.
 func pageSource(t *testing.T, names ...string) string {
 	t.Helper()
-	data, err := assets.ReadFile("static/app.js")
-	if err != nil {
-		t.Fatal(err)
+	var source, out strings.Builder
+	for _, file := range []string{"app.js", "limits.js", "pricing.js"} {
+		data, err := assets.ReadFile("static/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source.WriteString(strings.ReplaceAll(string(data), "\r\n", "\n"))
 	}
-	source := strings.ReplaceAll(string(data), "\r\n", "\n")
-	var out strings.Builder
 	for _, name := range names {
 		pattern := `(?ms)^(?:(?:async )?function ` + name + `\(.*?^\}$|(?:const|let) ` + name + ` = (?:[^\n]*;$|.*?^\};$))`
-		match := regexp.MustCompile(pattern).FindString(source)
+		match := regexp.MustCompile(pattern).FindString(source.String())
 		if match == "" {
-			t.Fatalf("app.js has no %s", name)
+			t.Fatalf("the page has no %s", name)
 		}
 		out.WriteString(match + "\n")
 	}
@@ -49,7 +51,7 @@ func runPage(t *testing.T, script string) {
 
 // Days start and end in the measurement time zone, not the browser's.
 func TestPageDaysFollowTheMeasurementTimezone(t *testing.T) {
-	runPage(t, pageSource(t, "pad2", "dateKey", "dateFromKey", "addDays", "measurementTimezone", "measuredDateKey", "measuredMinute",
+	runPage(t, pageSource(t, "pad2", "dateKey", "dateFromKey", "addDays", "measurementTimezone", "isDateKey", "measuredMinute", "measuredDateKey",
 		"measuredDayStart", "latestCompleteHour", "normalizeHourlyDate", "hourlyWindow")+`
 	const state = {};
 	const day = (zone, date, now) => {
@@ -93,12 +95,11 @@ func TestPageChosenDateLeavesOtherDaysAlone(t *testing.T) {
 	const state = { provider: "codex", requestSerial: { hourlyContext: 0, daily: 0, day: 0 }, filters: { date: "2026-12-20", model: "m" },
 		hourlyPointDate: "", monthCursor: dateFromKey("2026-12-01"), selectedDate: "", dailyInitialSelection: true };
 	const last = () => Object.fromEntries(new URLSearchParams(asked.at(-1)));
-	const common = { provider: "codex", model: "m" }, priced = { ...common, cost_basis: "codex_fast_weighted" };
 	(async () => {
 		scheduleHourlyContext({ start: new Date("2026-12-19T03:00:00Z"), date: "x", usage: { input: 5, output: 1 } }, { immediate: true });
-		check("hour", last(), { model: "m", since: "2026-12-19T03:00:00.000Z", until: "2026-12-19T04:00:00.000Z", provider: "codex", cost_basis: "codex_fast_weighted" });
+		check("hour", last(), { model: "m", since: "2026-12-19T03:00:00.000Z", until: "2026-12-19T04:00:00.000Z", provider: "codex" });
 		await loadDailySelection("2026-12-19");
-		check("day", last(), { model: "m", since: "2026-12-19", until: "2026-12-20", bucket: "day", provider: "codex", cost_basis: "codex_fast_weighted" });
+		check("day", last(), { model: "m", since: "2026-12-19", until: "2026-12-20", provider: "codex" });
 		await loadDaily();
 		check("month and history", asked.slice(-2).map((query) => new URLSearchParams(query).get("since") + " " + new URLSearchParams(query).get("date")), ["2026-12-01 null", "null null"]);
 		check("other views", filterQuery({ since: "2026-12-01", until: "2026-12-31" }), "date=2026-12-20&model=m");
@@ -108,8 +109,8 @@ func TestPageChosenDateLeavesOtherDaysAlone(t *testing.T) {
 
 // The selected range button is the range on screen.
 func TestPageSelectedLimitsRange(t *testing.T) {
-	runPage(t, pageSource(t, "chooseLimitsRange")+`
-	const buttons = ["1", "7", "custom"].map((limitsDays) => ({ dataset: { limitsDays }, on: false, classList: { toggle(_, on) { this.owner.on = on; } } }));
+	runPage(t, pageSource(t, "markChosen", "chooseLimitsRange")+`
+	const buttons = ["1", "7", "custom"].map((limitsDays) => ({ dataset: { limitsDays }, on: false, setAttribute() {}, classList: { toggle(_, on) { this.owner.on = on; } } }));
 	buttons.forEach((button) => { button.classList.owner = button; });
 	const $$ = () => buttons, state = {};
 	let loads = 0;
@@ -132,7 +133,7 @@ func TestPageUpdatesBeforeTheFirstAnswer(t *testing.T) {
 	const nodes = {}, posted = [], written = [];
 	const $ = (id) => nodes[id] ||= { on: {}, target: {}, value: "", addEventListener(type, handler) { this.on[type] = handler; }, classList: { toggle() {} } };
 	const document = { hidden: true, addEventListener() {} }, window = document;
-	const api = async (path, options) => { if (options) posted.push(path); throw new Error("offline"); };
+	const api = async () => { throw new Error("offline"); }, send = async (path) => { posted.push(path); throw new Error("offline"); };
 	const t = (key) => key, toast = () => {}, openDialog = () => {}, serverText = t, readStorage = () => "", writeStorage = (...entry) => written.push(entry);
 	const wait = setTimeout;
 	globalThis.setTimeout = () => 0;
@@ -143,5 +144,42 @@ func TestPageUpdatesBeforeTheFirstAnswer(t *testing.T) {
 		for (const id of ["checkUpdates", "saveUpdateDirectory", "resetUpdateDirectory", "openUpdateDirectory", "copyUpdateDirectory", "dismissUpdate", "installUpdate"]) await $("#" + id).on.click();
 		wait(() => check("asked and written", [posted.length, written], [5, []]), 20);
 	}, 20);
+	`)
+}
+
+// The rates on screen can be saved only once they are the source's own: an
+// answer that is late or missing must not turn into an empty list.
+func TestPageSavesOnlyLoadedPricing(t *testing.T) {
+	runPage(t, pageSource(t, "loadPricing")+`
+	const nodes = {}, state = {};
+	const $ = (id) => nodes[id] ||= {}, $$ = () => [], markChosen = () => {}, t = (key) => key, escapeHTML = t, renderPricing = () => {}, renderLedgerPricing = () => {};
+	const answers = [];
+	const api = () => new Promise((resolve, reject) => answers.push({ resolve, reject }));
+	const buttons = () => [nodes["#savePricing"].disabled, nodes["#addOverride"].disabled];
+	(async () => {
+		const first = loadPricing("codex");
+		check("loading", buttons(), [true, true]);
+		const second = loadPricing("claude");
+		answers[0].reject(new Error("late"));
+		await first;
+		check("the answer for another source", [buttons(), nodes["#pricingOverrideList"].innerHTML.includes("late")], [[true, true], false]);
+		answers[1].resolve({});
+		await second;
+		check("loaded", buttons(), [false, false]);
+		const failed = loadPricing("codex");
+		answers[2].reject(new Error("offline"));
+		await failed;
+		check("failed", buttons(), [true, true]);
+	})();
+	`)
+}
+
+// Arrow keys stop at the ends of a chart and go round in a row of tabs.
+func TestPageKeyTarget(t *testing.T) {
+	runPage(t, pageSource(t, "keyTarget")+`
+	const press = (key, current, options) => keyTarget({ key, preventDefault() {} }, current, 4, options);
+	check("chart", ["ArrowLeft", "ArrowRight", "Home", "End"].map((key) => press(key, 0)), [0, 1, 0, 3]);
+	check("tabs", [press("ArrowLeft", 0, { wrap: true }), press("ArrowRight", 3, { wrap: true })], [3, 0]);
+	check("another key", press("Enter", 1) === undefined, true);
 	`)
 }

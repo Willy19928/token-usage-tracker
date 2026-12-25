@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"net/http"
 	"sort"
 
@@ -10,6 +9,7 @@ import (
 	"tokenusage/internal/store"
 )
 
+// taskNode is a session with the ones it started below it.
 type taskNode struct {
 	store.SessionRow
 	ParentID           string           `json:"parent_id,omitempty"`
@@ -114,34 +114,14 @@ func buildTaskTree(rows []store.SessionRow, metadata map[string]model.SessionInf
 	return nodes, children, children[""]
 }
 
-func (s *Server) handleSessionTree(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w, http.MethodGet)
-		return
-	}
-	filter, limit, offset, _, err := sessionRequestParameters(r, s.Store.Location())
+func (s *Server) sessionTree(_ http.ResponseWriter, r *http.Request) (any, error) {
+	filter, sel, err := s.request(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
+		return nil, err
 	}
-	if limit > 100 {
-		limit = 100
-	}
-	sel, err := s.selection(r.URL.Query())
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	items := []taskNode{}
-	rootsTotal := 0
-	var revision string
+	var out map[string]any
 	err = s.Store.ReadSnapshot(r.Context(), func(data *store.Store) error {
-		var err error
-		revision, err = s.revisionIn(r.Context(), data, sel)
-		if err != nil {
-			return err
-		}
-		rows, owners, err := s.mixedSessionRows(r.Context(), data, sel, filter)
+		list, err := s.sessions(r.Context(), data, filter, sel)
 		if err != nil {
 			return err
 		}
@@ -149,89 +129,26 @@ func (s *Server) handleSessionTree(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		nodes, children, roots := buildTaskTree(rows, metadata)
-		rootsTotal = len(roots)
-		end := min(offset+limit, len(roots))
-		if offset >= end {
-			return nil
-		}
-		type entry struct {
-			id    string
-			depth int
-		}
-		stack := []entry{}
-		for i := end - 1; i >= offset; i-- {
-			stack = append(stack, entry{roots[i], 0})
-		}
-		for len(stack) > 0 {
-			e := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			n := *nodes[e.id]
-			n.Depth = e.depth
-			n.Title = compactText(n.Title, 240)
-			items = append(items, n)
-			for i := len(children[e.id]) - 1; i >= 0; i-- {
-				stack = append(stack, entry{children[e.id][i], e.depth + 1})
-			}
-		}
-		if sel.codexOnly() {
-			return s.priceTree(r.Context(), data, filter, items)
-		}
-		ids := make([]string, 0, len(items))
-		for _, item := range items {
-			if !item.ContextOnly {
-				ids = append(ids, item.SessionID)
-			}
-		}
-		estimates, err := s.mixedSessionEstimates(r.Context(), data, filter, ids, owners)
-		if err != nil {
-			return err
-		}
-		// A node shown only for context used nothing in the filter: it reads
-		// zero, as in the Codex tree, rather than nothing.
-		none, err := pricing.NewBuilderForBasis(nil, filter.CostBasis, data.Location())
-		if err != nil {
-			return err
-		}
-		for index := range items {
-			estimate, ok := estimates[items[index].SessionID]
-			if !ok {
-				estimate = none.Report().Summary
-			}
-			items[index].Estimate = estimate
-		}
-		return nil
-	})
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "root_count": rootsTotal, "offset": offset, "limit": limit, "data_revision": revision})
-}
-
-func (s *Server) priceTree(ctx context.Context, data *store.Store, filter model.Filter, items []taskNode) error {
-	overrides, err := s.pricingOverrides()
-	if err != nil {
-		return err
-	}
-	for start := 0; start < len(items); start += 500 {
-		end := min(start+500, len(items))
-		builders := map[string]*pricing.Builder{}
+		nodes, children, roots := buildTaskTree(list.rows, metadata)
+		from, to := page(r.URL.Query(), len(roots), 100)
+		items := []*taskNode{}
 		ids := []string{}
-		for _, item := range items[start:end] {
-			b, err := pricing.NewBuilderForBasis(overrides, filter.CostBasis, data.Location())
-			if err != nil {
-				return err
+		var add func(siblings []string, depth int)
+		add = func(siblings []string, depth int) {
+			for _, id := range siblings {
+				node := nodes[id]
+				node.Depth, node.Title = depth, shortTitle(node.Title)
+				items, ids = append(items, node), append(ids, id)
+				add(children[id], depth+1)
 			}
-			builders[item.SessionID] = b
-			ids = append(ids, item.SessionID)
 		}
-		if err := data.WalkSessionPricingAggregates(ctx, filter, ids, func(event model.UsageEvent) error { return builders[event.SessionID].Add(event) }); err != nil {
-			return err
+		add(roots[from:to], 0)
+		prices, err := s.prices(r.Context(), data, filter, list, ids)
+		for _, node := range items {
+			node.Estimate = prices[node.SessionID]
 		}
-		for i := start; i < end; i++ {
-			items[i].Estimate = builders[items[i].SessionID].Report().Summary
-		}
-	}
-	return nil
+		out = map[string]any{"items": items, "root_count": len(roots), "data_revision": list.revision}
+		return err
+	})
+	return out, err
 }

@@ -1,12 +1,11 @@
-// Package fspath compares local paths, names SQLite files as URIs and
-// replaces files, the same way on every platform.
+// Package fspath compares local paths and replaces files, the same way on
+// every platform.
 package fspath
 
 import (
-	"net/url"
+	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 )
 
@@ -45,23 +44,20 @@ func SplitList(value string) (paths []string) {
 	return paths
 }
 
-// SQLiteURI names a database file as a file: URI with the given query,
-// including drive-letter and UNC paths on Windows.
-func SQLiteURI(path, rawQuery string) string {
-	if absolute, err := filepath.Abs(path); err == nil {
-		path = absolute
+// Executable is the file this process runs, with symbolic links resolved.
+func Executable() (string, error) {
+	path, err := os.Executable()
+	if err != nil {
+		return "", err
 	}
-	normalized := filepath.ToSlash(path)
-	if runtime.GOOS == "windows" && strings.HasPrefix(normalized, "//") {
-		parts := strings.SplitN(strings.TrimPrefix(normalized, "//"), "/", 2)
-		value := &url.URL{Scheme: "file", Host: parts[0], RawQuery: rawQuery}
-		if len(parts) == 2 {
-			value.Path = "/" + parts[1]
-		}
-		return value.String()
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved, nil
 	}
-	if runtime.GOOS == "windows" && len(normalized) >= 2 && normalized[1] == ':' {
-		normalized = "/" + normalized
-	}
-	return (&url.URL{Scheme: "file", Path: normalized, RawQuery: rawQuery}).String()
+	return path, nil
+}
+
+// Walk is filepath.WalkDir for a folder that can itself be a link to another
+// place, which WalkDir would not follow.
+func Walk(root string, visit fs.WalkDirFunc) error {
+	return filepath.WalkDir(filepath.Clean(root)+string(filepath.Separator), visit)
 }

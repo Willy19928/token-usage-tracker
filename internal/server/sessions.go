@@ -2,297 +2,197 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
-	"fmt"
+	"math"
 	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
 	"strings"
-	"time"
 
+	"tokenusage/internal/ledger"
 	"tokenusage/internal/model"
 	"tokenusage/internal/pricing"
 	"tokenusage/internal/store"
 )
 
-type sessionQueryKey struct {
-	Mode, CostBasis            string
-	Revision                   uint64
-	SinceUnix, UntilUnix       int64
-	SinceDate, UntilDate       string
-	Model, Source, AgentType   string
-	Project, SessionID, Search string
-	Confidence, Billing        string
-	Limit, Offset              int
-	Compact                    bool
+// sessionList is every session a request selects, those last used first.
+type sessionList struct {
+	key      string // names all the list was counted from
+	revision string
+	rows     []store.SessionRow
+	owners   map[string]*ledger.Provider // of the sessions that are not Codex's
 }
 
-type sessionEstimateCacheKey struct {
-	Query           sessionQueryKey
-	PricingRevision [32]byte
+// revision changes whenever any selected source changes. It lists each
+// source's own revision instead of packing them into one number: the browser
+// compares it as a string, and a packed number would pass 2^53, where
+// JavaScript can no longer tell a single new import apart. The Codex revision
+// is data's, so a handler reading a snapshot reports that of its snapshot.
+func (s *Server) revision(ctx context.Context, data *store.Store, sel selection) (string, error) {
+	var parts []string
+	if sel.codex {
+		value, err := data.DataRevision(ctx)
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, strconv.FormatUint(value, 10))
+	}
+	for _, p := range sel.ledgers {
+		parts = append(parts, strconv.FormatUint(p.Revision(), 10))
+	}
+	return strings.Join(parts, "."), nil
 }
 
-type sessionResponseItem struct {
-	store.SessionRow
-	Estimate pricing.Estimate `json:"estimate"`
+// sessions lists the sessions with usage the filter selects, with all of it
+// added up.
+func (s *Server) sessions(ctx context.Context, data *store.Store, filter model.Filter, sel selection) (sessionList, error) {
+	revision, err := s.revision(ctx, data, sel)
+	if err != nil {
+		return sessionList{}, err
+	}
+	names := []string{}
+	for _, p := range sel.ledgers {
+		names = append(names, p.Name)
+	}
+	encoded, err := json.Marshal([]any{revision, sel.codex, names, filter})
+	if err != nil {
+		return sessionList{}, err
+	}
+	key := string(encoded)
+	return s.sessionCache.load(key, func() (sessionList, error) {
+		out := sessionList{key: key, revision: revision, rows: []store.SessionRow{}, owners: map[string]*ledger.Provider{}}
+		if sel.codex {
+			if out.rows, err = data.Sessions(ctx, filter); err != nil {
+				return out, err
+			}
+		}
+		for _, p := range sel.ledgers {
+			for _, row := range p.Sessions(p.Select(filter, s.location())) {
+				out.owners[row.SessionID] = p
+				out.rows = append(out.rows, row)
+			}
+		}
+		ledger.SortSessions(out.rows)
+		for i := range out.rows {
+			out.rows[i].Title = shortTitle(out.rows[i].Title)
+		}
+		return out, nil
+	})
 }
 
-type sessionEstimateResponseItem struct {
+// shortTitle keeps a session whose title is a whole prompt from filling the
+// answer.
+func shortTitle(title string) string {
+	const limit = 240
+	runes := []rune(title)
+	if len(runes) <= limit {
+		return title
+	}
+	return strings.TrimSpace(string(runes[:limit])) + "…"
+}
+
+// prices estimates what the filtered usage of some sessions costs, each by the
+// rules of its own source. One without any costs zero.
+func (s *Server) prices(ctx context.Context, data *store.Store, filter model.Filter, list sessionList, ids []string) (map[string]pricing.Estimate, error) {
+	overrides, err := s.LoadPricingOverrides()
+	if err != nil {
+		return nil, err
+	}
+	key, err := json.Marshal([]any{list.key, overrides, ids})
+	if err != nil {
+		return nil, err
+	}
+	return s.estimateCache.load(string(key), func() (map[string]pricing.Estimate, error) {
+		builders := make(map[string]*pricing.Builder, len(ids))
+		var codex []string
+		owners := map[*ledger.Provider]bool{}
+		for _, id := range ids {
+			builders[id] = pricing.NewBuilder(overrides, data.Location())
+			if owner := list.owners[id]; owner != nil {
+				owners[owner] = true
+			} else {
+				codex = append(codex, id)
+			}
+		}
+		for chunk := range slices.Chunk(codex, 500) {
+			if err := data.WalkSessionPricingAggregates(ctx, filter, chunk, func(event model.UsageEvent) error {
+				return builders[event.SessionID].Add(event)
+			}); err != nil {
+				return nil, err
+			}
+		}
+		for owner := range owners {
+			bySession := map[string][]ledger.Entry{}
+			for _, e := range owner.Select(filter, s.location()) {
+				if builders[e.Session] != nil {
+					bySession[e.Session] = append(bySession[e.Session], e)
+				}
+			}
+			for id, entries := range bySession {
+				if err := s.addCosts(builders[id], owner, entries); err != nil {
+					return nil, err
+				}
+			}
+		}
+		out := make(map[string]pricing.Estimate, len(builders))
+		for id, builder := range builders {
+			out[id] = builder.Report().Summary
+		}
+		return out, nil
+	})
+}
+
+type sessionEstimate struct {
 	SessionID string           `json:"session_id"`
 	Estimate  pricing.Estimate `json:"estimate"`
 }
 
-func timeCacheKey(value time.Time) int64 {
-	if value.IsZero() {
-		return 0
-	}
-	return value.UnixNano()
+// sessionPage lists sessions, and sessionEstimates what the same page of them
+// costs, which takes longer. Both give the revision they were read at, so the
+// page can tell that an estimate is of a newer list than the one it shows.
+func (s *Server) sessionPage(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return s.readSessions(r, func(_ *store.Store, _ model.Filter, _ sessionList, rows []store.SessionRow) (any, error) {
+		return rows, nil
+	})
 }
 
-func makeSessionQueryKey(revision uint64, filter model.Filter, limit, offset int, compact bool) sessionQueryKey {
-	return sessionQueryKey{
-		Revision: revision, Mode: filter.Mode, CostBasis: filter.CostBasis, SinceUnix: timeCacheKey(filter.Since), UntilUnix: timeCacheKey(filter.Until),
-		SinceDate: filter.SinceDate, UntilDate: filter.UntilDate,
-		Model: filter.Model, Source: filter.Source, AgentType: filter.AgentType,
-		Project: filter.Project, SessionID: filter.SessionID, Search: filter.Search,
-		Confidence: filter.Confidence, Billing: filter.Billing, Limit: limit, Offset: offset, Compact: compact,
-	}
-}
-
-func sessionRequestParameters(r *http.Request, loc *time.Location) (model.Filter, int, int, bool, error) {
-	filter, err := parseFilterIn(r.URL.Query(), loc)
-	if err != nil {
-		return model.Filter{}, 0, 0, false, err
-	}
-	limit := parseInt(r.URL.Query().Get("limit"), 100)
-	offset := parseInt(r.URL.Query().Get("offset"), 0)
-	if limit <= 0 || limit > 500 {
-		limit = 100
-	}
-	if offset < 0 {
-		offset = 0
-	}
-	compact := r.URL.Query().Get("compact") == "1" || strings.EqualFold(r.URL.Query().Get("compact"), "true")
-	return filter, limit, offset, compact, nil
-}
-
-func (s *Server) cachedSessionRows(ctx context.Context, filter model.Filter, limit, offset int, compact bool, snapshots ...*store.Store) (sessionQueryKey, []store.SessionRow, bool, error) {
-	data := s.Store
-	if len(snapshots) > 0 {
-		data = snapshots[0]
-	}
-	revision, err := data.DataRevision(ctx)
-	if err != nil {
-		return sessionQueryKey{}, nil, false, err
-	}
-	key := makeSessionQueryKey(revision, filter, limit, offset, compact)
-	if items, ok := s.sessionRowsCache.get(key); ok {
-		return key, items, true, nil
-	}
-	items, err := data.Sessions(ctx, filter, limit, offset)
-	if err != nil {
-		return key, nil, false, err
-	}
-	if compact {
-		for index := range items {
-			items[index].Title = compactText(items[index].Title, 240)
+func (s *Server) sessionEstimates(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return s.readSessions(r, func(data *store.Store, filter model.Filter, list sessionList, rows []store.SessionRow) (any, error) {
+		ids := make([]string, len(rows))
+		for i, row := range rows {
+			ids[i] = row.SessionID
 		}
-	}
-	s.sessionRowsCache.put(key, items)
-	return key, items, false, nil
-}
-
-func (s *Server) cachedSessionEstimates(ctx context.Context, queryKey sessionQueryKey, filter model.Filter, items []store.SessionRow, snapshots ...*store.Store) ([]sessionEstimateResponseItem, bool, error) {
-	data := s.Store
-	if len(snapshots) > 0 {
-		data = snapshots[0]
-	}
-	overrides, err := s.pricingOverrides()
-	if err != nil {
-		return nil, false, err
-	}
-	encoded, err := json.Marshal(overrides)
-	if err != nil {
-		return nil, false, err
-	}
-	cacheKey := sessionEstimateCacheKey{Query: queryKey, PricingRevision: sha256.Sum256(encoded)}
-	if estimates, ok := s.sessionEstimateCache.get(cacheKey); ok {
-		return estimates, true, nil
-	}
-	builders := make(map[string]*pricing.Builder, len(items))
-	sessionIDs := make([]string, 0, len(items))
-	for _, item := range items {
-		builder, buildErr := pricing.NewBuilderForBasis(overrides, filter.CostBasis, data.Location())
-		if buildErr != nil {
-			return nil, false, buildErr
+		prices, err := s.prices(r.Context(), data, filter, list, ids)
+		out := make([]sessionEstimate, len(ids))
+		for i, id := range ids {
+			out[i] = sessionEstimate{SessionID: id, Estimate: prices[id]}
 		}
-		builders[item.SessionID] = builder
-		sessionIDs = append(sessionIDs, item.SessionID)
-	}
-	if err := data.WalkSessionPricingAggregates(ctx, filter, sessionIDs, func(event model.UsageEvent) error {
-		builder := builders[event.SessionID]
-		if builder == nil {
-			return nil
-		}
-		return builder.Add(event)
-	}); err != nil {
-		return nil, false, err
-	}
-	estimates := make([]sessionEstimateResponseItem, 0, len(items))
-	for _, item := range items {
-		estimates = append(estimates, sessionEstimateResponseItem{
-			SessionID: item.SessionID,
-			Estimate:  builders[item.SessionID].Report().Summary,
-		})
-	}
-	s.sessionEstimateCache.put(cacheKey, estimates)
-	return estimates, false, nil
+		return out, err
+	})
 }
 
-func includeSessionEstimates(r *http.Request) bool {
-	value := strings.TrimSpace(r.URL.Query().Get("include_estimate"))
-	return value != "0" && !strings.EqualFold(value, "false")
-}
-
-func timingMetric(name string, elapsed time.Duration, hit bool) string {
-	state := "miss"
-	if hit {
-		state = "hit"
+func (s *Server) readSessions(r *http.Request, items func(*store.Store, model.Filter, sessionList, []store.SessionRow) (any, error)) (any, error) {
+	filter, sel, err := s.request(r)
+	if err != nil {
+		return nil, err
 	}
-	return fmt.Sprintf(`%s;dur=%.2f;desc="%s"`, name, float64(elapsed.Microseconds())/1000, state)
-}
-
-// Both endpoints return the snapshot revision so clients can reject a delayed
-// estimate response from a different ledger than the visible rows.
-func (s *Server) sessionPage(ctx context.Context, filter model.Filter, limit, offset int, compact, estimates bool) (sessionQueryKey, []store.SessionRow, []sessionEstimateResponseItem, string, error) {
-	var key sessionQueryKey
-	var items []store.SessionRow
-	var costs []sessionEstimateResponseItem
-	var timings []string
-	err := s.Store.ReadSnapshot(ctx, func(data *store.Store) error {
-		started := time.Now()
-		var hit bool
-		var err error
-		key, items, hit, err = s.cachedSessionRows(ctx, filter, limit, offset, compact, data)
+	var out map[string]any
+	err = s.Store.ReadSnapshot(r.Context(), func(data *store.Store) error {
+		list, err := s.sessions(r.Context(), data, filter, sel)
 		if err != nil {
 			return err
 		}
-		timings = append(timings, timingMetric("sessions", time.Since(started), hit))
-		if estimates {
-			started = time.Now()
-			costs, hit, err = s.cachedSessionEstimates(ctx, key, filter, items, data)
-			timings = append(timings, timingMetric("pricing", time.Since(started), hit))
-		}
+		from, to := page(r.URL.Query(), len(list.rows), 500)
+		found, err := items(data, filter, list, list.rows[from:to])
+		out = map[string]any{"items": found, "data_revision": list.revision}
 		return err
 	})
-	return key, items, costs, strings.Join(timings, ", "), err
+	return out, err
 }
 
-// handleMixedSessionPage serves the session list when Claude Code or
-// Antigravity ledgers are selected; each session is priced by its own source.
-func (s *Server) handleMixedSessionPage(w http.ResponseWriter, r *http.Request, sel selection, filter model.Filter, limit, offset int, compact, onlyEstimates bool) {
-	var items []store.SessionRow
-	var estimates map[string]pricing.Estimate
-	var revision string
-	err := s.Store.ReadSnapshot(r.Context(), func(data *store.Store) error {
-		var err error
-		if revision, err = s.revisionIn(r.Context(), data, sel); err != nil {
-			return err
-		}
-		rows, owners, err := s.mixedSessionRows(r.Context(), data, sel, filter)
-		if err != nil {
-			return err
-		}
-		end := min(offset+limit, len(rows))
-		if offset < end {
-			items = rows[offset:end]
-		}
-		if compact {
-			for index := range items {
-				items[index].Title = compactText(items[index].Title, 240)
-			}
-		}
-		if onlyEstimates || includeSessionEstimates(r) {
-			ids := make([]string, 0, len(items))
-			for _, item := range items {
-				ids = append(ids, item.SessionID)
-			}
-			estimates, err = s.mixedSessionEstimates(r.Context(), data, filter, ids, owners)
-		}
-		return err
-	})
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	if items == nil {
-		items = []store.SessionRow{}
-	}
-	var response any = items
-	if onlyEstimates {
-		list := make([]sessionEstimateResponseItem, 0, len(items))
-		for _, item := range items {
-			list = append(list, sessionEstimateResponseItem{SessionID: item.SessionID, Estimate: estimates[item.SessionID]})
-		}
-		response = list
-	} else if includeSessionEstimates(r) {
-		merged := make([]sessionResponseItem, 0, len(items))
-		for _, item := range items {
-			merged = append(merged, sessionResponseItem{SessionRow: item, Estimate: estimates[item.SessionID]})
-		}
-		response = merged
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": response, "data_revision": revision})
-}
-
-func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
-	s.handleSessionPage(w, r, false)
-}
-func (s *Server) handleSessionEstimates(w http.ResponseWriter, r *http.Request) {
-	s.handleSessionPage(w, r, true)
-}
-func (s *Server) handleSessionPage(w http.ResponseWriter, r *http.Request, onlyEstimates bool) {
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w, http.MethodGet)
-		return
-	}
-	filter, limit, offset, compact, err := sessionRequestParameters(r, s.Store.Location())
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	sel, err := s.selection(r.URL.Query())
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	if !sel.codexOnly() {
-		s.handleMixedSessionPage(w, r, sel, filter, limit, offset, compact, onlyEstimates)
-		return
-	}
-	key, items, estimates, timing, err := s.sessionPage(r.Context(), filter, limit, offset, compact, onlyEstimates || includeSessionEstimates(r))
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	w.Header().Set("Server-Timing", timing)
-	// An empty page is an empty list, never null.
-	if items == nil {
-		items = []store.SessionRow{}
-	}
-	var response any = items
-	if onlyEstimates {
-		response = append([]sessionEstimateResponseItem{}, estimates...)
-	} else if includeSessionEstimates(r) {
-		bySession := make(map[string]pricing.Estimate, len(estimates))
-		for _, item := range estimates {
-			bySession[item.SessionID] = item.Estimate
-		}
-		merged := make([]sessionResponseItem, 0, len(items))
-		for _, item := range items {
-			merged = append(merged, sessionResponseItem{SessionRow: item, Estimate: bySession[item.SessionID]})
-		}
-		response = merged
-	}
-	// The same form as combinedRevision for Codex alone.
-	writeJSON(w, http.StatusOK, map[string]any{"items": response, "data_revision": formatRevision(key.Revision)})
+// page is the part of a list a request asks for.
+func page(query url.Values, length, most int) (from, to int) {
+	from = min(number(query, "offset", 0, math.MaxInt), length)
+	return from, min(from+number(query, "limit", min(100, most), most), length)
 }

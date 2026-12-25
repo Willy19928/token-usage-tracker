@@ -1,0 +1,43 @@
+name: Release
+
+# A version tag builds the release files and leaves them in a draft release.
+# The draft is published by hand once its files have been tested.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch: # to run it again on a tag
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Check that the tag names the program's version
+        run: grep -qF "\"${GITHUB_REF_NAME#v}\"" <(grep -E '^\s*(var )?Version\s*=' internal/app/app.go)
+
+      - name: Test and build
+        run: bash scripts/build.sh
+
+      - name: Put the files in a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft || echo none)"
+          case "$draft" in
+            none) gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Token Usage ${GITHUB_REF_NAME#v}" --notes "" dist/* ;;
+            true) gh release upload "$GITHUB_REF_NAME" --clobber dist/* ;;
+            *) echo "::error::$GITHUB_REF_NAME is already published"; exit 1 ;;
+          esac

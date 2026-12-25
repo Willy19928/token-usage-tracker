@@ -11,6 +11,33 @@ import (
 	"tokenusage/internal/pricing"
 )
 
+// DatedOverride is a user-entered date-effective rate (USD per million tokens)
+// kept in the ledger state table. valid_to is exclusive.
+type DatedOverride struct {
+	Model string `json:"model"`
+	// AliasOf prices the model as this built-in model, following its dated
+	// rates. Unpriced keeps the model unpriced instead of mapping it
+	// automatically. Rows with either carry no dates, threshold or rates.
+	AliasOf         string   `json:"alias_of,omitempty"`
+	Unpriced        bool     `json:"unpriced,omitempty"`
+	ValidFrom       string   `json:"valid_from"`
+	ValidTo         *string  `json:"valid_to"`
+	MinPromptTokens int64    `json:"min_prompt_tokens"`
+	Input           float64  `json:"input"`
+	Output          float64  `json:"output"`
+	CacheRead       float64  `json:"cache_read"`
+	CacheWrite      float64  `json:"cache_write"`
+	CacheWrite1h    *float64 `json:"cache_write_1h,omitempty"`
+}
+
+func (l *ledgerDB) overrides(ctx context.Context) ([]DatedOverride, error) {
+	rows := []DatedOverride{}
+	if _, err := l.state(ctx, "pricing-overrides", &rows); err != nil {
+		return nil, fmt.Errorf("讀取自訂單價: %w", err)
+	}
+	return rows, nil
+}
+
 // RateCard is one built-in rate row in USD per million tokens, as shown in the
 // pricing dialog. CacheWrite1h is set only where the source prices it apart.
 type RateCard struct {
@@ -49,48 +76,6 @@ type PricingInfo struct {
 	UnpricedTotal int64                 `json:"unpriced_tokens"`
 }
 
-const (
-	anthropicPricingSource = "https://platform.claude.com/docs/en/about-claude/pricing"
-	geminiPricingSource    = "https://ai.google.dev/gemini-api/docs/pricing"
-)
-
-// rateRow is one built-in rate in USD per million tokens, effective from
-// ValidFrom for a request whose prompt reaches MinPromptTokens. Write1h is
-// the one-hour cache write, for a ledger that prices it apart.
-type rateRow struct {
-	Model                                         string
-	ValidFrom                                     time.Time
-	MinPromptTokens                               int64
-	Input, Output, CacheRead, CacheWrite, Write1h float64
-	source                                        string
-}
-
-// fromSource copies rows tagged with the price page they were checked against.
-func fromSource(source string, rows []rateRow) []rateRow {
-	out := make([]rateRow, len(rows))
-	for index, row := range rows {
-		row.source = source
-		out[index] = row
-	}
-	return out
-}
-
-// rate returns the newest row for key in effect at at whose prompt
-// threshold is met. Each ledger counts its own prompt size.
-func (m modelRules) rate(key string, at time.Time, prompt int64) *rateRow {
-	var card *rateRow
-	for index := range m.rates {
-		c := &m.rates[index]
-		if c.Model != key || c.ValidFrom.After(at) || prompt < c.MinPromptTokens {
-			continue
-		}
-		if card == nil || c.ValidFrom.After(card.ValidFrom) || (c.ValidFrom.Equal(card.ValidFrom) && c.MinPromptTokens > card.MinPromptTokens) {
-			card = c
-		}
-	}
-	return card
-}
-
 // catalog lists the built-in rates as the pricing dialog shows them.
 func (m modelRules) catalog(separate1h bool) []RateCard {
 	out := make([]RateCard, 0, len(m.rates))
@@ -123,13 +108,14 @@ func (m modelRules) catalog(separate1h bool) []RateCard {
 
 // Pricing reports the built-in rates, saved overrides and currently unpriced
 // usage of this ledger.
-func (p *Provider) Pricing(ctx context.Context) PricingInfo {
-	info := PricingInfo{
-		Provider: p.Name, Label: p.Label, Currency: "USD", Overrides: p.ledger.overrides(ctx),
-		Separate1h: p.separate1h, Catalog: p.rules.catalog(p.separate1h), Notes: p.notes,
+func (p *Provider) Pricing(ctx context.Context) (PricingInfo, error) {
+	overrides, err := p.ledger.overrides(ctx)
+	if err != nil {
+		return PricingInfo{}, err
 	}
-	if info.Overrides == nil {
-		info.Overrides = []DatedOverride{}
+	info := PricingInfo{
+		Provider: p.Name, Label: p.Label, Currency: "USD", Overrides: overrides,
+		Separate1h: p.separate1h, Catalog: p.rules.catalog(p.separate1h), Notes: p.notes,
 	}
 	groups := map[[2]string]*UnpricedModel{}
 	type usageCount struct{ requests, tokens int64 }
@@ -195,7 +181,7 @@ func (p *Provider) Pricing(ctx context.Context) PricingInfo {
 		}
 		return info.AutoMapped[i].Model < info.AutoMapped[j].Model
 	})
-	return info
+	return info, nil
 }
 
 // SetOverrides validates and replaces this ledger's user-entered rates, then
@@ -260,15 +246,7 @@ func (p *Provider) SetOverrides(ctx context.Context, rows []DatedOverride) error
 		}
 		clean = append(clean, row)
 	}
-	tx, err := p.ledger.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := putState(ctx, tx, "pricing-overrides", clean); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
+	if err := putState(ctx, p.ledger.db, "pricing-overrides", clean); err != nil {
 		return err
 	}
 	return p.Reload(ctx)

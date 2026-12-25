@@ -1,15 +1,25 @@
 package pricing
 
 import (
+	"cmp"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
 	"tokenusage/internal/model"
 )
 
+// Cost is what a request costs in nano-USD. Without a price, Priced is false
+// and the reason says why.
+type Cost struct {
+	Priced             bool
+	Nano               int64
+	ReasonKind, Reason string
+}
+
+// UnpricedReason is why some tokens are left out of an estimate.
 type UnpricedReason struct {
 	Kind   string `json:"kind"`
 	Model  string `json:"model,omitempty"`
@@ -17,20 +27,16 @@ type UnpricedReason struct {
 	Detail string `json:"detail"`
 }
 
+// Estimate is what usage would cost at public API prices, with Fast mode at
+// its credit multiplier.
 type Estimate struct {
-	RegularModeUSD     string           `json:"regular_mode_usd"`
-	FastModeUSD        string           `json:"fast_mode_usd"`
-	StandardBaseUSD    string           `json:"standard_base_usd"`
-	FastSurchargeUSD   string           `json:"fast_surcharge_usd"`
-	USD                string           `json:"usd"`
-	RegularInputUSD    string           `json:"regular_input_usd"`
-	CachedInputUSD     string           `json:"cached_input_usd"`
-	CacheWriteInputUSD string           `json:"cache_write_input_usd"`
-	OutputUSD          string           `json:"output_usd"`
-	PricedTokens       int64            `json:"priced_tokens"`
-	UnpricedTokens     int64            `json:"unpriced_tokens"`
-	CoverageRatio      float64          `json:"coverage_ratio"`
-	Reasons            []UnpricedReason `json:"reasons,omitempty"`
+	USD            string           `json:"usd"`
+	RegularModeUSD string           `json:"regular_mode_usd"`
+	FastModeUSD    string           `json:"fast_mode_usd"`
+	PricedTokens   int64            `json:"priced_tokens"`
+	UnpricedTokens int64            `json:"unpriced_tokens"`
+	CoverageRatio  float64          `json:"coverage_ratio"`
+	Reasons        []UnpricedReason `json:"reasons,omitempty"`
 }
 
 type ReportPoint struct {
@@ -50,169 +56,85 @@ type ModelEstimate struct {
 
 type Report struct {
 	FastRulesAsOf string          `json:"fast_rules_as_of"`
-	Modes         model.ModeUsage `json:"modes"`
-	Basis         string          `json:"basis"`
-	Currency      string          `json:"currency"`
 	CatalogAsOf   string          `json:"catalog_as_of"`
-	Bucket        string          `json:"bucket"`
+	Modes         model.ModeUsage `json:"modes"`
 	Summary       Estimate        `json:"summary"`
 	Points        []ReportPoint   `json:"points"`
 	Models        []ModelEstimate `json:"models"`
 }
 
+// Builder adds up the cost of requests, in all, by day and by model.
 type Builder struct {
 	location  *time.Location
-	basis     string
 	overrides map[string]Override
 	summary   aggregate
 	points    map[string]*aggregate
 	models    map[string]*aggregate
 }
 
-type aggregate struct {
-	modes                                                  model.ModeUsage
-	regularModeNano, fastModeNano, baseNano, surchargeNano int64
-	usage                                                  model.TokenUsage
-	regularNano                                            int64
-	cachedNano                                             int64
-	cacheWriteNano                                         int64
-	outputNano                                             int64
-	totalNano                                              int64
-	pricedTokens                                           int64
-	unpricedTokens                                         int64
-	totalTokens                                            int64
-	reasons                                                map[string]UnpricedReason
+// NewBuilder prices with the user's overrides and dates usage in loc.
+func NewBuilder(overrides map[string]Override, loc *time.Location) *Builder {
+	return &Builder{location: loc, overrides: overrides, points: map[string]*aggregate{}, models: map[string]*aggregate{}}
 }
 
-type evaluatedEvent struct {
-	mode                    string
-	baseNano, surchargeNano int64
-	usage                   model.TokenUsage
-	regularNano             int64
-	cachedNano              int64
-	cacheWriteNano          int64
-	outputNano              int64
-	pricedTokens            int64
-	unpricedTokens          int64
-	reasons                 []UnpricedReason
-}
-
-func NewBuilder(overrides map[string]Override) (*Builder, error) {
-	normalized, err := NormalizeOverrides(overrides)
-	if err != nil {
-		return nil, err
-	}
-	return &Builder{
-		overrides: normalized, basis: Basis, location: time.Local,
-		points: map[string]*aggregate{},
-		models: map[string]*aggregate{},
-	}, nil
-}
-
+// Add prices a Codex request.
 func (b *Builder) Add(event model.UsageEvent) error {
-	evaluated, err := evaluateWithBasis(event, b.overrides, b.basis)
+	priced, err := evaluate(event, b.overrides)
 	if err != nil {
 		return err
 	}
-	return b.addEvaluated(event, evaluated)
+	return b.add(event, priced)
 }
 
-// ExternalCost is a cost evaluated by another provider's own date-effective
-// rate card (Claude Code, Antigravity). Amounts are nano-USD.
-type ExternalCost struct {
-	Priced                                  bool
-	RegularNano, CachedNano, CacheWriteNano int64
-	OutputNano                              int64
-	ReasonKind, Reason                      string
+// AddCost takes a request in at the cost its own source gave it, which holds
+// any speed multiplier already.
+func (b *Builder) AddCost(event model.UsageEvent, cost Cost) error {
+	out := evaluated{usage: event.Usage, mode: event.ServiceMode.Normalized().ServiceMode}
+	if cost.Priced {
+		out.nano, out.priced = cost.Nano, event.Usage.Total
+	} else {
+		out.leaveOut(max(event.Usage.Total, 0), cost.ReasonKind, event.Model, cost.Reason)
+	}
+	return b.add(event, out)
 }
 
-// AddExternal aggregates an event priced outside the Codex catalog. Those
-// rates already include any speed multiplier, so no Fast weighting applies.
-func (b *Builder) AddExternal(event model.UsageEvent, cost ExternalCost) error {
-	out := evaluatedEvent{usage: event.Usage, mode: event.ServiceMode.Normalized().ServiceMode}
-	if !cost.Priced {
-		out.unpricedTokens = max(event.Usage.Total, 0)
-		out.reasons = []UnpricedReason{{Kind: cost.ReasonKind, Model: event.Model, Tokens: out.unpricedTokens, Detail: cost.Reason}}
-		return b.addEvaluated(event, out)
-	}
-	out.regularNano, out.cachedNano, out.cacheWriteNano, out.outputNano = cost.RegularNano, cost.CachedNano, cost.CacheWriteNano, cost.OutputNano
-	out.pricedTokens = event.Usage.Total
-	for _, n := range []int64{cost.RegularNano, cost.CachedNano, cost.CacheWriteNano, cost.OutputNano} {
-		var err error
-		if out.baseNano, err = checkedAdd(out.baseNano, n); err != nil {
-			return err
-		}
-	}
-	return b.addEvaluated(event, out)
-}
-
-func (b *Builder) addEvaluated(event model.UsageEvent, evaluated evaluatedEvent) error {
-	if err := b.summary.add(evaluated); err != nil {
-		return err
-	}
-	modelKey := strings.TrimSpace(event.Model)
-	if modelKey == "" {
-		modelKey = "未知模型"
-	}
-	modelAggregate := b.models[modelKey]
-	if modelAggregate == nil {
-		modelAggregate = &aggregate{}
-		b.models[modelKey] = modelAggregate
-	}
-	if err := modelAggregate.add(evaluated); err != nil {
-		return err
-	}
+func (b *Builder) add(event model.UsageEvent, priced evaluated) error {
+	to := []*aggregate{&b.summary, at(b.models, cmp.Or(strings.TrimSpace(event.Model), model.Unknown))}
 	if !event.Timestamp.IsZero() {
-		date := event.LocalDate
-		if date == "" {
-			date = event.Timestamp.In(b.Location()).Format("2006-01-02")
-		}
-		pointAggregate := b.points[date]
-		if pointAggregate == nil {
-			pointAggregate = &aggregate{}
-			b.points[date] = pointAggregate
-		}
-		if err := pointAggregate.add(evaluated); err != nil {
+		to = append(to, at(b.points, cmp.Or(event.LocalDate, event.Timestamp.In(b.location).Format(time.DateOnly))))
+	}
+	for _, sum := range to {
+		if err := sum.add(priced); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+func at(sums map[string]*aggregate, key string) *aggregate {
+	if sums[key] == nil {
+		sums[key] = &aggregate{}
+	}
+	return sums[key]
+}
+
 func (b *Builder) Report() Report {
-	pointKeys := make([]string, 0, len(b.points))
-	for key := range b.points {
-		pointKeys = append(pointKeys, key)
-	}
-	sort.Strings(pointKeys)
-	points := make([]ReportPoint, 0, len(pointKeys))
-	loc := b.location
-	if loc == nil {
-		loc = time.Local
-	}
-	for _, key := range pointKeys {
-		item := b.points[key]
+	points := make([]ReportPoint, 0, len(b.points))
+	for date, sum := range b.points {
 		// A point starts at its local midnight, as the days without usage do.
-		pointTime, _ := time.ParseInLocation("2006-01-02", key, loc)
-		points = append(points, ReportPoint{
-			Date: key, Time: pointTime.UTC(),
-			Usage: item.usage, Modes: item.modes, Estimate: item.estimate(),
-		})
+		start, _ := time.ParseInLocation(time.DateOnly, date, b.location)
+		points = append(points, ReportPoint{Date: date, Time: start.UTC(), Usage: sum.usage, Modes: sum.modes, Estimate: sum.estimate()})
 	}
+	slices.SortFunc(points, func(a, b ReportPoint) int { return cmp.Compare(a.Date, b.Date) })
 	models := make([]ModelEstimate, 0, len(b.models))
-	for key, item := range b.models {
-		models = append(models, ModelEstimate{Key: key, Usage: item.usage, Modes: item.modes, Estimate: item.estimate()})
+	for name, sum := range b.models {
+		models = append(models, ModelEstimate{Key: name, Usage: sum.usage, Modes: sum.modes, Estimate: sum.estimate()})
 	}
-	sort.Slice(models, func(i, j int) bool {
-		if models[i].Usage.Total == models[j].Usage.Total {
-			return models[i].Key < models[j].Key
-		}
-		return models[i].Usage.Total > models[j].Usage.Total
+	slices.SortFunc(models, func(a, b ModelEstimate) int {
+		return cmp.Or(cmp.Compare(b.Usage.Total, a.Usage.Total), cmp.Compare(a.Key, b.Key))
 	})
-	return Report{
-		Basis: b.basis, FastRulesAsOf: FastRulesAsOf, Modes: b.summary.modes, Currency: Currency, CatalogAsOf: CatalogAsOf, Bucket: "day",
-		Summary: b.summary.estimate(), Points: points, Models: models,
-	}
+	return Report{FastRulesAsOf: FastRulesAsOf, CatalogAsOf: CatalogAsOf,
+		Modes: b.summary.modes, Summary: b.summary.estimate(), Points: points, Models: models}
 }
 
 // FillDaily inserts quiet zero-value points for local natural days. The until
@@ -226,313 +148,210 @@ func FillDaily(report Report, since, until, now time.Time, loc *time.Location) (
 	if !since.IsZero() {
 		start = localDay(since)
 	} else if len(report.Points) > 0 {
-		start, _ = time.ParseInLocation("2006-01-02", report.Points[0].Date, loc)
+		start, _ = time.ParseInLocation(time.DateOnly, report.Points[0].Date, loc)
 	}
 	if start.IsZero() {
 		return report, nil
 	}
-	var end time.Time
-	if until.IsZero() {
-		end = localDay(now).AddDate(0, 0, 1)
-	} else {
-		end = localDay(until)
-		localUntil := until.In(loc)
-		if !localUntil.Equal(end) {
+	end := localDay(now).AddDate(0, 0, 1)
+	if !until.IsZero() {
+		if end = localDay(until); !until.Equal(end) {
 			end = end.AddDate(0, 0, 1)
-		}
-	}
-	if !end.After(start) {
-		report.Points = []ReportPoint{}
-		return report, nil
-	}
-	const maxPoints = 5000
-	days := 0
-	for day := start; day.Before(end); day = day.AddDate(0, 0, 1) {
-		days++
-		if days > maxPoints {
-			return Report{}, fmt.Errorf("每日費用範圍超過 %d 天", maxPoints)
 		}
 	}
 	existing := make(map[string]ReportPoint, len(report.Points))
 	for _, point := range report.Points {
 		existing[point.Date] = point
 	}
-	points := make([]ReportPoint, 0, days)
+	const maxPoints = 5000
+	points := []ReportPoint{}
 	for day := start; day.Before(end); day = day.AddDate(0, 0, 1) {
-		date := day.Format("2006-01-02")
-		if point, ok := existing[date]; ok {
-			points = append(points, point)
-			continue
+		if len(points) == maxPoints {
+			return Report{}, fmt.Errorf("每日費用範圍超過 %d 天", maxPoints)
 		}
-		points = append(points, ReportPoint{
-			Date:     date,
-			Time:     day.UTC(),
-			Estimate: aggregate{}.estimate(),
-		})
+		date := day.Format(time.DateOnly)
+		point, ok := existing[date]
+		if !ok {
+			point = ReportPoint{Date: date, Time: day.UTC(), Estimate: aggregate{}.estimate()}
+		}
+		points = append(points, point)
 	}
 	report.Points = points
 	return report, nil
 }
 
-func evaluateEvent(event model.UsageEvent, overrides map[string]Override) (evaluatedEvent, error) {
-	usage := event.Usage
-	out := evaluatedEvent{usage: usage}
-	modelName := strings.TrimSpace(event.Model)
-	if !usage.NonNegative() {
-		out.unpricedTokens = max(usage.Total, 0)
-		out.reasons = append(out.reasons, UnpricedReason{
-			Kind: "invalid_token_categories", Model: modelName, Tokens: out.unpricedTokens,
-			Detail: "Token 分類關係不一致，未參與費用估算",
-		})
-		return out, nil
-	}
-	categoryTotal, addErr := checkedAdd(usage.Input, usage.Output)
-	if addErr != nil {
-		return out, fmt.Errorf("Input 與 Output Token 合計溢出: %w", addErr)
-	}
-	if usage.Total == 0 && categoryTotal > 0 {
-		usage.Total = categoryTotal
-		out.usage.Total = categoryTotal
-	}
-	total := usage.Total
-	if usage.CachedInput > usage.Input || usage.CacheWriteInput > usage.Input-usage.CachedInput ||
-		usage.ReasoningOutput > usage.Output {
-		out.unpricedTokens = max(total, 0)
-		out.reasons = append(out.reasons, UnpricedReason{
-			Kind: "invalid_token_categories", Model: modelName, Tokens: out.unpricedTokens,
-			Detail: "Token 分類關係不一致，未參與費用估算",
-		})
-		return out, nil
-	}
-	if usage.Input == 0 && usage.Output == 0 && total > 0 {
-		// Zero-cost usage needs no category split; explicit paid overrides still
-		// require one. Invalid/contradictory categories are rejected above.
-		rate, found, err := Resolve(modelName, overrides)
-		if err != nil {
-			return out, err
-		}
-		if found && rate.InputNanoPerToken == 0 && rate.CachedNanoPerToken == 0 &&
-			rate.CacheWriteNanoPerToken != nil && *rate.CacheWriteNanoPerToken == 0 && rate.OutputNanoPerToken == 0 {
-			out.pricedTokens = total
-			return out, nil
-		}
-		out.unpricedTokens = total
-		out.reasons = append(out.reasons, UnpricedReason{
-			Kind: "missing_token_categories", Model: modelName, Tokens: total,
-			Detail: "只有累計總量，缺少 Input 與 Output 拆分",
-		})
-		return out, nil
-	}
-	if usage.Total > 0 && usage.Total != categoryTotal {
-		out.unpricedTokens = total
-		out.reasons = append(out.reasons, UnpricedReason{
-			Kind: "invalid_token_categories", Model: modelName, Tokens: total,
-			Detail: "Token 分類關係不一致，未參與費用估算",
-		})
-		return out, nil
-	}
-	rate, found, err := Resolve(modelName, overrides)
-	if err != nil {
-		return out, err
-	}
-	if !found {
-		out.unpricedTokens = total
-		out.reasons = append(out.reasons, UnpricedReason{
-			Kind: "unknown_model", Model: modelName, Tokens: total,
-			Detail: "沒有公開 API 單價或本機定價覆寫",
-		})
-		return out, nil
-	}
-	regularTokens := usage.Input - usage.CachedInput - usage.CacheWriteInput
-	regularCost, err := tokenCost(regularTokens, rate.InputNanoPerToken, 1, 1)
-	if err != nil {
-		return out, err
-	}
-	cachedCost, err := tokenCost(usage.CachedInput, rate.CachedNanoPerToken, 1, 1)
-	if err != nil {
-		return out, err
-	}
-	outputCost, err := tokenCost(usage.Output, rate.OutputNanoPerToken, 1, 1)
-	if err != nil {
-		return out, err
-	}
-	out.regularNano = regularCost
-	out.cachedNano = cachedCost
-	out.outputNano = outputCost
-	out.pricedTokens = regularTokens + usage.CachedInput + usage.Output
-	if usage.CacheWriteInput > 0 {
-		if rate.CacheWriteNanoPerToken == nil {
-			out.unpricedTokens += usage.CacheWriteInput
-			out.reasons = append(out.reasons, UnpricedReason{
-				Kind: "cache_write_rate_missing", Model: modelName, Tokens: usage.CacheWriteInput,
-				Detail: "官方模型頁未公開 Cache Write 單價",
-			})
-		} else {
-			writeCost, writeErr := tokenCost(usage.CacheWriteInput, *rate.CacheWriteNanoPerToken, 1, 1)
-			if writeErr != nil {
-				return out, writeErr
-			}
-			out.cacheWriteNano = writeCost
-			out.pricedTokens += usage.CacheWriteInput
-		}
-	}
-	return out, nil
+// evaluated is what one request adds to an estimate.
+type evaluated struct {
+	usage            model.TokenUsage
+	mode             string
+	nano             int64
+	priced, unpriced int64
+	reasons          []UnpricedReason
 }
 
-func (a *aggregate) add(event evaluatedEvent) error {
-	var err error
-	if a.usage, err = addUsage(a.usage, event.usage); err != nil {
-		return err
+func (e *evaluated) leaveOut(tokens int64, kind, name, detail string) {
+	e.unpriced += tokens
+	e.reasons = append(e.reasons, UnpricedReason{Kind: kind, Model: name, Tokens: tokens, Detail: detail})
+}
+
+// evaluate prices a Codex request at the short-context API prices of its
+// model. An error means that its numbers are too large to add up.
+func evaluate(event model.UsageEvent, overrides map[string]Override) (evaluated, error) {
+	usage, name := event.Usage, strings.TrimSpace(event.Model)
+	out := evaluated{usage: usage, mode: event.ServiceMode.Normalized().ServiceMode}
+	invalid := func() (evaluated, error) {
+		out.leaveOut(max(usage.Total, 0), "invalid_token_categories", name, "Token 分類關係不一致，未參與費用估算")
+		return out, nil
 	}
-	if a.regularNano, err = checkedAdd(a.regularNano, event.regularNano); err != nil {
-		return err
+	if !usage.NonNegative() {
+		return invalid()
 	}
-	if a.cachedNano, err = checkedAdd(a.cachedNano, event.cachedNano); err != nil {
-		return err
-	}
-	if a.cacheWriteNano, err = checkedAdd(a.cacheWriteNano, event.cacheWriteNano); err != nil {
-		return err
-	}
-	if a.outputNano, err = checkedAdd(a.outputNano, event.outputNano); err != nil {
-		return err
-	}
-	eventNano, err := checkedAdd(event.regularNano, event.cachedNano)
+	split, err := checkedAdd(usage.Input, usage.Output)
 	if err != nil {
-		return err
+		return out, fmt.Errorf("Input 與 Output Token 合計溢出: %w", err)
 	}
-	eventNano, err = checkedAdd(eventNano, event.cacheWriteNano)
-	if err != nil {
-		return err
+	if usage.Total == 0 {
+		usage.Total, out.usage.Total = split, split
 	}
-	eventNano, err = checkedAdd(eventNano, event.outputNano)
-	if err != nil {
-		return err
+	if usage.CachedInput > usage.Input || usage.CacheWriteInput > usage.Input-usage.CachedInput ||
+		usage.ReasoningOutput > usage.Output || (split > 0 && split != usage.Total) {
+		return invalid()
 	}
-	if a.totalNano, err = checkedAdd(a.totalNano, eventNano); err != nil {
-		return err
+	rate, found := Resolve(name, overrides)
+	if split == 0 && usage.Total > 0 {
+		// A free model needs no split to price a bare total; a paid one does.
+		if found && rate.free() {
+			out.priced = usage.Total
+		} else {
+			out.leaveOut(usage.Total, "missing_token_categories", name, "只有累計總量，缺少 Input 與 Output 拆分")
+		}
+		return out, nil
 	}
-	a.modes.Add(event.usage, event.mode)
-	modeAmount := &a.regularModeNano
-	if event.mode == model.ModeFast {
-		modeAmount = &a.fastModeNano
+	if !found {
+		out.leaveOut(usage.Total, "unknown_model", name, "沒有公開 API 單價或本機定價覆寫")
+		return out, nil
 	}
-	if *modeAmount, err = checkedAdd(*modeAmount, eventNano); err != nil {
-		return err
+	weight := multiple{1, 1}
+	if out.mode == model.ModeFast && !rate.free() {
+		weight = rate.Fast
 	}
-	if a.baseNano, err = checkedAdd(a.baseNano, event.baseNano); err != nil {
-		return err
+	add := func(tokens, nanoPerToken int64) {
+		if err != nil || tokens == 0 {
+			return
+		}
+		out.priced += tokens
+		if nanoPerToken > math.MaxInt64/tokens {
+			err = fmt.Errorf("費用計算溢出")
+			return
+		}
+		var cost int64
+		if cost, err = weight.of(tokens * nanoPerToken); err == nil {
+			out.nano, err = checkedAdd(out.nano, cost)
+		}
 	}
-	if a.surchargeNano, err = checkedAdd(a.surchargeNano, event.surchargeNano); err != nil {
-		return err
+	add(usage.Input-usage.CachedInput-usage.CacheWriteInput, rate.Input)
+	add(usage.CachedInput, rate.Cached)
+	add(usage.Output, rate.Output)
+	if rate.CacheWrite != nil {
+		add(usage.CacheWriteInput, *rate.CacheWrite)
+	} else if usage.CacheWriteInput > 0 {
+		out.leaveOut(usage.CacheWriteInput, "cache_write_rate_missing", name, "官方模型頁未公開 Cache Write 單價")
 	}
-	if a.pricedTokens, err = checkedAdd(a.pricedTokens, event.pricedTokens); err != nil {
-		return err
+	if err == nil && weight == (multiple{}) && out.priced > 0 {
+		out.leaveOut(out.priced, "fast_multiplier_missing", name, "沒有已確認的 ChatGPT Codex Fast 額度倍率")
+		out.priced = 0
 	}
-	if a.unpricedTokens, err = checkedAdd(a.unpricedTokens, event.unpricedTokens); err != nil {
-		return err
+	return out, err
+}
+
+// multiple is a multiplier as a fraction; its zero value is an unknown one.
+type multiple struct{ numerator, denominator int64 }
+
+// of is the amount times the multiple, rounded half up; an unknown multiple
+// gives nothing.
+func (m multiple) of(amount int64) (int64, error) {
+	if m.denominator == 0 {
+		return 0, nil
 	}
-	eventTokens, err := checkedAdd(event.pricedTokens, event.unpricedTokens)
-	if err != nil {
-		return err
+	if amount > math.MaxInt64/m.numerator {
+		return 0, fmt.Errorf("費用計算溢出")
 	}
-	if a.totalTokens, err = checkedAdd(a.totalTokens, eventTokens); err != nil {
-		return err
+	amount *= m.numerator
+	whole, rest := amount/m.denominator, amount%m.denominator
+	if rest >= m.denominator-rest {
+		whole++
 	}
-	if len(event.reasons) > 0 && a.reasons == nil {
-		a.reasons = map[string]UnpricedReason{}
+	return whole, nil
+}
+
+// aggregate adds up evaluated requests.
+type aggregate struct {
+	usage                 model.TokenUsage
+	modes                 model.ModeUsage
+	regularNano, fastNano int64
+	priced, unpriced      int64
+	reasons               map[UnpricedReason]int64 // tokens by reason
+}
+
+func (a *aggregate) add(e evaluated) error {
+	nano := &a.regularNano
+	if e.mode == model.ModeFast {
+		nano = &a.fastNano
 	}
-	for _, reason := range event.reasons {
-		key := reason.Kind + "\x00" + reason.Model + "\x00" + reason.Detail
-		current := a.reasons[key]
-		current.Kind, current.Model, current.Detail = reason.Kind, reason.Model, reason.Detail
-		current.Tokens, err = checkedAdd(current.Tokens, reason.Tokens)
-		if err != nil {
+	for _, sum := range []struct {
+		to    *int64
+		value int64
+	}{
+		{&a.usage.Input, e.usage.Input}, {&a.usage.CachedInput, e.usage.CachedInput},
+		{&a.usage.CacheWriteInput, e.usage.CacheWriteInput}, {&a.usage.Output, e.usage.Output},
+		{&a.usage.ReasoningOutput, e.usage.ReasoningOutput}, {&a.usage.Total, e.usage.Total},
+		{nano, e.nano}, {&a.priced, e.priced}, {&a.unpriced, e.unpriced},
+	} {
+		var err error
+		if *sum.to, err = checkedAdd(*sum.to, sum.value); err != nil {
 			return err
 		}
-		a.reasons[key] = current
+	}
+	if _, err := checkedAdd(a.regularNano, a.fastNano); err != nil {
+		return err
+	}
+	a.modes.Add(e.usage, e.mode)
+	for _, reason := range e.reasons {
+		if a.reasons == nil {
+			a.reasons = map[UnpricedReason]int64{}
+		}
+		tokens := reason.Tokens
+		reason.Tokens = 0
+		a.reasons[reason] += tokens
 	}
 	return nil
 }
 
 func (a aggregate) estimate() Estimate {
-	coverage := 0.0
-	if a.totalTokens > 0 {
-		coverage = float64(a.pricedTokens) / float64(a.totalTokens)
+	out := Estimate{
+		USD: formatNanoUSD(a.regularNano + a.fastNano), RegularModeUSD: formatNanoUSD(a.regularNano), FastModeUSD: formatNanoUSD(a.fastNano),
+		PricedTokens: a.priced, UnpricedTokens: a.unpriced,
 	}
-	reasons := make([]UnpricedReason, 0, len(a.reasons))
-	for _, reason := range a.reasons {
-		reasons = append(reasons, reason)
+	if total := a.priced + a.unpriced; total > 0 {
+		out.CoverageRatio = float64(a.priced) / float64(total)
 	}
-	sort.Slice(reasons, func(i, j int) bool {
-		if reasons[i].Tokens == reasons[j].Tokens {
-			if reasons[i].Kind == reasons[j].Kind {
-				return reasons[i].Model < reasons[j].Model
-			}
-			return reasons[i].Kind < reasons[j].Kind
-		}
-		return reasons[i].Tokens > reasons[j].Tokens
+	for reason, tokens := range a.reasons {
+		reason.Tokens = tokens
+		out.Reasons = append(out.Reasons, reason)
+	}
+	slices.SortFunc(out.Reasons, func(a, b UnpricedReason) int {
+		return cmp.Or(cmp.Compare(b.Tokens, a.Tokens), cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Model, b.Model), cmp.Compare(a.Detail, b.Detail))
 	})
-	return Estimate{
-		RegularModeUSD: formatNanoUSD(a.regularModeNano), FastModeUSD: formatNanoUSD(a.fastModeNano), StandardBaseUSD: formatNanoUSD(a.baseNano), FastSurchargeUSD: formatNanoUSD(a.surchargeNano),
-		USD: formatNanoUSD(a.totalNano), RegularInputUSD: formatNanoUSD(a.regularNano),
-		CachedInputUSD: formatNanoUSD(a.cachedNano), CacheWriteInputUSD: formatNanoUSD(a.cacheWriteNano),
-		OutputUSD: formatNanoUSD(a.outputNano), PricedTokens: a.pricedTokens,
-		UnpricedTokens: a.unpricedTokens, CoverageRatio: coverage, Reasons: reasons,
-	}
-}
-
-func tokenCost(tokens, nanoPerToken, numerator, denominator int64) (int64, error) {
-	if tokens < 0 || nanoPerToken < 0 || numerator <= 0 || denominator <= 0 {
-		return 0, fmt.Errorf("無效費用計算參數")
-	}
-	if tokens != 0 && nanoPerToken > math.MaxInt64/tokens {
-		return 0, fmt.Errorf("費用計算溢出")
-	}
-	base := tokens * nanoPerToken
-	if numerator != 1 {
-		if base > math.MaxInt64/numerator {
-			return 0, fmt.Errorf("費用倍率計算溢出")
-		}
-		base *= numerator
-	}
-	if denominator > 1 {
-		quotient, remainder := base/denominator, base%denominator
-		if remainder >= denominator/2+denominator%2 {
-			quotient++
-		}
-		base = quotient
-	}
-	return base, nil
-}
-
-func addUsage(left, right model.TokenUsage) (model.TokenUsage, error) {
-	values := []*int64{&left.Input, &left.CachedInput, &left.CacheWriteInput, &left.Output, &left.ReasoningOutput, &left.Total}
-	additions := []int64{right.Input, right.CachedInput, right.CacheWriteInput, right.Output, right.ReasoningOutput, right.Total}
-	for index := range values {
-		value, err := checkedAdd(*values[index], additions[index])
-		if err != nil {
-			return model.TokenUsage{}, err
-		}
-		*values[index] = value
-	}
-	return left, nil
+	return out
 }
 
 func checkedAdd(left, right int64) (int64, error) {
-	if right > 0 && left > math.MaxInt64-right {
-		return 0, fmt.Errorf("費用或 Token 累計溢出")
-	}
-	if right < 0 && left < math.MinInt64-right {
+	if (right > 0 && left > math.MaxInt64-right) || (right < 0 && left < math.MinInt64-right) {
 		return 0, fmt.Errorf("費用或 Token 累計溢出")
 	}
 	return left + right, nil
 }
 
 func formatNanoUSD(value int64) string {
-	if value < 0 {
-		return "-" + formatNanoUSD(-value)
-	}
 	return fmt.Sprintf("%d.%09d", value/1_000_000_000, value%1_000_000_000)
 }
-
-func (b *Builder) Location() *time.Location { return b.location }

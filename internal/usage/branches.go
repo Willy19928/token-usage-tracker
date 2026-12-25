@@ -1,14 +1,11 @@
 package usage
 
 import (
-	"bufio"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"os"
-	"strconv"
+	"io/fs"
 
 	"tokenusage/internal/model"
 	"tokenusage/internal/store"
@@ -25,97 +22,76 @@ import (
 // requests by turn instead and are left to that logic.
 
 func sessionScoped(cursor *store.FileCursor) bool {
-	return cursor.SessionID != "" && cursor.Accounting.Scope != "turn" && !cursor.Accounting.LegacyHistory
-}
-
-// requestOf returns the request a snapshot reports: the state before it and
-// its size. ok is false when last_token_usage cannot be one request of total.
-func requestOf(total, last model.TokenUsage) (base model.TokenUsage, ok bool) {
-	if last.IsZero() || !validTokenUsage(total) || !validTokenUsage(last) || !total.MonotonicFrom(last) {
-		return model.TokenUsage{}, false
-	}
-	base = total.Sub(last)
-	return base, validTokenUsage(base)
+	return cursor.SessionID != "" && cursor.Accounting.Scope != "turn"
 }
 
 // reconcileSessionSnapshot handles a snapshot whose file does not simply
 // continue from its own previous snapshot, and any snapshot that another file
 // already counted. It reports whether it handled the snapshot; otherwise the
 // ordinary cumulative logic runs.
-func (s *Scanner) reconcileSessionSnapshot(ctx context.Context, env envelope, offset int64, path, home string,
-	meta model.SessionInfo, cursor *store.FileCursor, result *fileScanResult,
-	rawCurrent, current, last model.TokenUsage) (bool, error) {
-	if !sessionScoped(cursor) {
+func (f *fileScan) reconcileSessionSnapshot(ctx context.Context, snap tokenSnapshot) (bool, error) {
+	cursor := &f.cursor
+	if !sessionScoped(cursor) || !snap.request {
 		return false, nil
 	}
-	base, ok := requestOf(rawCurrent, last)
-	if !ok {
-		return false, nil
-	}
-	if err := s.ensureSessionPoints(ctx, cursor.SessionID); err != nil {
+	if err := f.ensureSessionPoints(ctx); err != nil {
 		return false, err
 	}
-	sessionID := cursor.SessionID
-	detached := cursor.InheritedBaseline || cursor.Cumulative.IsZero() || !current.MonotonicFrom(cursor.Cumulative)
-
-	known, err := s.Store.SessionSnapshotKnown(ctx, sessionID, rawCurrent, last)
+	detached := cursor.InheritedBaseline || snap.previous.IsZero() || !snap.state.MonotonicFrom(snap.previous)
+	known, err := f.store.SessionSnapshotKnown(ctx, cursor.SessionID, snap.total, snap.last)
+	if err != nil || !known && !detached {
+		return false, err
+	}
+	// The same request may be counted from another file already. Only usage
+	// between this file's own previous snapshot and that request can then
+	// still be new.
+	gap := !detached && !snap.previous.Equal(snap.base) && snap.base.MonotonicFrom(snap.previous)
+	if known && !gap {
+		f.result.Duplicates++
+		return true, f.followSnapshot(ctx, snap.state)
+	}
+	baseKnown, err := f.store.SessionStateKnown(ctx, cursor.SessionID, snap.base)
 	if err != nil {
 		return false, err
 	}
-	if known {
-		// The same request was counted from another file. Only usage between
-		// this file's own previous snapshot and that request can still be new.
-		if !detached && !cursor.Cumulative.Equal(base) && base.MonotonicFrom(cursor.Cumulative) {
-			baseKnown, err := s.Store.SessionStateKnown(ctx, sessionID, base)
-			if err != nil {
-				return false, err
-			}
-			if !baseKnown {
-				id := stableJSONLEventID(sessionID+"\x00gap", 0, base)
-				if _, err := s.insertCount(ctx, env, offset, path, home, meta, cursor, result, id,
-					base.Sub(cursor.Cumulative), model.ConfidenceExact); err != nil {
-					return false, err
-				}
-				if err := s.Store.RecordSessionPoint(ctx, sessionID, base, model.TokenUsage{}); err != nil {
-					return false, err
-				}
-			} else {
-				result.Duplicates++
-			}
-		} else {
-			result.Duplicates++
+	switch {
+	case known && baseKnown:
+		f.result.Duplicates++
+	case known:
+		id := stableJSONLEventID(cursor.SessionID+"\x00gap", 0, snap.base)
+		if _, err := f.insertCount(ctx, snap, id, snap.base.Sub(snap.previous), model.ConfidenceExact); err != nil {
+			return false, err
 		}
-		return true, s.followSnapshot(ctx, cursor, current)
-	}
-	if !detached {
+		if err := f.store.RecordSessionPoint(ctx, cursor.SessionID, snap.base, model.TokenUsage{}); err != nil {
+			return false, err
+		}
+	case baseKnown:
+		// A new request sent from a state already counted: an undone action
+		// re-sent, or a conversation continued from a restored checkpoint.
+		id := stableJSONLEventID(cursor.SessionID+"\x00branch", 0, snap.total)
+		if _, err := f.insertCount(ctx, snap, id, snap.last, model.ConfidenceExact); err != nil {
+			return false, err
+		}
+		if err := f.store.RecordSessionPoint(ctx, cursor.SessionID, snap.total, snap.last); err != nil {
+			return false, err
+		}
+	default:
 		return false, nil
 	}
-	baseKnown, err := s.Store.SessionStateKnown(ctx, sessionID, base)
-	if err != nil || !baseKnown {
-		return false, err
-	}
-	// A new request sent from a state already counted: an undone action
-	// re-sent, or a conversation continued from a restored checkpoint.
-	id := stableJSONLEventID(sessionID+"\x00branch", 0, rawCurrent)
-	if _, err := s.insertCount(ctx, env, offset, path, home, meta, cursor, result, id, last, model.ConfidenceExact); err != nil {
-		return false, err
-	}
-	if err := s.Store.RecordSessionPoint(ctx, sessionID, rawCurrent, last); err != nil {
-		return false, err
-	}
-	return true, s.followSnapshot(ctx, cursor, current)
+	return true, f.followSnapshot(ctx, snap.state)
 }
 
 // followSnapshot makes this file continue from its own latest snapshot. The
 // session-wide high-water mark only rises.
-func (s *Scanner) followSnapshot(ctx context.Context, cursor *store.FileCursor, current model.TokenUsage) error {
-	cursor.Cumulative = current
+func (f *fileScan) followSnapshot(ctx context.Context, state model.TokenUsage) error {
+	cursor := &f.cursor
+	cursor.Cumulative = state
 	cursor.InheritedBaseline = false
-	progress, segment, ok, err := s.Store.GetSessionProgress(ctx, cursor.SessionID)
+	progress, segment, ok, err := f.store.GetSessionProgress(ctx, cursor.SessionID)
 	if err != nil {
 		return err
 	}
-	if ok && progress.Total >= current.Total {
+	if ok && progress.Total >= state.Total {
 		if segment > cursor.Segment {
 			// The event just counted stays in the earlier segment.
 			cursor.Segment = segment
@@ -123,193 +99,106 @@ func (s *Scanner) followSnapshot(ctx context.Context, cursor *store.FileCursor, 
 		}
 		return nil
 	}
-	return s.Store.PutSessionProgress(ctx, cursor.SessionID, cursor.Segment, current, cursor.Accounting)
+	return f.saveProgress(ctx)
 }
 
 // recordCounted remembers a snapshot that the ordinary logic counted or found
 // already counted, with the state it was counted from.
-func (s *Scanner) recordCounted(ctx context.Context, cursor *store.FileCursor, previous, rawCurrent, last model.TokenUsage) error {
-	if !sessionScoped(cursor) {
+func (f *fileScan) recordCounted(ctx context.Context, snap tokenSnapshot) error {
+	if !sessionScoped(&f.cursor) {
 		return nil
 	}
-	if _, ok := requestOf(rawCurrent, last); !ok {
+	last := snap.last
+	if !snap.request {
 		last = model.TokenUsage{}
 	}
-	if err := s.Store.RecordSessionPoint(ctx, cursor.SessionID, rawCurrent, last); err != nil {
-		return err
-	}
-	return s.Store.RecordSessionPoint(ctx, cursor.SessionID, previous, model.TokenUsage{})
-}
-
-// insertCount books the usage a token count adds, under the event ID given,
-// and leaves the cursor on that event.
-func (s *Scanner) insertCount(ctx context.Context, env envelope, offset int64, path, home string,
-	meta model.SessionInfo, cursor *store.FileCursor, result *fileScanResult,
-	id string, delta model.TokenUsage, confidence string) (model.UsageEvent, error) {
-	if !delta.NonNegative() {
-		return model.UsageEvent{}, &recordError{errors.New("計算出負 Token 增量: " + delta.String())}
-	}
-	timestamp, parseErr := parseTimestamp(env.Timestamp)
-	if parseErr == nil {
-		timestamp = s.recordTime(cursor, cursor.TurnID, timestamp)
-	} else {
-		confidence = model.ConfidenceGapFallback
-		if err := s.Store.AddWarning(ctx, "timestamp", path,
-			"offset="+strconv.FormatInt(offset, 10)+": "+parseErr.Error()+"；事件保留為未歸屬時間"); err != nil {
-			return model.UsageEvent{}, err
-		}
-		result.Warnings++
-	}
-	event := s.fileEvent(cursor, meta, path, home)
-	event.ID, event.Timestamp, event.Segment = id, timestamp, cursor.Segment
-	event.Usage, event.Confidence = delta, confidence
-	if err := s.insertEvent(ctx, event, path, result); err != nil {
-		return event, err
-	}
-	cursor.LastEventID = event.ID
-	return event, nil
-}
-
-// fileEvent is an event with what the file has told so far about a request:
-// whose it is, its turn, and the model and tier in effect.
-func (s *Scanner) fileEvent(cursor *store.FileCursor, meta model.SessionInfo, path, home string) model.UsageEvent {
-	return model.UsageEvent{
-		ObservedAt:  s.Now(),
-		SessionID:   sessionOf(cursor, meta, path),
-		TurnID:      cursor.TurnID,
-		Model:       turnModel(cursor, meta),
-		Source:      firstNonEmpty(cursor.Source, meta.Source, meta.ThreadSource),
-		AgentType:   firstNonEmpty(cursor.AgentType, meta.AgentType, "main"),
-		ProjectPath: firstNonEmpty(cursor.ProjectPath, meta.ProjectPath),
-		ThreadTitle: meta.Title,
-		Provenance:  model.ProvenanceSessionJSONL,
-		CodexHome:   home,
-		ServiceMode: recordMode(cursor),
-	}
-}
-
-// sessionOf is the session a file's usage belongs to; a file that names none
-// is one of its own.
-func sessionOf(cursor *store.FileCursor, meta model.SessionInfo, path string) string {
-	return firstNonEmpty(cursor.SessionID, meta.SessionID, "unknown-"+shortHash(path))
-}
-
-// insertEvent stores an event and counts it as new or as already known.
-func (s *Scanner) insertEvent(ctx context.Context, event model.UsageEvent, path string, result *fileScanResult) error {
-	inserted, err := s.Store.InsertEvent(ctx, event, path)
-	if err != nil {
-		return err
-	}
-	if inserted {
-		result.EventsInserted++
-	} else {
-		result.Duplicates++
-	}
-	return nil
+	return cmp.Or(f.store.RecordSessionPoint(ctx, f.cursor.SessionID, snap.total, last),
+		f.store.RecordSessionPoint(ctx, f.cursor.SessionID, snap.previous, model.TokenUsage{}))
 }
 
 // ensureSessionPoints records, once per session, the snapshots of the
 // session's files that were read before session points existed.
-func (s *Scanner) ensureSessionPoints(ctx context.Context, sessionID string) error {
-	if s.pointsReady == nil {
-		s.pointsReady = map[string]bool{}
-	}
-	if s.pointsReady[sessionID] {
+func (f *fileScan) ensureSessionPoints(ctx context.Context) error {
+	session := f.cursor.SessionID
+	if f.pointsReady[session] {
 		return nil
 	}
-	done, err := s.Store.SessionPointsBackfilled(ctx, sessionID)
+	done, err := f.store.SessionPointsBackfilled(ctx, session)
 	if err != nil {
 		return err
 	}
-	if !done && !s.pointsUnreadable[sessionID] {
-		files, err := s.Store.SessionFileCursors(ctx, sessionID)
+	if !done && !f.pointsUnreadable[session] {
+		complete, err := f.backfillSessionPoints(ctx, session)
 		if err != nil {
 			return err
 		}
-		complete := true
-		for _, file := range files {
-			err := s.recordFilePoints(ctx, sessionID, file)
-			if errors.Is(err, os.ErrNotExist) {
-				// The file may have moved; one found nowhere leaves the
-				// session open for when it turns up.
-				moved, findErr := s.movedRolloutPath(file)
-				if findErr != nil {
-					return findErr
-				}
-				err = os.ErrNotExist
-				if moved != "" {
-					file.Path = moved
-					err = s.recordFilePoints(ctx, sessionID, file)
-				}
-				if errors.Is(err, os.ErrNotExist) {
-					complete = false
-					err = nil
-				}
-			}
-			if err != nil {
-				return err
-			}
-		}
-		if complete {
-			if err := s.Store.MarkSessionPointsBackfilled(ctx, sessionID); err != nil {
-				return err
-			}
-		} else if s.pointsUnreadable != nil {
-			s.pointsUnreadable[sessionID] = true
+		if !complete {
+			f.pointsUnreadable[session] = true
+		} else if err := f.store.MarkSessionPointsBackfilled(ctx, session); err != nil {
+			return err
 		}
 	}
-	s.pointsReady[sessionID] = true
+	f.pointsReady[session] = true
 	return nil
 }
 
-// recordFilePoints records the snapshots of the part of a file that was counted.
-func (s *Scanner) recordFilePoints(ctx context.Context, sessionID string, file store.SessionFileCursor) error {
-	return s.eachFilePoint(ctx, file.Path, max(file.ReplayOffset, 0), file.Offset, func(state, last model.TokenUsage) error {
-		return s.Store.RecordSessionPoint(ctx, sessionID, state, last)
-	})
+// backfillSessionPoints records the snapshots of the session's files as far as
+// they were counted. It is incomplete when a file is found nowhere: that leaves
+// the session open for when it turns up.
+func (f *fileScan) backfillSessionPoints(ctx context.Context, session string) (complete bool, err error) {
+	files, err := f.store.SessionFileCursors(ctx, session)
+	if err != nil {
+		return false, err
+	}
+	record := func(state, last model.TokenUsage) error { return f.store.RecordSessionPoint(ctx, session, state, last) }
+	complete = true
+	for _, file := range files {
+		from := max(file.ReplayOffset, 0)
+		err := eachFilePoint(ctx, file.Path, from, file.Offset, record)
+		if errors.Is(err, fs.ErrNotExist) {
+			// The file may have moved.
+			moved, findErr := f.home.movedTo(file)
+			if findErr != nil {
+				return false, findErr
+			}
+			if moved != "" {
+				err = eachFilePoint(ctx, moved, from, file.Offset, record)
+			}
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			complete = false
+		} else if err != nil {
+			return false, err
+		}
+	}
+	return complete, nil
 }
 
 // eachFilePoint visits the session points the token counts between two offsets
 // of a file stand for.
-func (s *Scanner) eachFilePoint(ctx context.Context, path string, from, to int64, visit func(state, last model.TokenUsage) error) error {
-	reader, err := openRolloutAt(path, from)
+func eachFilePoint(ctx context.Context, path string, from, to int64, visit func(state, last model.TokenUsage) error) error {
+	records, err := OpenRecords(ctx, path, from, to)
 	if err != nil {
 		return err
 	}
-	defer reader.Close()
-	buffered := bufio.NewReaderSize(io.LimitReader(reader, to-from), 64<<10)
-	for {
-		if err := ctx.Err(); err != nil {
+	defer records.Close()
+	for records.Next() {
+		env, ok := records.envelope()
+		var payload eventPayload
+		var info tokenInfo
+		if !ok || env.Type != "event_msg" || json.Unmarshal(env.Payload, &payload) != nil || payload.Type != "token_count" ||
+			isNull(payload.Info) || json.Unmarshal(payload.Info, &info) != nil {
+			continue
+		}
+		total, last := info.Total.usage(), info.Last.usage()
+		if base, ok := requestOf(total, last); ok {
+			err = cmp.Or(visit(total, last), visit(base, model.TokenUsage{}))
+		} else if total.Consistent() {
+			err = visit(total, model.TokenUsage{})
+		}
+		if err != nil {
 			return err
 		}
-		record, consumed, complete, tooLarge, readErr := readSelectiveRecord(buffered, s.MaxRelevantRecord)
-		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return readErr
-		}
-		if consumed == 0 || !complete {
-			return nil
-		}
-		if !tooLarge && len(record) > 0 {
-			var env envelope
-			var payload eventPayload
-			var info tokenInfo
-			if json.Unmarshal(record, &env) == nil && env.Type == "event_msg" &&
-				json.Unmarshal(env.Payload, &payload) == nil && payload.Type == "token_count" &&
-				len(payload.Info) > 0 && json.Unmarshal(payload.Info, &info) == nil {
-				total, last := info.Total.usage(), info.Last.usage()
-				if base, ok := requestOf(total, last); ok {
-					if err := cmp.Or(visit(total, last), visit(base, model.TokenUsage{})); err != nil {
-						return err
-					}
-				} else if validTokenUsage(total) {
-					if err := visit(total, model.TokenUsage{}); err != nil {
-						return err
-					}
-				}
-			}
-		}
-		if errors.Is(readErr, io.EOF) {
-			return nil
-		}
 	}
+	return records.Err
 }

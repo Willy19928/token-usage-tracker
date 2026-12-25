@@ -1,63 +1,54 @@
 package server
 
-import "sync"
+import (
+	"slices"
+	"sync"
+)
 
-const defaultBoundedCacheLimit = 32
+const cacheSize = 8
 
-type boundedCacheEntry[K comparable, V any] struct {
+// cache keeps the answers used last. Every key names all that its answer was
+// counted from, so one that is out of date is not found again and drops out.
+type cache[K comparable, V any] struct {
+	mu      sync.Mutex
+	entries []cacheEntry[K, V] // the one used last at the end
+}
+
+type cacheEntry[K comparable, V any] struct {
 	key   K
 	value V
 }
 
-// boundedCache is a small in-memory LRU used only for derived API responses.
-// The SQLite database remains the source of truth and every data revision is
-// part of the caller's key or value, so eviction never changes accounting semantics.
-type boundedCache[K comparable, V any] struct {
-	mu      sync.Mutex
-	limit   int
-	entries []boundedCacheEntry[K, V]
-}
-
-func (c *boundedCache[K, V]) get(key K) (V, bool) {
+func (c *cache[K, V]) get(key K) (value V, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for index := range c.entries {
-		if c.entries[index].key != key {
-			continue
-		}
-		entry := c.entries[index]
-		copy(c.entries[index:], c.entries[index+1:])
-		c.entries[len(c.entries)-1] = entry
-		return entry.value, true
+	index := slices.IndexFunc(c.entries, func(e cacheEntry[K, V]) bool { return e.key == key })
+	if index < 0 {
+		return value, false
 	}
-	var zero V
-	return zero, false
+	entry := c.entries[index]
+	c.entries = append(slices.Delete(c.entries, index, index+1), entry)
+	return entry.value, true
 }
 
-func (c *boundedCache[K, V]) put(key K, value V) {
+func (c *cache[K, V]) put(key K, value V) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for index := range c.entries {
-		if c.entries[index].key != key {
-			continue
-		}
-		copy(c.entries[index:], c.entries[index+1:])
-		c.entries = c.entries[:len(c.entries)-1]
-		break
+	c.entries = slices.DeleteFunc(c.entries, func(e cacheEntry[K, V]) bool { return e.key == key })
+	if len(c.entries) == cacheSize {
+		c.entries = slices.Delete(c.entries, 0, 1)
 	}
-	limit := c.limit
-	if limit <= 0 {
-		limit = defaultBoundedCacheLimit
-	}
-	if len(c.entries) >= limit {
-		copy(c.entries, c.entries[1:])
-		c.entries = c.entries[:len(c.entries)-1]
-	}
-	c.entries = append(c.entries, boundedCacheEntry[K, V]{key: key, value: value})
+	c.entries = append(c.entries, cacheEntry[K, V]{key, value})
 }
 
-func (c *boundedCache[K, V]) clear() {
-	c.mu.Lock()
-	c.entries = nil
-	c.mu.Unlock()
+// load returns the answer kept for key, or works it out and keeps it.
+func (c *cache[K, V]) load(key K, work func() (V, error)) (V, error) {
+	if value, ok := c.get(key); ok {
+		return value, nil
+	}
+	value, err := work()
+	if err == nil {
+		c.put(key, value)
+	}
+	return value, err
 }

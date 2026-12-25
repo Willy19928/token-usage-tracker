@@ -69,10 +69,6 @@
       <span id="updateBannerText"></span>
       <div><button class="text-button pressable" id="reviewUpdate" type="button" aria-haspopup="dialog" aria-controls="updateDialog" data-i18n="update.review">檢視更新</button><button class="text-button pressable" id="dismissUpdate" type="button" data-i18n="update.later">稍後</button></div>
     </section>
-    <section class="demo-banner hidden" id="demoBanner" aria-labelledby="demoTitle">
-      <span class="demo-beacon" aria-hidden="true"></span>
-      <div><p class="eyebrow" data-i18n="demo.kicker">INTERACTIVE DEMO / SYNTHETIC DATA</p><strong id="demoTitle" data-i18n="demo.title">這是互動示範，不是你的本機資料</strong><p data-i18n="demo.body">僅使用對話內合成資料；不讀取檔案、不設 Cookie、無追蹤程式碼或外部請求，重新整理即復位。</p></div>
-    </section>
     <section class="coverage-banner hidden" id="coverageBanner" aria-live="polite">
       <span class="coverage-icon" aria-hidden="true">!</span>
       <div><strong data-i18n="quality.title">資料品質需要留意</strong><p id="coverageText"></p></div>
@@ -116,7 +112,7 @@
       </form>
 
       <section class="hero-metrics surface" aria-label="目前範圍核心指標" data-i18n-aria-label="overview.metricsAria">
-        <article class="hero-metric token-metric">
+        <article class="hero-metric">
           <span class="metric-label" data-i18n="overview.total">總 Token</span>
           <strong class="hero-value loading" id="overviewTotal">—</strong>
           <p class="exact-total" id="overviewExactTotal" hidden></p>
@@ -124,7 +120,7 @@
           <div class="metric-breakdown" id="overviewTokenBreakdown"></div>
         </article>
         <div class="hero-divider" aria-hidden="true"></div>
-        <article class="hero-metric cost-metric">
+        <article class="hero-metric">
           <div class="metric-label-row"><span class="metric-label" data-i18n="overview.cost">API 等價成本</span><button class="text-button copper pressable" id="pricingButton" type="button" aria-haspopup="dialog" aria-controls="pricingDialog" data-i18n="overview.pricing">定價設定</button></div>
           <strong class="hero-value cost loading" id="overviewCost">—</strong>
           <div class="coverage-line"><span class="coverage-track" aria-hidden="true"><i id="overviewCoverageBar"></i></span><span id="overviewCoverage" data-i18n="overview.estimating">正在估算…</span></div>
@@ -179,7 +175,7 @@
               <small id="hourlyCostNote" data-i18n="hourly.costNote">Standard API 公開價格參考 · 不是真實帳單</small>
             </div>
             <div class="hourly-context-details">
-              <div class="hourly-context-group hourly-model-group">
+              <div class="hourly-context-group">
                 <span data-i18n="hourly.models">使用模型</span>
                 <div class="hourly-models" id="hourlyModels"><span class="hourly-placeholder" data-i18n="common.loading">正在讀取…</span></div>
               </div>
@@ -230,7 +226,7 @@
     </section>
 
     <section class="view-panel" id="view-daily" role="tabpanel" aria-labelledby="tab-daily" data-view-panel="daily" hidden>
-      <div class="view-heading daily-heading">
+      <div class="view-heading">
         <div><h1 data-i18n="daily.title">每日用量</h1></div>
         <div class="month-nav" aria-label="月份切換" data-i18n-aria-label="daily.monthNav">
           <button class="icon-button pressable" id="previousMonth" type="button" aria-label="上個月" data-i18n-aria-label="daily.previousMonth">←</button>
@@ -270,7 +266,7 @@
     </section>
 
     <section class="view-panel" id="view-details" role="tabpanel" aria-labelledby="tab-details" data-view-panel="details" hidden>
-      <div class="view-heading details-heading">
+      <div class="view-heading">
         <div><h1 data-i18n="details.title">明細與歸屬</h1></div>
         <div class="details-range-tools">
           <div class="segmented range-control" role="group" aria-label="明細時間範圍" data-i18n-aria-label="details.rangeAria">
@@ -317,18 +313,18 @@
     </section>
 
     <section class="view-panel" id="view-limits" role="tabpanel" aria-labelledby="tab-limits" data-view-panel="limits" hidden>
-      <div class="view-heading limits-heading">
+      <div class="view-heading">
         <div>
           <h1 data-i18n="limits.title">用量額度</h1>
           <p class="view-subtitle" data-i18n="limits.subtitle">各工具的 5 小時與每週額度用了多少、何時重置</p>
         </div>
         <div class="limits-tools">
-          <div class="segmented limits-range" id="limitsRange" role="group" aria-label="圖表時間範圍" data-i18n-aria-label="limits.chart.rangeAria"><button class="pressable" type="button" data-limits-days="1" data-i18n="limits.chart.day">1 天</button><button class="pressable selected" type="button" data-limits-days="7" data-i18n="limits.chart.week">7 天</button><button class="pressable" type="button" data-limits-days="30" data-i18n="limits.chart.month">30 天</button><button class="pressable" type="button" data-limits-days="custom" aria-controls="limitsRangeForm" data-i18n="range.custom">自訂</button></div>
+          <div class="segmented limits-range" id="limitsRange" role="group" aria-label="圖表時間範圍" data-i18n-aria-label="limits.chart.rangeAria"><button class="pressable" type="button" aria-pressed="false" data-limits-days="1" data-i18n="limits.chart.day">1 天</button><button class="pressable selected" type="button" aria-pressed="true" data-limits-days="7" data-i18n="limits.chart.week">7 天</button><button class="pressable" type="button" aria-pressed="false" data-limits-days="30" data-i18n="limits.chart.month">30 天</button><button class="pressable" type="button" aria-pressed="false" data-limits-days="custom" aria-controls="limitsRangeForm" data-i18n="range.custom">自訂</button></div>
           <label class="limits-account" for="limitsAccount"><span data-i18n="limits.account">帳號</span><select id="limitsAccount"><option value="" data-i18n="limits.allAccounts">全部帳號</option></select></label>
         </div>
       </div>
 
-      <div class="limits-overview" id="limitsOverview" hidden>
+      <div id="limitsOverview" hidden>
         <form class="custom-range surface" id="limitsRangeForm" aria-label="自訂時間範圍" data-i18n-aria-label="range.customAria" hidden>
           <div class="custom-range-fields">
             <label for="limitsRangeStart"><span data-i18n="range.start">開始時間</span><input id="limitsRangeStart" name="since" type="datetime-local" step="60" min="0001-01-01T00:00" max="9999-12-31T23:59" required aria-describedby="limitsRangeHint limitsRangeError"></label>
@@ -344,7 +340,7 @@
         </form>
         <section class="surface limits-panel" aria-labelledby="limitsChartTitle">
           <div class="section-head compact"><h2 id="limitsChartTitle" data-i18n="limits.chart.title">額度使用率</h2><span class="section-meta" id="limitsChartMeta"></span></div>
-          <div class="limits-chart" id="limitsChart"><div class="empty-state" data-i18n="common.loading">正在讀取…</div></div>
+          <div id="limitsChart"><div class="empty-state" data-i18n="common.loading">正在讀取…</div></div>
         </section>
         <section class="surface limits-panel" aria-labelledby="limitsSummaryTitle">
           <div class="section-head compact"><h2 id="limitsSummaryTitle" data-i18n="limits.summaryTitle">目前狀況</h2></div>
@@ -352,7 +348,7 @@
         </section>
       </div>
 
-      <div class="limits-source-pane" id="limitsSourcePane">
+      <div id="limitsSourcePane">
       <section class="surface limits-status" id="limitsStatus" aria-live="polite"><div class="empty-state" data-i18n="common.loading">正在讀取…</div></section>
 
       <section class="surface limits-panel" aria-labelledby="limitsCurrentTitle">
@@ -362,7 +358,7 @@
 
       <section class="surface limits-panel" aria-labelledby="limitsHistoryTitle">
         <div class="section-head compact"><h2 id="limitsHistoryTitle" data-i18n="limits.historyTitle">過去週期</h2><span class="section-meta" id="limitsHistoryMeta"></span></div>
-        <div class="limits-history" id="limitsHistory"><div class="empty-state" data-i18n="common.loading">正在讀取…</div></div>
+        <div id="limitsHistory"><div class="empty-state" data-i18n="common.loading">正在讀取…</div></div>
       </section>
 
       <section class="surface quiet-section limits-note" aria-labelledby="limitsNoteTitle">
@@ -388,7 +384,7 @@
         <label><span data-i18n="filter.source">來源</span><select id="filterSource"><option value="" data-i18n="filter.allSources">全部來源</option></select></label>
         <label><span data-i18n="filter.agent">Agent</span><select id="filterAgent"><option value="" data-i18n="filter.allAgents">全部 Agent</option><option value="main" data-i18n="filter.agent.main">主任務</option><option value="subagent" data-i18n="filter.agent.subagent">Subagent</option><option value="guardian" data-i18n="filter.agent.guardian">Guardian</option><option value="memory" data-i18n="filter.agent.memory">Memory</option></select></label>
         <label><span data-i18n="filter.project">專案</span><select id="filterProject"><option value="" data-i18n="filter.allProjects">全部專案</option></select></label>
-        <label><span data-i18n="filter.confidence">可信度</span><select id="filterConfidence"><option value="" data-i18n="filter.allConfidence">全部可信度</option><option value="exact" data-i18n="confidence.exact">精確</option><option value="gap_fallback" data-i18n="confidence.gap_fallback">缺口補位</option><option value="aggregate_only" data-i18n="confidence.aggregate_only">僅累計</option></select></label>
+        <label><span data-i18n="filter.confidence">可信度</span><select id="filterConfidence"><option value="" data-i18n="filter.allConfidence">全部可信度</option><option value="exact" data-i18n="confidence.exact">精確</option><option value="gap_fallback" data-i18n="confidence.gap_fallback">缺口補位</option></select></label>
       </form>
       <div class="dialog-actions split"><button class="action-button quiet pressable" id="resetFilters" type="button" data-i18n="filter.reset">清空</button><button class="action-button primary pressable" id="applyFilters" type="button" data-i18n="filter.apply">套用篩選</button></div>
     </div>
@@ -505,7 +501,7 @@
     </div>
   </dialog>
 
-  <dialog class="modal-dialog warnings-dialog" id="warningsDialog" aria-labelledby="warningsTitle">
+  <dialog class="modal-dialog" id="warningsDialog" aria-labelledby="warningsTitle">
     <div class="dialog-frame">
       <div class="dialog-head"><h2 id="warningsTitle" data-i18n="warnings.title">資料品質與去重記錄</h2><button class="dialog-close pressable" type="button" data-close aria-label="關閉資料品質詳情" data-i18n-aria-label="action.closeWarnings">×</button></div>
       <div class="warning-list" id="warningList"><div class="empty-state" data-i18n="common.loading">正在讀取…</div></div>
@@ -514,6 +510,8 @@
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
   <script src="/i18n.js"></script>
+  <script src="/limits.js" defer></script>
+  <script src="/pricing.js" defer></script>
   <script src="/app.js" defer></script>
   <script src="/updates.js" defer></script>
 </body>

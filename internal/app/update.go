@@ -2,11 +2,8 @@ package app
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,16 +29,11 @@ type updateJob struct {
 func newUpdater(paths config.Paths) *updater.Manager {
 	paths = updatePaths(paths)
 	executable, _ := os.Executable()
-	current, err1 := os.Stat(executable)
-	installed, err2 := os.Stat(paths.InstalledEXE)
 	var apply func(string, string, string) error
-	if err1 == nil && err2 == nil && os.SameFile(current, installed) {
+	if sameFile(executable, paths.InstalledEXE) {
 		apply = func(candidate, version, digest string) error {
 			dir := filepath.Dir(candidate)
-			helper := filepath.Join(dir, "update-helper")
-			if runtime.GOOS == "windows" {
-				helper += ".exe"
-			}
+			helper := filepath.Join(dir, programName("update-helper"))
 			if err := copyExecutable(executable, helper); err != nil {
 				return err
 			}
@@ -107,7 +99,7 @@ func applyJob(paths config.Paths, path, helper string) error {
 // readUpdateJob accepts only the job the server staged beside this helper.
 func readUpdateJob(paths config.Paths, path, helper string) (updateJob, error) {
 	dir := filepath.Dir(path)
-	root := filepath.Join(paths.StateDir, ".token-usage-updates")
+	root := updater.WorkDir(paths.StateDir)
 	// The helper's own path has symlinks resolved, the job's may not (a
 	// symlinked state folder), so the folders are compared as files.
 	if filepath.Base(path) != "job.json" || filepath.Dir(dir) != root || !strings.HasPrefix(filepath.Base(dir), "run-") || !sameFile(filepath.Dir(helper), dir) {
@@ -163,72 +155,62 @@ func installUpdate(paths config.Paths, path, helper string, job updateJob) (stri
 	return runUpdate(paths, filepath.Dir(path), job)
 }
 
-func sameFile(a, b string) bool {
-	x, err1 := os.Stat(a)
-	y, err2 := os.Stat(b)
-	return err1 == nil && err2 == nil && os.SameFile(x, y)
-}
-
 func sameContent(a, b string) (bool, error) {
-	digest := func(path string) ([sha256.Size]byte, error) {
-		f, err := os.Open(path)
-		if err != nil {
-			return [sha256.Size]byte{}, err
-		}
-		defer f.Close()
-		h := sha256.New()
-		if _, err = io.Copy(h, f); err != nil {
-			return [sha256.Size]byte{}, err
-		}
-		return [sha256.Size]byte(h.Sum(nil)), nil
-	}
-	x, err := digest(a)
+	x, err := updater.Digest(a)
 	if err != nil {
 		return false, err
 	}
-	y, err := digest(b)
+	y, err := updater.Digest(b)
 	return err == nil && x == y, err
 }
 
-// updatePaths points the update at the program that actually runs. A portable
-// copy is started with TOKEN_USAGE_HOME set to its data folder, which would
-// otherwise resolve to a bin folder inside it; the program itself is the
-// installation there. Other installs may record their location at install time.
+// updatePaths points the update at the program the service runs. The service
+// is started with TOKEN_USAGE_HOME, which puts the program in a bin folder
+// inside the service folder; a standard Windows or Linux install keeps it
+// elsewhere and records where.
 func updatePaths(paths config.Paths) config.Paths {
-	if data, ok := config.PortableDataDir(); ok && fspath.Same(data, paths.StateDir) {
-		if executable, err := os.Executable(); err == nil {
-			if resolved, err := filepath.EvalSymlinks(executable); err == nil {
-				executable = resolved
-			}
-			paths.InstalledEXE = executable
-			paths.InstallDir = filepath.Dir(executable)
-			return paths
-		}
+	if running, err := fspath.Executable(); err == nil && fspath.Same(running, paths.InstalledEXE) {
+		return paths // as a portable copy always is
+	}
+	at := func(executable string) config.Paths {
+		found := paths
+		found.InstalledEXE = filepath.Clean(executable)
+		found.InstallDir = filepath.Dir(found.InstalledEXE)
+		return found
+	}
+	named := func(executable string) bool {
+		return filepath.IsAbs(executable) && filepath.Base(executable) == filepath.Base(paths.InstalledEXE)
 	}
 	var record struct {
 		Executable string `json:"executable"`
 	}
 	data, err := os.ReadFile(installRecordPath(paths.StateDir))
-	if err == nil && json.Unmarshal(data, &record) == nil && filepath.IsAbs(record.Executable) && filepath.Base(record.Executable) == filepath.Base(paths.InstalledEXE) {
-		paths.InstalledEXE = filepath.Clean(record.Executable)
-		paths.InstallDir = filepath.Dir(paths.InstalledEXE)
+	if err == nil && json.Unmarshal(data, &record) == nil && named(record.Executable) {
+		return at(record.Executable)
+	}
+	// Versions before 1.1.3 kept no record. Those installs are found through
+	// the launcher that starts the service, and remembered.
+	if fileExists(paths.InstalledEXE) {
 		return paths
 	}
-	// The service is started with TOKEN_USAGE_HOME, which puts the program in a
-	// bin folder inside the service folder; a standard Windows or Linux install
-	// keeps it elsewhere. Installs made before the install record existed are
-	// found through the launcher that starts the service, and remembered.
-	if _, statErr := os.Stat(paths.InstalledEXE); statErr != nil {
-		if executable, ok := serviceExecutable(paths.StateDir); ok && filepath.IsAbs(executable) &&
-			filepath.Base(executable) == filepath.Base(paths.InstalledEXE) {
-			if _, statErr := os.Stat(executable); statErr == nil {
-				paths.InstalledEXE = filepath.Clean(executable)
-				paths.InstallDir = filepath.Dir(paths.InstalledEXE)
-				_ = writeInstallRecord(paths.StateDir, paths.InstalledEXE)
-			}
-		}
+	if executable, ok := serviceExecutable(paths.StateDir); ok && named(executable) && fileExists(executable) {
+		paths = at(executable)
+		_ = writeInstallRecord(paths.StateDir, paths.InstalledEXE)
 	}
 	return paths
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// programName is a program's file name on this platform.
+func programName(name string) string {
+	if runtime.GOOS == "windows" {
+		return name + ".exe"
+	}
+	return name
 }
 
 // serviceExecutable is replaceable in tests.
@@ -248,18 +230,19 @@ func writeInstallRecord(stateDir, executable string) error {
 // failed update can restore all of them from the stopped-service snapshot.
 func updateDataFiles(paths config.Paths) []string {
 	files := []string{paths.ConfigPath}
-	claudeDir, agDir := ledgerDirs(paths)
-	for _, db := range []string{paths.Database, filepath.Join(claudeDir, "usage.sqlite"), filepath.Join(agDir, "usage.sqlite"), filepath.Join(limitsDir(paths), "limits.sqlite")} {
+	for _, db := range []string{
+		paths.Database,
+		filepath.Join(ledgerDir(paths, "claude"), "usage.sqlite"),
+		filepath.Join(ledgerDir(paths, "antigravity"), "usage.sqlite"),
+		filepath.Join(ledgerDir(paths, "limits"), "limits.sqlite"),
+	} {
 		files = append(files, db, db+"-wal", db+"-shm", db+"-journal")
 	}
 	return files
 }
 
 func runUpdate(paths config.Paths, dir string, job updateJob) (string, error) {
-	candidate := filepath.Join(dir, "candidate")
-	if runtime.GOOS == "windows" {
-		candidate += ".exe"
-	}
+	candidate := filepath.Join(dir, programName("candidate"))
 	if err := updater.Verify(candidate, job.Digest); err != nil {
 		return "failed", err
 	}
@@ -273,7 +256,7 @@ func runUpdate(paths config.Paths, dir string, job updateJob) (string, error) {
 	if err != nil {
 		return "failed", err
 	}
-	url := fmt.Sprintf("http://127.0.0.1:%d/healthz", cfg.Port)
+	url := dashboardURL(cfg.Port)
 	t := updater.Transaction{
 		Directory: dir, Candidate: candidate, Executable: paths.InstalledEXE, Digest: job.Digest,
 		DataFiles: updateDataFiles(paths),
@@ -303,22 +286,9 @@ func copyUpdateFile(source, destination string) error {
 }
 
 func waitUpdateHealth(url, version string) error {
-	client := &http.Client{Timeout: time.Second}
-	deadline := time.Now().Add(45 * time.Second)
-	for time.Now().Before(deadline) {
-		res, err := client.Get(url)
-		if err == nil {
-			var body struct {
-				OK      bool   `json:"ok"`
-				Version string `json:"version"`
-			}
-			err = json.NewDecoder(res.Body).Decode(&body)
-			res.Body.Close()
-			if err == nil && res.StatusCode == 200 && body.OK && body.Version == version {
-				return nil
-			}
-		}
-		time.Sleep(300 * time.Millisecond)
+	const limit = 45 * time.Second
+	if !awaitHealth(url, limit, version) {
+		return fmt.Errorf("%s 版在 %d 秒內沒有正常啟動", version, int(limit.Seconds()))
 	}
-	return fmt.Errorf("%s 版在 45 秒內沒有正常啟動", version)
+	return nil
 }

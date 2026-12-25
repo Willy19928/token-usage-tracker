@@ -34,13 +34,12 @@ func AutoMatch(name string, builtIn func(string) (string, bool)) (string, bool) 
 // automatically maps to. A built-in name maps to nothing: it is priced as itself.
 // The local codex-auto-review policy is never a target.
 func AutoTarget(model string) (string, bool) {
-	model = strings.ToLower(strings.TrimSpace(model))
-	if _, ok := resolveBuiltIn(model); ok {
+	if _, ok := builtIn(model); ok {
 		return "", false
 	}
 	return AutoMatch(model, func(name string) (string, bool) {
-		entry, ok := resolveBuiltIn(name)
-		if !ok || entry.Model == "codex-auto-review" {
+		entry, ok := builtIn(name)
+		if !ok || entry.Model == autoReview {
 			return "", false
 		}
 		return entry.Model, true

@@ -2,119 +2,56 @@ package pricing
 
 import "testing"
 
-func TestResolveGPT6AstraPricing(t *testing.T) {
-	rate, ok, err := Resolve("gpt-6-astra", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ok {
-		t.Fatal("expected GPT-6 Astra to resolve")
-	}
-	if rate.CanonicalModel != "gpt-6-astra" || rate.InputNanoPerToken != 10000 || rate.CachedNanoPerToken != 1000 || rate.OutputNanoPerToken != 50000 {
-		t.Fatalf("unexpected GPT-6 Astra rate: %#v", rate)
-	}
-	if rate.CacheWriteNanoPerToken == nil || *rate.CacheWriteNanoPerToken != 12500 {
-		t.Fatalf("unexpected GPT-6 Astra cache-write rate: %#v", rate.CacheWriteNanoPerToken)
-	}
-}
-
-func TestResolveGPT61TerraPricing(t *testing.T) {
-	rate, ok, err := Resolve("gpt-6.1-terra", nil)
-	if err != nil || !ok {
-		t.Fatalf("expected GPT-6.1 Terra to resolve: %v", err)
-	}
-	if rate.CanonicalModel != "gpt-6.1-terra" || rate.InputNanoPerToken != 1000 || rate.CachedNanoPerToken != 50 || rate.OutputNanoPerToken != 5000 ||
-		rate.CacheWriteNanoPerToken == nil || *rate.CacheWriteNanoPerToken != 1250 {
-		t.Fatalf("unexpected GPT-6.1 Terra rate: %#v", rate)
-	}
-	if n, d, ok := FastMultiplier("gpt-6.1-terra"); !ok || n != 5 || d != 2 {
-		t.Fatalf("GPT-6.1 Terra Fast multiplier = %d/%d %v, want 5/2", n, d, ok)
-	}
-}
-
-func TestResolveGPT6SolAndLunaPricing(t *testing.T) {
+func TestBuiltInRates(t *testing.T) {
 	for _, tt := range []struct {
 		name                              string
 		input, cached, cacheWrite, output int64
+		fast                              multiple
 	}{
-		{"gpt-6-sol", 2000, 200, 2500, 10000},
-		{"gpt-6.1-sol", 2000, 100, 2500, 10000},
-		{"gpt-6.2-sol", 2000, 100, 2500, 10000},
-		{"gpt-6.2-astra", 8000, 400, 10000, 40000},
-		{"gpt-6.3-astra", 8000, 400, 10000, 40000},
-		{"gpt-6-luna", 100, 10, 125, 500},
+		{"gpt-6.3-astra", 8000, 400, 10000, 40000, multiple{2, 1}},
+		{"gpt-6.2-astra", 8000, 400, 10000, 40000, multiple{2, 1}},
+		{"gpt-6.2-sol", 2000, 100, 2500, 10000, multiple{2, 1}},
+		{"gpt-6.1-sol", 2000, 100, 2500, 10000, multiple{5, 2}},
+		{"gpt-6.1-terra", 1000, 50, 1250, 5000, multiple{5, 2}},
+		{"gpt-6-astra", 10000, 1000, 12500, 50000, multiple{5, 2}},
+		{"gpt-6-sol", 2000, 200, 2500, 10000, multiple{5, 2}},
+		{"gpt-6-luna", 100, 10, 125, 500, multiple{5, 2}},
+		{"gpt-5.6-sol", 5000, 500, 6250, 30000, multiple{5, 2}},
+		{"gpt-5.6-terra", 2000, 200, 2500, 12000, multiple{5, 2}},
+		{"gpt-5.6-luna", 200, 20, 250, 1200, multiple{5, 2}},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			for _, name := range []string{tt.name, tt.name + "-2026-09-22"} {
-				rate, ok, err := Resolve(name, nil)
-				if err != nil || !ok || rate.CanonicalModel != tt.name || rate.Custom ||
-					rate.InputNanoPerToken != tt.input || rate.CachedNanoPerToken != tt.cached ||
-					rate.CacheWriteNanoPerToken == nil || *rate.CacheWriteNanoPerToken != tt.cacheWrite ||
-					rate.OutputNanoPerToken != tt.output {
-					t.Fatalf("%s: rate=%+v ok=%v err=%v", name, rate, ok, err)
-				}
+		overrides, err := NormalizeOverrides(map[string]Override{"internal": {AliasOf: tt.name}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Itself, a dated snapshot, a relay's name for it, and the user's alias.
+		for _, name := range []string{tt.name, tt.name + "-2026-09-22", "relay/" + tt.name, "internal"} {
+			rate, ok := Resolve(name, overrides)
+			if !ok || rate.Model != tt.name || rate.Input != tt.input || rate.Cached != tt.cached ||
+				rate.CacheWrite == nil || *rate.CacheWrite != tt.cacheWrite || rate.Output != tt.output || rate.Fast != tt.fast {
+				t.Errorf("%s: %+v %v", name, rate, ok)
 			}
-			overrides, err := NormalizeOverrides(map[string]Override{"internal": {AliasOf: tt.name}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			rate, ok, err := Resolve("internal", overrides)
-			if err != nil || !ok || !rate.Custom || rate.CanonicalModel != tt.name {
-				t.Fatalf("alias: rate=%+v ok=%v err=%v", rate, ok, err)
-			}
-		})
+		}
 	}
 }
 
-func TestResolveBuiltInAndVersionedSnapshot(t *testing.T) {
-	rate, ok, err := Resolve("gpt-5.6-sol-2026-07-15", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ok {
-		t.Fatal("expected a versioned built-in model to resolve")
-	}
-	if rate.CanonicalModel != "gpt-5.6-sol" || rate.InputNanoPerToken != 5000 || rate.CachedNanoPerToken != 500 || rate.OutputNanoPerToken != 30000 {
-		t.Fatalf("unexpected rate: %#v", rate)
-	}
-	if rate.CacheWriteNanoPerToken == nil || *rate.CacheWriteNanoPerToken != 6250 {
-		t.Fatalf("unexpected cache-write rate: %#v", rate.CacheWriteNanoPerToken)
-	}
-}
-
-func TestEveryCatalogModelAndSnapshotPatternResolvesExactly(t *testing.T) {
+func TestEveryCatalogModelResolvesToItself(t *testing.T) {
 	for _, entry := range Catalog() {
 		names := []string{entry.Model}
-		if len(entry.SnapshotPatterns) > 0 {
+		if entry.Model != autoReview {
 			names = append(names, entry.Model+"-2026-07-31")
 		}
+		if entry.Alias != "" {
+			names = append(names, entry.Alias, entry.Alias+"-2026-07-31")
+		}
 		for _, name := range names {
-			rate, ok, err := Resolve(name, nil)
-			if err != nil || !ok || rate.CanonicalModel != entry.Model {
-				t.Fatalf("%q did not resolve to %q: rate=%#v ok=%v err=%v", name, entry.Model, rate, ok, err)
+			if rate, ok := Resolve(name, nil); !ok || rate.Model != entry.Model {
+				t.Errorf("%q did not resolve to %q: %+v %v", name, entry.Model, rate, ok)
 			}
 		}
-		if len(entry.SnapshotPatterns) == 0 && entry.Model != "codex-auto-review" {
-			t.Fatalf("catalog entry %q does not publish its snapshot pattern", entry.Model)
-		}
 	}
-	for _, name := range []string{"gpt-5.6", "gpt-5.6-2026-07-31"} {
-		rate, ok, err := Resolve(name, nil)
-		if err != nil || !ok || rate.CanonicalModel != "gpt-5.6-sol" {
-			t.Fatalf("public alias %q did not resolve: rate=%#v ok=%v err=%v", name, rate, ok, err)
-		}
-	}
-}
-
-func TestGPT56CacheWriteIsOnePointTwoFiveTimesInput(t *testing.T) {
-	for _, modelName := range []string{"gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"} {
-		rate, ok, err := Resolve(modelName, nil)
-		if err != nil || !ok || rate.CacheWriteNanoPerToken == nil {
-			t.Fatalf("%s cache-write rate missing: rate=%#v ok=%v err=%v", modelName, rate, ok, err)
-		}
-		if *rate.CacheWriteNanoPerToken*4 != rate.InputNanoPerToken*5 {
-			t.Fatalf("%s cache-write rate is not 1.25x input", modelName)
-		}
+	if rate, ok := Resolve("gpt-5.6", nil); !ok || rate.Model != "gpt-5.6-sol" {
+		t.Errorf("gpt-5.6 = %+v %v", rate, ok)
 	}
 }
 
@@ -134,13 +71,13 @@ func TestNormalizeOverrides(t *testing.T) {
 	if overrides["codex-auto-review"].AliasOf != "gpt-5.6-luna" {
 		t.Fatalf("alias was not normalized: %#v", overrides)
 	}
-	rate, ok, err := Resolve("codex-auto-review", overrides)
-	if err != nil || !ok || rate.CanonicalModel != "gpt-5.6-luna" || !rate.Custom {
-		t.Fatalf("unexpected alias resolution: rate=%#v ok=%v err=%v", rate, ok, err)
+	rate, ok := Resolve("codex-auto-review", overrides)
+	if !ok || rate.Model != "gpt-5.6-luna" {
+		t.Fatalf("unexpected alias resolution: rate=%#v ok=%v", rate, ok)
 	}
-	rate, ok, err = Resolve("internal-model", overrides)
-	if err != nil || !ok || rate.InputNanoPerToken != 1000 || rate.CacheWriteNanoPerToken == nil || *rate.CacheWriteNanoPerToken != 1250 {
-		t.Fatalf("unexpected custom rate: rate=%#v ok=%v err=%v", rate, ok, err)
+	rate, ok = Resolve("internal-model", overrides)
+	if !ok || rate.Model != "internal-model" || rate.Input != 1000 || rate.CacheWrite == nil || *rate.CacheWrite != 1250 {
+		t.Fatalf("unexpected custom rate: rate=%#v ok=%v", rate, ok)
 	}
 }
 
@@ -156,6 +93,8 @@ func TestNormalizeOverridesRejectsInvalidValues(t *testing.T) {
 		{"alias to custom", map[string]Override{"x": {AliasOf: "y"}, "y": {InputUSDPerMillion: "1", CachedInputUSDPerMillion: "0.1", CacheWriteInputUSDPerMillion: "1", OutputUSDPerMillion: "1"}}},
 		{"alias cycle", map[string]Override{"x": {AliasOf: "y"}, "y": {AliasOf: "x"}}},
 		{"alias and rate", map[string]Override{"x": {AliasOf: "gpt-5.6-luna", InputUSDPerMillion: "1"}}},
+		{"unpriced and alias", map[string]Override{"x": {Unpriced: true, AliasOf: "gpt-6-luna"}}},
+		{"unpriced and rate", map[string]Override{"x": {Unpriced: true, InputUSDPerMillion: "1"}}},
 		{"built-in override", map[string]Override{"gpt-5.4": {InputUSDPerMillion: "1", CachedInputUSDPerMillion: "0.1", OutputUSDPerMillion: "1"}}},
 	}
 	for _, test := range tests {
@@ -169,8 +108,8 @@ func TestNormalizeOverridesRejectsInvalidValues(t *testing.T) {
 
 func TestModelMatchingDoesNotGuessFamilies(t *testing.T) {
 	for _, name := range []string{"gpt-6", "gpt-6-sol-preview", "gpt-6-luna-turbo", "gpt-6-luna-2026-02-30", "gpt-5.6-turbo", "gpt-5.4-pro", "gpt-6.1-sol-preview", "gpt-6.2", "gpt-6.2-astra-preview", "codex-auto-review-2026-10-07", "internal-review", ""} {
-		if _, ok, err := Resolve(name, nil); err != nil || ok {
-			t.Fatalf("model %q should remain unpriced, ok=%v err=%v", name, ok, err)
+		if rate, ok := Resolve(name, nil); ok {
+			t.Fatalf("model %q should remain unpriced, got %+v", name, rate)
 		}
 	}
 }

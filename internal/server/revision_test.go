@@ -42,10 +42,10 @@ func TestDashboardSeesOneAntigravityChangeAfterManyCodexWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer antigravity.Close()
-	srv := &Server{
+	srv := testServer(t, &Server{
 		Store: data, Scanner: &usage.Scanner{Store: data}, Ledgers: []*ledger.Provider{claude, antigravity},
 		Homes: func() ([]string, error) { return nil, nil },
-	}
+	})
 	handler := srv.Handler()
 	// revisions returns data_revision of each endpoint as a browser sees it.
 	revisions := func() []any {

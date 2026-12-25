@@ -17,7 +17,7 @@ import (
 // path and the helper inside it.
 func stageJob(t *testing.T, stateDir, realStateDir string, job updateJob) (string, string) {
 	t.Helper()
-	run := filepath.Join(realStateDir, ".token-usage-updates", "run-test")
+	run := filepath.Join(updater.WorkDir(realStateDir), "run-test")
 	if err := os.MkdirAll(run, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +28,7 @@ func stageJob(t *testing.T, stateDir, realStateDir string, job updateJob) (strin
 	if err := os.WriteFile(helper, []byte("program bytes"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(stateDir, ".token-usage-updates", "run-test", "job.json")
+	path := filepath.Join(updater.WorkDir(stateDir), "run-test", "job.json")
 	if err := updater.WriteJSON(path, job); err != nil {
 		t.Fatal(err)
 	}

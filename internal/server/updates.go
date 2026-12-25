@@ -1,71 +1,51 @@
 package server
 
-import (
-	"encoding/json"
-	"io"
-	"net/http"
-)
+import "net/http"
 
-func (s *Server) handleUpdates(w http.ResponseWriter, r *http.Request) {
-	if s.Updates == nil {
-		http.Error(w, "更新功能無法使用", http.StatusServiceUnavailable)
-		return
+func (s *Server) updates(http.ResponseWriter, *http.Request) (any, error) {
+	return s.Updates.Status(), nil
+}
+
+func (s *Server) checkUpdates(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return s.updated(s.Updates.Check(r.Context()))
+}
+
+func (s *Server) openUpdateDirectory(http.ResponseWriter, *http.Request) (any, error) {
+	return s.updated(s.Updates.OpenDownloadDirectory())
+}
+
+func (s *Server) setUpdatePreferences(w http.ResponseWriter, r *http.Request) (any, error) {
+	var body struct {
+		AutoCheck   *bool   `json:"auto_check"`
+		DownloadDir *string `json:"download_dir"`
 	}
-	if r.URL.Path == "/api/v1/updates" {
-		if r.Method != http.MethodGet {
-			methodNotAllowed(w, http.MethodGet)
-			return
-		}
-		writeJSON(w, http.StatusOK, s.Updates.Status())
-		return
+	if err := readBody(w, r, &body); err != nil {
+		return nil, err
 	}
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w, http.MethodPost)
-		return
+	if body.AutoCheck == nil && body.DownloadDir == nil {
+		return nil, badRequest("需要 auto_check 或 download_dir")
 	}
-	var err error
-	switch r.URL.Path {
-	case "/api/v1/updates/check":
-		err = s.Updates.Check(r.Context())
-	case "/api/v1/updates/open-directory":
-		err = s.Updates.OpenDownloadDirectory()
-	case "/api/v1/updates/preferences", "/api/v1/updates/install":
-		var body struct {
-			AutoCheck   *bool   `json:"auto_check"`
-			Confirm     bool    `json:"confirm"`
-			Version     string  `json:"version"`
-			DownloadDir *string `json:"download_dir"`
-		}
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
-		decoder.DisallowUnknownFields()
-		if err = decoder.Decode(&body); err != nil {
-			http.Error(w, "無效請求內容", http.StatusBadRequest)
-			return
-		}
-		if decoder.Decode(&struct{}{}) != io.EOF {
-			http.Error(w, "無效請求內容", http.StatusBadRequest)
-			return
-		}
-		if r.URL.Path == "/api/v1/updates/preferences" {
-			if body.AutoCheck == nil && body.DownloadDir == nil {
-				http.Error(w, "需要 auto_check 或 download_dir", http.StatusBadRequest)
-				return
-			}
-			err = s.Updates.SetPreferences(body.AutoCheck, body.DownloadDir)
-		} else {
-			if !body.Confirm || body.Version == "" {
-				http.Error(w, "需要明確確認要更新的版本", http.StatusBadRequest)
-				return
-			}
-			err = s.Updates.Install(body.Version)
-		}
-	default:
-		http.NotFound(w, r)
-		return
+	return s.updated(s.Updates.SetPreferences(body.AutoCheck, body.DownloadDir))
+}
+
+func (s *Server) installUpdate(w http.ResponseWriter, r *http.Request) (any, error) {
+	var body struct {
+		Confirm bool   `json:"confirm"`
+		Version string `json:"version"`
 	}
+	if err := readBody(w, r, &body); err != nil {
+		return nil, err
+	}
+	if !body.Confirm || body.Version == "" {
+		return nil, badRequest("需要明確確認要更新的版本")
+	}
+	return s.updated(s.Updates.Install(body.Version))
+}
+
+// updated answers with the state an action left, or with why it was refused.
+func (s *Server) updated(err error) (any, error) {
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
-		return
+		return nil, refusal{status: http.StatusConflict, reason: err.Error()}
 	}
-	writeJSON(w, http.StatusOK, s.Updates.Status())
+	return s.Updates.Status(), nil
 }

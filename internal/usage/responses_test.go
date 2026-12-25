@@ -50,7 +50,7 @@ func TestCompactionResponseVectorsAcrossRestart(t *testing.T) {
 				if i == 1 {
 					// The mirror is not another model request; its large history is
 					// deliberately excluded from the selective metadata reader.
-					appendAccounting(t, path, `{"type":"compacted","payload":{"message":"`+strings.Repeat("x", defaultMaxRelevantRecord+1)+`","latest_token_usage_record":`+strings.TrimSuffix(strings.SplitN(r, `"payload":`, 2)[1], "}\n")+"}}\n")
+					appendAccounting(t, path, `{"type":"compacted","payload":{"message":"`+strings.Repeat("x", maxRelevantRecord+1)+`","latest_token_usage_record":`+strings.TrimSuffix(strings.SplitN(r, `"payload":`, 2)[1], "}\n")+"}}\n")
 					last = usage(0, 0, 0, 0, 0, 23000)
 				}
 				appendAccounting(t, path, tokenLine(at, old[i], last)+"\n")

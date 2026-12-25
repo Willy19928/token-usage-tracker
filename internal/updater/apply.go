@@ -18,17 +18,26 @@ type Transaction struct {
 	Copy                                     func(string, string) error
 }
 
-func Verify(path, digest string) error {
+// Digest is the SHA256 of a file.
+func Digest(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer f.Close()
 	h := sha256.New()
 	if _, err = io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func Verify(path, digest string) error {
+	actual, err := Digest(path)
+	if err != nil {
 		return err
 	}
-	if hex.EncodeToString(h.Sum(nil)) != digest {
+	if actual != digest {
 		return fmt.Errorf("更新檔的 SHA256 校驗不符")
 	}
 	return nil

@@ -15,19 +15,10 @@ func agTestUsageID(input, cached, thinking, response uint64, id string) []byte {
 	return append(agTestUsage(input, cached, thinking, response), pbBytes(11, []byte(id))...)
 }
 
-// agTestScanInterval is the scan interval the test scans run with.
-const agTestScanInterval = 17 * time.Minute
-
-func agScanOnce(t *testing.T, p *Provider, home string) agScan {
+func agScanOnce(t *testing.T, p *Provider, home string) scanInfo {
 	t.Helper()
-	result, err := scanAntigravity(context.Background(), p.ledger, home, agTestScanInterval)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Reload(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	return result
+	scanOK(t, p)
+	return savedScan(t, p)
 }
 
 // agSavedRecord returns the saved record of a key.
@@ -148,7 +139,7 @@ func TestAntigravityRenamedGeminiKeepsItsHistory(t *testing.T) {
 	p := openAntigravityHome(t, t.TempDir())
 	for i, name := range []string{"gemini-4-neon", "gemini-neon", "gemini-4-neon-a"} {
 		r := AntigravityRecord{Line: int64(i + 1), Timestamp: "2026-12-1" + strconv.Itoa(i) + "T00:00:00Z", Model: name, Precision: "recorded",
-			TokenSource: "gen-metadata", Session: "s1", AccountingRevision: 3, Totals: agTotals{Input: 1000, Output: 100, Total: 1100}}
+			TokenSource: "gen-metadata", Session: "s1", Totals: totals{Input: 1000, Output: 100, Total: 1100}}
 		payload, err := marshalJS(r)
 		if err != nil {
 			t.Fatal(err)
@@ -165,26 +156,26 @@ func TestAntigravityRenamedGeminiKeepsItsHistory(t *testing.T) {
 		t.Fatalf("entries = %+v", entries)
 	}
 	for _, e := range entries {
-		if e.Model != "gemini-4-neon" || !e.Price.Priced || e.Price.RegularNano != usdNano(1000, 3) || e.Price.OutputNano != usdNano(100, 15) {
+		if e.Model != "gemini-4-neon" || !e.Price.Priced || e.Price.Nano != usdNano(1000, 3)+usdNano(100, 15) {
 			t.Fatalf("entry = %+v", e)
 		}
 	}
 }
 
 func TestAntigravityPricesHeliumCacheWritesAndFlashLite(t *testing.T) {
-	writes := AntigravityRecord{Model: "gemini-helium", Totals: agTotals{Input: 1000, CacheCreation: 1000000, Output: 100, Total: 1001100}}
+	writes := AntigravityRecord{Model: "gemini-helium", Totals: totals{CacheCreation: 1000000, Total: 1000000}}
 	if p := priceAntigravity(writes, time.Date(2027, 1, 11, 0, 0, 0, 0, time.UTC), nil, time.UTC); p.Priced || p.ReasonKind != "cache_write_rate_missing" {
 		t.Errorf("helium cache writes before 2027-01-12 = %+v", p)
 	}
-	if p := priceAntigravity(writes, time.Date(2027, 1, 12, 0, 0, 0, 0, time.UTC), nil, time.UTC); !p.Priced || p.CacheWriteNano != usdNano(1000000, 1.875) {
+	if p := priceAntigravity(writes, time.Date(2027, 1, 12, 0, 0, 0, 0, time.UTC), nil, time.UTC); !p.Priced || p.Nano != usdNano(1000000, 1.875) {
 		t.Errorf("helium cache writes from 2027-01-12 = %+v", p)
 	}
-	lite := AntigravityRecord{Model: "gemini-3.5-flash-lite", Totals: agTotals{Input: 1000, Cached: 2000, Output: 100, Total: 3100}}
+	lite := AntigravityRecord{Model: "gemini-3.5-flash-lite", Totals: totals{Input: 1000, Cached: 2000, Output: 100, Total: 3100}}
 	if p := priceAntigravity(lite, time.Date(2026, 7, 20, 0, 0, 0, 0, time.UTC), nil, time.UTC); p.Priced {
 		t.Errorf("flash-lite before its release = %+v", p)
 	}
 	p := priceAntigravity(lite, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), nil, time.UTC)
-	if !p.Priced || p.RegularNano != usdNano(1000, .3) || p.CachedNano != usdNano(2000, .03) || p.OutputNano != usdNano(100, 2.5) {
+	if !p.Priced || p.Nano != usdNano(1000, .3)+usdNano(2000, .03)+usdNano(100, 2.5) {
 		t.Errorf("flash-lite = %+v", p)
 	}
 }
@@ -265,10 +256,10 @@ func TestAntigravityEarlierUseRecoversDatabaseUsageFromARevision(t *testing.T) {
 		agPlannerLine(1, at(1).Format(time.RFC3339), 200, 20))
 	p := openAntigravityHome(t, home)
 	session := hashText("conv-1")
-	step := int64(1)
-	old := AntigravityRecord{Line: 1, StepIndex: &step, ResponseID: strPtr("resp-1"), Timestamp: at(0).Format(time.RFC3339), Model: "gemini-4-neon",
-		Precision: "recorded", TokenSource: "gen-metadata", OutputSplit: "split", Session: session, AccountingRevision: 3,
-		Totals: agTotals{Input: 100, Output: 10, Reasoning: 5, Total: 115, BillableTotal: 115, ConversationCount: 1}}
+	step, response := int64(1), "resp-1"
+	old := AntigravityRecord{Line: 1, StepIndex: &step, ResponseID: &response, Timestamp: at(0).Format(time.RFC3339), Model: "gemini-4-neon",
+		Precision: "recorded", TokenSource: "gen-metadata", OutputSplit: "split", Session: session,
+		Totals: totals{Input: 100, Output: 10, Reasoning: 5, Total: 115}}
 	oldPayload, err := marshalJS(old)
 	if err != nil {
 		t.Fatal(err)
@@ -352,16 +343,6 @@ func TestAntigravitySkipsAnInvalidTranscriptLine(t *testing.T) {
 	}
 	if s := agScanOnce(t, p, home); s.FilesProcessed != 1 {
 		t.Fatalf("an unfinished line is read again: %+v", s)
-	}
-}
-
-func TestAntigravityNextScanFollowsTheScanInterval(t *testing.T) {
-	home := t.TempDir()
-	s := agScanOnce(t, openAntigravityHome(t, home), home)
-	last, ok1 := parseJSTime(s.LastScan)
-	next, ok2 := parseJSTime(s.NextScan)
-	if !ok1 || !ok2 || next.Sub(last) != agTestScanInterval {
-		t.Fatalf("scan = %+v", s)
 	}
 }
 

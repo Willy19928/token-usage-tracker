@@ -2,14 +2,13 @@ package limits
 
 import (
 	"context"
-	"errors"
+	"database/sql"
 	"maps"
 	"math"
-	"os"
 	"slices"
-	"strconv"
 	"time"
 
+	"tokenusage/internal/sqlitedb"
 	"tokenusage/internal/usage"
 )
 
@@ -18,13 +17,6 @@ const (
 	codexReadingsRebuilt = "codex_readings_rebuilt"
 	codexReadingsRules   = "2"
 )
-
-// reading is one limit as a snapshot reported it at one second.
-type reading struct {
-	key        string
-	percent    float64
-	resets, at int64
-}
 
 // seenSnapshot is a snapshot already recorded, with the account signed in
 // then and the one it is recorded under.
@@ -50,9 +42,9 @@ type codexRebuild struct {
 // rollout already read is read again up to where it was, its times are
 // recorded afresh by the current rules, and what only those readings told is
 // removed; what follows is read with the current rules anyway. What rollouts
-// that are gone told stays.
+// that are gone, or cannot be read, told stays.
 func (c *CodexCollector) rebuildReadings(ctx context.Context, homes []string, tracked, now time.Time) error {
-	done, err := c.Store.meta(ctx, codexReadingsRebuilt)
+	done, err := sqlitedb.Meta(ctx, c.Store.db, codexReadingsRebuilt)
 	if err != nil || done == codexReadingsRules {
 		return err
 	}
@@ -64,10 +56,7 @@ func (c *CodexCollector) rebuildReadings(ctx context.Context, homes []string, tr
 		}
 		times, pending, wrong := map[int64]string{}, map[int64]bool{}, map[int64]bool{}
 		for _, path := range usage.WalkRollouts(home) {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := c.rebuildFile(ctx, path, log, now, &r, times, pending, wrong); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := c.rebuildFile(ctx, path, log, now, &r, times, pending, wrong); err != nil {
 				return err
 			}
 		}
@@ -81,7 +70,7 @@ func (c *CodexCollector) rebuildReadings(ctx context.Context, homes []string, tr
 	if err := c.correctReadings(ctx, r); err != nil {
 		return err
 	}
-	return c.Store.setMeta(ctx, codexReadingsRebuilt, codexReadingsRules)
+	return sqlitedb.SetMeta(ctx, c.Store.db, codexReadingsRebuilt, codexReadingsRules)
 }
 
 // rebuildFile adds what one rollout tells to r, and to its home's times: the
@@ -93,18 +82,18 @@ func (c *CodexCollector) rebuildFile(ctx context.Context, path string, log signI
 	if err != nil || cursor.offset == 0 {
 		return err
 	}
-	opening, start := usage.ReadRolloutOpening(path), int64(0)
+	opening, start := usage.ReadRolloutOpening(ctx, path), int64(0)
 	if opening.Fork {
-		if start, err = usage.ForkStart(ctx, path); err != nil {
-			return err
-		}
-		if start <= 0 {
+		if start, err = usage.ForkStart(ctx, path); err == nil && start <= 0 {
 			start = math.MaxInt64
 		}
 	}
-	read, err := readRecords(path, opening, fileCursor{}, start)
+	var read rolloutRead
+	if err == nil {
+		read, err = readRecords(ctx, path, opening, fileCursor{}, start)
+	}
 	if err != nil {
-		return err
+		return ctx.Err()
 	}
 	for _, p := range read.foreign {
 		if p.written.Before(opening.At) {
@@ -170,21 +159,8 @@ func (p usagePoint) addReadings(at time.Time, set map[reading]bool) {
 		return
 	}
 	for _, window := range p.snapshot.windows {
-		if window != nil {
-			set[reading{p.snapshot.key(window), window.UsedPercent, window.ResetsAt, at.Unix()}] = true
-		}
+		set[reading{p.snapshot.key(window), window.UsedPercent, window.ResetsAt, at.Unix()}] = true
 	}
-}
-
-// observation is what the snapshot, taken at at, tells of one of its windows.
-func (s *codexSnapshot) observation(window *codexWindow, account string, at time.Time) Observation {
-	return Observation{Provider: Codex, Account: account, Plan: s.plan, Key: s.key(window), Label: s.limitID,
-		WindowMinutes: window.WindowMinutes, UsedPercent: window.UsedPercent, ResetsAt: time.Unix(window.ResetsAt, 0), ObservedAt: at}
-}
-
-// key names one of the snapshot's windows.
-func (s *codexSnapshot) key(window *codexWindow) string {
-	return s.limitID + ":" + strconv.Itoa(window.WindowMinutes)
 }
 
 // correctReadings makes the readings, the windows and the latest readings tell
@@ -197,9 +173,6 @@ func (c *CodexCollector) correctReadings(ctx context.Context, r codexRebuild) er
 	real, newest := map[limit][]Observation{}, map[limit][]seenSnapshot{}
 	for _, s := range r.seen {
 		for _, window := range s.snapshot.windows {
-			if window == nil {
-				continue
-			}
 			k := limit{s.recorded, s.snapshot.key(window)}
 			of := real[k]
 			if window.UsedPercent > 0 {
@@ -236,10 +209,10 @@ func (c *CodexCollector) correctReadings(ctx context.Context, r codexRebuild) er
 			return err
 		}
 	}
-	if err := c.Store.dropLatest(ctx, Codex, func(account string, k reading) bool {
+	if err := c.Store.dropLatest(ctx, Codex, func(_ *sql.Tx, account string, k reading) (bool, error) {
 		known[account] = true
 		_, told := real[limit{account, k.key}]
-		return told && r.wrong[k]
+		return told && r.wrong[k], nil
 	}); err != nil {
 		return err
 	}

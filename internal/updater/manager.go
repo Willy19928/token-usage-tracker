@@ -91,18 +91,34 @@ func WriteJSON(path string, value any) error {
 func (m *Manager) save() error {
 	return WriteJSON(m.file(), saved{AutoCheck: m.status.AutoCheck, CheckedAt: m.status.CheckedAt, Release: m.release, DownloadDir: m.status.CustomDownloadDir, LastDownload: m.status.LastDownload})
 }
-func ResultPath(dir string) string { return filepath.Join(dir, ".token-usage-update-result.json") }
+
+// WorkDir holds a folder of its own, run-*, for each update.
+func WorkDir(stateDir string) string { return filepath.Join(stateDir, ".token-usage-updates") }
+
+// ResultPath is where the update in progress, or the last one, is recorded.
+func ResultPath(stateDir string) string {
+	return filepath.Join(stateDir, ".token-usage-update-result.json")
+}
+
+func readResult(stateDir string) (result Result, ok bool) {
+	data, err := os.ReadFile(ResultPath(stateDir))
+	return result, err == nil && json.Unmarshal(data, &result) == nil
+}
+
+// WriteResult records r as written by this process now.
 func WriteResult(dir string, r Result) error {
 	r.PID = os.Getpid()
 	r.Updated = time.Now().UTC()
 	return WriteJSON(ResultPath(dir), r)
 }
+
+// Status is the updater's state together with what the update helper, another
+// process, recorded last.
 func (m *Manager) Status() Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := m.status
-	var result Result
-	if data, err := os.ReadFile(ResultPath(m.stateDir)); err == nil && json.Unmarshal(data, &result) == nil && result.Target != "" {
+	if result, ok := readResult(m.stateDir); ok && result.Target != "" {
 		if m.current(result) {
 			s.Phase, s.Target = result.Phase, result.Target
 			if result.Error != "" {
@@ -263,7 +279,7 @@ func (m *Manager) prepare(ctx context.Context, r Release) error {
 	if err != nil {
 		return err
 	}
-	root := filepath.Join(m.stateDir, ".token-usage-updates")
+	root := WorkDir(m.stateDir)
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return err
 	}

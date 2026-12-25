@@ -35,6 +35,7 @@ func RemoveFinishedUpdateHelpers() {
 		_ = launchctl("bootout", launchDomain()+"/"+label)
 	}
 }
+
 func StartUpdateHelper(executable, job, stateDir string, managed bool) error {
 	if !managed {
 		return StartDetached(executable, "_apply-update", job)
@@ -50,6 +51,7 @@ func StartUpdateHelper(executable, job, stateDir string, managed bool) error {
 	}
 	return launchctl("bootstrap", launchDomain(), path)
 }
+
 func StopForUpdate(executable, stateDir string, managed bool) error {
 	pid, _ := ReadPID(stateDir)
 	if managed {
@@ -60,6 +62,7 @@ func StopForUpdate(executable, stateDir string, managed bool) error {
 	}
 	return stopDarwinProcess(pid, executable)
 }
+
 func StartAfterUpdate(executable string, managed bool) error {
 	if !managed {
 		return StartDetached(executable, "daemon")

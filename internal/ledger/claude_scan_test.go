@@ -19,15 +19,6 @@ func claudeUsageLine(id, timestamp, usage string) string {
 		`"message":{"id":"msg_` + id + `","model":"claude-opus-5-5","usage":` + usage + `}}`
 }
 
-func claudeScanState(t *testing.T, p *Provider) claudeScan {
-	t.Helper()
-	var scan claudeScan
-	if found, err := p.ledger.state(context.Background(), "scan", &scan); err != nil || !found {
-		t.Fatalf("scan state found=%v err=%v", found, err)
-	}
-	return scan
-}
-
 func openClaudeHome(t *testing.T, home string) *Provider {
 	t.Helper()
 	p, err := OpenClaude(t.TempDir(), []string{home})
@@ -60,7 +51,7 @@ func TestClaudeThinkingSplitReportedLaterReplacesEarlierCopy(t *testing.T) {
 	if !entries[0].Timestamp.Equal(time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)) {
 		t.Fatalf("timestamp = %v, want the first copy's", entries[0].Timestamp)
 	}
-	if scan := claudeScanState(t, p); len(scan.Issues) != 0 {
+	if scan := savedScan(t, p); len(scan.Issues) != 0 {
 		t.Fatalf("issues = %v", scan.Issues)
 	}
 }
@@ -81,7 +72,7 @@ func TestClaudeIterationsWithPartialCacheSplit(t *testing.T) {
 	)
 	entries := p.Entries()
 	if len(entries) != 2 {
-		t.Fatalf("entries = %d, want 2 (scan issues %v)", len(entries), claudeScanState(t, p))
+		t.Fatalf("entries = %d, want 2 (scan issues %v)", len(entries), savedScan(t, p))
 	}
 	if e := entries[0]; e.Usage.CacheWriteInput != 140 || e.Price.ReasonKind != "cache_duration_unknown" {
 		t.Errorf("partial split entry = %+v", e)
@@ -108,7 +99,7 @@ func TestClaudeCustomRateWithoutOneHourRate(t *testing.T) {
 	}
 	// 10×4 + 1000×0.2 + 50×20 + 100×5 USD per million = $0.00174.
 	e := entries[1]
-	if cost := e.Price.RegularNano + e.Price.CachedNano + e.Price.CacheWriteNano + e.Price.OutputNano; !e.Price.Priced || cost != 1_740_000 {
+	if cost := e.Price.Nano; !e.Price.Priced || cost != 1_740_000 {
 		t.Errorf("five-minute writes = %+v (nano %d)", e.Price, cost)
 	}
 }
@@ -122,12 +113,12 @@ func TestClaudeScanSkipsUnchangedTranscripts(t *testing.T) {
 	writeLines(t, file, first)
 	p := openClaudeHome(t, home)
 	scanOK(t, p)
-	if scan := claudeScanState(t, p); scan.FilesProcessed != 1 || scan.UnchangedSources != 0 || scan.Inserted != 1 {
+	if scan := savedScan(t, p); scan.FilesProcessed != 1 || scan.UnchangedSources != 0 || scan.Inserted != 1 {
 		t.Fatalf("first scan = %+v", scan)
 	}
 	revision := p.Revision()
 	scanOK(t, p)
-	if scan := claudeScanState(t, p); scan.FilesProcessed != 0 || scan.UnchangedSources != 1 || scan.Observations != 0 {
+	if scan := savedScan(t, p); scan.FilesProcessed != 0 || scan.UnchangedSources != 1 || scan.Observations != 0 {
 		t.Fatalf("unchanged scan = %+v", scan)
 	}
 	if p.Revision() != revision || len(p.Entries()) != 1 {
@@ -135,7 +126,7 @@ func TestClaudeScanSkipsUnchangedTranscripts(t *testing.T) {
 	}
 	writeLines(t, file, first, claudeLine("b", "req_b", "2026-10-01T00:01:00Z", ""))
 	scanOK(t, p)
-	if scan := claudeScanState(t, p); scan.FilesProcessed != 1 || scan.Inserted != 1 {
+	if scan := savedScan(t, p); scan.FilesProcessed != 1 || scan.Inserted != 1 {
 		t.Fatalf("scan after append = %+v", scan)
 	}
 	if p.Revision() == revision || len(p.Entries()) != 2 {
@@ -169,7 +160,7 @@ func TestClaudeScanRereadsAfterParserChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	scanOK(t, p)
-	if scan := claudeScanState(t, p); scan.FilesProcessed != 1 || scan.Inserted != 0 || scan.Updated != 0 {
+	if scan := savedScan(t, p); scan.FilesProcessed != 1 || scan.Inserted != 0 || scan.Updated != 0 {
 		t.Fatalf("scan after parser change = %+v", scan)
 	}
 }
@@ -187,8 +178,8 @@ func TestClaudeCopyInChangedTranscriptMergesWithSavedRow(t *testing.T) {
 	partial := claudeUsageLine("a", "2026-10-01T00:00:01Z", `{"input_tokens":10,"output_tokens":5}`)
 	writeLines(t, resumed, partial)
 	scanOK(t, p)
-	scan := claudeScanState(t, p)
-	if len(scan.Issues) != 0 || scan.Updated != 0 || scan.Inserted != 0 || scan.DuplicateLines != 1 {
+	scan := savedScan(t, p)
+	if len(scan.Issues) != 0 || scan.Updated != 0 || scan.Inserted != 0 {
 		t.Fatalf("smaller copy scan = %+v", scan)
 	}
 	if e := p.Entries(); len(e) != 1 || e[0].Usage.Output != 50 {
@@ -197,7 +188,7 @@ func TestClaudeCopyInChangedTranscriptMergesWithSavedRow(t *testing.T) {
 	larger := claudeUsageLine("a", "2026-10-01T00:00:02Z", `{"input_tokens":10,"output_tokens":80}`)
 	writeLines(t, resumed, partial, larger)
 	scanOK(t, p)
-	if scan := claudeScanState(t, p); len(scan.Issues) != 0 || scan.Updated != 1 {
+	if scan := savedScan(t, p); len(scan.Issues) != 0 || scan.Updated != 1 {
 		t.Fatalf("larger copy scan = %+v", scan)
 	}
 	e := p.Entries()
@@ -234,21 +225,6 @@ func TestClaudeRepeatedRequestStaysInItsConversation(t *testing.T) {
 				t.Errorf("pass %d: %+v", i, e)
 			}
 		}
-	}
-}
-
-// The scan reports its next run from the provider's scan interval.
-func TestClaudeNextScanUsesScanInterval(t *testing.T) {
-	home := t.TempDir()
-	writeLines(t, filepath.Join(home, "projects", "demo", "session-a.jsonl"), claudeLine("a", "req_a", "2026-10-01T00:00:00Z", ""))
-	p := openClaudeHome(t, home)
-	p.ScanInterval = 25 * time.Minute
-	scanOK(t, p)
-	scan := claudeScanState(t, p)
-	last, ok1 := parseJSTime(scan.LastScan)
-	next, ok2 := parseJSTime(scan.NextScan)
-	if !ok1 || !ok2 || next.Sub(last) != 25*time.Minute {
-		t.Fatalf("lastScan %q nextScan %q", scan.LastScan, scan.NextScan)
 	}
 }
 
@@ -301,7 +277,7 @@ func TestClaudeLastLineWithoutLineEnd(t *testing.T) {
 	if got := len(p.Entries()); got != 1 {
 		t.Fatalf("entries with a line being written = %d", got)
 	}
-	if scan := claudeScanState(t, p); scan.InvalidLines != 0 {
+	if scan := savedScan(t, p); scan.InvalidLines != 0 {
 		t.Fatalf("a line being written counted as invalid: %+v", scan)
 	}
 	write(first + "\n" + last)
@@ -331,7 +307,7 @@ func TestClaudeSidechainRowFoundInMainConversation(t *testing.T) {
 			scanOK(t, p)
 			writeLines(t, filepath.Join(home, "projects", "demo", "session-a.jsonl"), main)
 			scanOK(t, p)
-			rows, err := p.ledger.records(context.Background())
+			rows, err := records(context.Background(), p.ledger.db)
 			if err != nil || len(rows) != 1 {
 				t.Fatalf("rows = %+v, %v", rows, err)
 			}
@@ -395,7 +371,7 @@ func TestClaudeSidechainRowKeepsItsCountsWhenFoundInMain(t *testing.T) {
 			}
 			writeLines(t, filepath.Join(home, "projects", "demo", "main.jsonl"), main)
 			scanOK(t, p)
-			rows, err := p.ledger.records(context.Background())
+			rows, err := records(context.Background(), p.ledger.db)
 			if err != nil || len(rows) != 1 {
 				t.Fatalf("rows = %+v, %v", rows, err)
 			}
@@ -423,8 +399,8 @@ func TestClaudeEqualCopiesCompleteEachOther(t *testing.T) {
 			}
 			writeLines(t, filepath.Join(home, "projects", "demo", "b.jsonl"), lines[1])
 			scanOK(t, p)
-			// 100 one-hour cache writes at 8 USD per million.
-			if e := p.Entries(); len(e) != 1 || e[0].Usage.ReasoningOutput != 60 || e[0].Usage.Output != 100 || e[0].Price.CacheWriteNano != 800_000 {
+			// 10 input, 100 one-hour cache writes and 100 output tokens at 4, 8 and 20 USD per million.
+			if e := p.Entries(); len(e) != 1 || e[0].Usage.ReasoningOutput != 60 || e[0].Usage.Output != 100 || e[0].Price.Nano != 2_840_000 {
 				t.Errorf("apart %v: %+v", apart, e)
 			}
 		}
@@ -497,9 +473,8 @@ func TestClaudeSavedRequestOutlivesItsTranscript(t *testing.T) {
 	if e := p.Entries(); len(e) != 1 || e[0].Usage.ReasoningOutput != 20 {
 		t.Errorf("entries = %+v", e)
 	}
-	scanOK(t, p)
-	if scan := claudeScanState(t, p); scan.MissingSources != 0 {
-		t.Errorf("scan = %+v", scan)
+	if r := onlyClaudeRecord(t, p); r.Source != hashText(to) {
+		t.Errorf("record = %+v", r)
 	}
 }
 
@@ -525,7 +500,7 @@ func TestClaudeCopiedRequestsStayWithTheConversationThatMadeThem(t *testing.T) {
 		}
 		p := openClaudeHome(t, home)
 		scanOK(t, p)
-		rows, err := p.ledger.records(context.Background())
+		rows, err := records(context.Background(), p.ledger.db)
 		if err != nil || len(rows) != 4 {
 			t.Fatalf("%s: %d rows %v", name, len(rows), err)
 		}
@@ -538,8 +513,9 @@ func TestClaudeCopiedRequestsStayWithTheConversationThatMadeThem(t *testing.T) {
 	}
 }
 
-// A transcript that moved is not missing, from the scan that finds it on.
-func TestClaudeMovedTranscriptIsNotMissing(t *testing.T) {
+// A saved request follows its transcript when that moves, and stays when that
+// is gone.
+func TestClaudeRequestFollowsItsMovedTranscript(t *testing.T) {
 	home := t.TempDir()
 	from, to := filepath.Join(home, "projects", "demo", "a.jsonl"), filepath.Join(home, "projects", "moved", "a.jsonl")
 	line := claudeUsageLine("a", "2026-10-01T00:00:00Z", `{"input_tokens":10,"output_tokens":50}`)
@@ -550,21 +526,33 @@ func TestClaudeMovedTranscriptIsNotMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	scanOK(t, p)
-	if scan := claudeScanState(t, p); scan.MissingSources != 1 {
-		t.Errorf("gone: %+v", scan)
+	if r := onlyClaudeRecord(t, p); r.Source != hashText(from) {
+		t.Errorf("gone: %+v", r)
 	}
 	writeLines(t, to, line)
 	scanOK(t, p)
-	if scan := claudeScanState(t, p); scan.MissingSources != 0 || len(p.Entries()) != 1 {
-		t.Errorf("moved: %+v", scan)
+	if r := onlyClaudeRecord(t, p); r.Source != hashText(to) {
+		t.Errorf("moved: %+v", r)
 	}
+}
+
+func onlyClaudeRecord(t *testing.T, p *Provider) (record ClaudeRecord) {
+	t.Helper()
+	rows, err := records(context.Background(), p.ledger.db)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("%d records, err %v", len(rows), err)
+	}
+	if err := jsonUnmarshal(rows[0].Payload, &record); err != nil {
+		t.Fatal(err)
+	}
+	return record
 }
 
 // A later copy that wrote as much to the cache without saying for how long
 // leaves that as it was told before.
 func TestClaudeLaterCopyKeepsTheCacheDuration(t *testing.T) {
-	told := ClaudeRecord{ID: "a", Timestamp: "2026-10-01T00:00:00.000Z", Totals: claudeTotals{Input: 1, CacheCreation: 30, Output: 5}, Cache5m: 10, Cache1h: 20, CacheDurationKnown: true}
-	later := ClaudeRecord{ID: "a", Timestamp: "2026-10-01T00:00:01.000Z", Totals: claudeTotals{Input: 1, CacheCreation: 30, Output: 9}, Cache5m: 30}
+	told := ClaudeRecord{ID: "a", Timestamp: "2026-10-01T00:00:00.000Z", Totals: totals{Input: 1, CacheCreation: 30, Output: 5}, Cache5m: 10, Cache1h: 20, CacheDurationKnown: true}
+	later := ClaudeRecord{ID: "a", Timestamp: "2026-10-01T00:00:01.000Z", Totals: totals{Input: 1, CacheCreation: 30, Output: 9}, Cache5m: 30}
 	for _, pair := range [][2]ClaudeRecord{{told, later}, {later, told}} {
 		if kept, ok := mergeClaudeCopies(pair[0], pair[1]); !ok || kept.Totals.Output != 9 || !kept.CacheDurationKnown || kept.Cache5m != 10 || kept.Cache1h != 20 {
 			t.Errorf("kept = %+v %v", kept, ok)

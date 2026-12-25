@@ -61,7 +61,7 @@ func TestTimezonePersistsAndRepeatedHoursRemainDistinct(t *testing.T) {
 	}
 }
 
-func TestTimezoneBackfillRoundsUniformAndChangingFractionalOffsets(t *testing.T) {
+func TestHoursStartRightInZonesWithFractionalOffsets(t *testing.T) {
 	for _, tc := range []struct {
 		zone     string
 		at, want []string
@@ -83,12 +83,6 @@ func TestTimezoneBackfillRoundsUniformAndChangingFractionalOffsets(t *testing.T)
 					t.Fatal(err)
 				}
 			}
-			if _, err := st.db.Exec(`UPDATE usage_events SET hour_start=0`); err != nil {
-				t.Fatal(err)
-			}
-			if err := st.initTimezone(ctx); err != nil {
-				t.Fatal(err)
-			}
 			points, err := st.Timeseries(ctx, model.Filter{}, "hour")
 			if err != nil {
 				t.Fatal(err)
@@ -98,7 +92,7 @@ func TestTimezoneBackfillRoundsUniformAndChangingFractionalOffsets(t *testing.T)
 			}
 			for i, point := range points {
 				if point.Time.Format(time.RFC3339) != tc.want[i] || point.Usage.Total != 10 {
-					t.Fatalf("incorrect migrated hour: %+v", point)
+					t.Fatalf("incorrect hour: %+v", point)
 				}
 			}
 		})

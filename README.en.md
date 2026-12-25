@@ -154,7 +154,6 @@ service folder/
 ├─ config.json             settings
 ├─ daemon.log              service log
 ├─ token-usage-start.vbs   starts the service at sign-in (Windows)
-├─ backups/                backups taken before a software update
 ├─ codex/                  Codex statistics (usage.sqlite)
 ├─ claude/                 Claude Code ledger (usage.sqlite)
 ├─ antigravity/            Antigravity ledger (usage.sqlite)

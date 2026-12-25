@@ -2,37 +2,20 @@
 
 package platform
 
-import (
-	"fmt"
-	"os"
-	"os/exec"
-)
+import "errors"
+
+var errUnsupported = errors.New("這個平台不支援背景服務與自動更新")
 
 func InstallService(executable, stateDir string) (ServiceResult, error) {
-	return ServiceResult{Warning: "目前平台沒有自動服務安裝器"}, nil
+	return ServiceResult{}, errUnsupported
 }
-func LockDown(path string) error                       { return os.Chmod(path, 0o700) }
-func SetPrivateUmask()                                 {}
-func UninstallService(_ string, stateDir string) error { return nil }
-func StartDetached(executable string, args ...string) error {
-	return exec.Command(executable, args...).Start()
-}
-func HideConsole()                {}
-func HasGUI() bool                { return false }
-func OpenURL(rawURL string) error { return fmt.Errorf("目前平台不支援自動開啟瀏覽器") }
-func RemoveInstalledExecutable(executable, stateDir string, purge bool) error {
-	if purge {
-		if err := ValidatePurgeStateDir(stateDir); err != nil {
-			return err
-		}
-	}
-	if err := os.Remove(executable); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	if purge {
-		return os.RemoveAll(stateDir)
-	}
-	return nil
-}
-
-func ServiceExecutable(stateDir string) (string, bool) { return "", false }
+func UninstallService(executable, stateDir string) error                     { return nil }
+func ServiceExecutable(stateDir string) (string, bool)                       { return "", false }
+func ProcessRunsExecutable(pid int, executables ...string) bool              { return false }
+func HasGUI() bool                                                           { return false }
+func OpenURL(rawURL string) error                                            { return errUnsupported }
+func ManagedUpdateService() bool                                             { return false }
+func StartUpdateHelper(executable, job, stateDir string, managed bool) error { return errUnsupported }
+func StopForUpdate(executable, stateDir string, managed bool) error          { return errUnsupported }
+func StartAfterUpdate(executable string, managed bool) error                 { return errUnsupported }
+func RemoveFinishedUpdateHelpers()                                           {}

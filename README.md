@@ -154,7 +154,6 @@ Linux：
 ├─ config.json             設定
 ├─ daemon.log              服務紀錄
 ├─ token-usage-start.vbs   登入時啟動服務（Windows）
-├─ backups/                軟體更新前的備份
 ├─ codex/                  Codex 統計（usage.sqlite）
 ├─ claude/                 Claude Code 帳本（usage.sqlite）
 ├─ antigravity/            Antigravity 帳本（usage.sqlite）

@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"syscall"
-	"time"
 )
 
 // systemdUnitPath is where the user unit of the background service is kept.
@@ -80,10 +79,6 @@ func InstallService(executable, stateDir string) (ServiceResult, error) {
 	return result, nil
 }
 
-func LockDown(path string) error { return os.Chmod(path, 0o700) }
-
-func SetPrivateUmask() { syscall.Umask(0o077) }
-
 func UninstallService(_ string, stateDir string) error {
 	if _, err := exec.LookPath("systemctl"); err == nil {
 		_, _ = exec.Command("systemctl", "--user", "disable", "--now", "token-usage.service").CombinedOutput()
@@ -100,7 +95,7 @@ func UninstallService(_ string, stateDir string) error {
 			return err
 		}
 	}
-	_ = os.Remove(filepath.Join(stateDir, "token-usage.pid"))
+	_ = os.Remove(pidPath(stateDir))
 	return nil
 }
 
@@ -137,26 +132,11 @@ func stopProcess(pid int, executable string) error {
 	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil && err != syscall.ESRCH {
 		return err
 	}
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		if running, live := runningExecutable(pid); !live || running != executable {
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return fmt.Errorf("服務沒有停止，已取消操作")
+	return waitExit(func() (bool, error) {
+		running, live := runningExecutable(pid)
+		return live && running == executable, nil
+	})
 }
-
-func StartDetached(executable string, args ...string) error {
-	command := exec.Command(executable, args...)
-	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	command.Stdin = nil
-	command.Stdout = nil
-	command.Stderr = nil
-	return command.Start()
-}
-
-func HideConsole() {}
 
 func HasGUI() bool {
 	return os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != ""
@@ -167,32 +147,6 @@ func OpenURL(rawURL string) error {
 		return fmt.Errorf("無圖形環境")
 	}
 	return exec.Command("xdg-open", rawURL).Start()
-}
-
-func RemoveInstalledExecutable(executable, stateDir string, purge bool) error {
-	exeAbs, err := filepath.Abs(executable)
-	if err != nil {
-		return err
-	}
-	stateAbs, err := filepath.Abs(stateDir)
-	if err != nil {
-		return err
-	}
-	if filepath.Base(exeAbs) != "token-usage" {
-		return fmt.Errorf("拒絕清理非 token-usage 執行檔")
-	}
-	if purge {
-		if err := ValidatePurgeStateDir(stateAbs); err != nil {
-			return err
-		}
-	}
-	if err := os.Remove(exeAbs); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	if purge {
-		return os.RemoveAll(stateAbs)
-	}
-	return nil
 }
 
 // ServiceExecutable returns the executable the systemd user unit starts as

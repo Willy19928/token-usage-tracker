@@ -2,9 +2,7 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -14,153 +12,6 @@ import (
 	"tokenusage/internal/model"
 	"tokenusage/internal/pricing"
 )
-
-func BenchmarkEventExportTraversal(b *testing.B) {
-	path := os.Getenv("TOKEN_USAGE_BENCH_DB")
-	if path == "" {
-		b.Skip("set TOKEN_USAGE_BENCH_DB to a disposable database copy")
-	}
-	st, err := Open(path)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer st.Close()
-	b.Run("offset-pages", func(b *testing.B) {
-		for range b.N {
-			count := 0
-			for offset := 0; ; offset += 5000 {
-				items, err := st.Events(context.Background(), EventQuery{Limit: 5000, Offset: offset})
-				if err != nil {
-					b.Fatal(err)
-				}
-				count += len(items)
-				if len(items) < 5000 {
-					break
-				}
-			}
-			if count == 0 {
-				b.Fatal("no export events")
-			}
-		}
-	})
-	b.Run("single-snapshot", func(b *testing.B) {
-		for range b.N {
-			count := 0
-			if err := st.WalkEvents(context.Background(), model.Filter{}, func(model.UsageEvent) error {
-				count++
-				return nil
-			}); err != nil {
-				b.Fatal(err)
-			}
-			if count == 0 {
-				b.Fatal("no export events")
-			}
-		}
-	})
-}
-
-func BenchmarkPricingEventTraversal(b *testing.B) {
-	path := os.Getenv("TOKEN_USAGE_BENCH_DB")
-	if path == "" {
-		b.Skip("set TOKEN_USAGE_BENCH_DB to a disposable database copy")
-	}
-	st, err := Open(path)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer st.Close()
-	for range b.N {
-		count := 0
-		if err := st.WalkPricingEvents(context.Background(), model.Filter{}, func(model.UsageEvent) error {
-			count++
-			return nil
-		}); err != nil {
-			b.Fatal(err)
-		}
-		if count == 0 {
-			b.Fatal("no pricing events")
-		}
-	}
-}
-
-func BenchmarkPricingAggregateTraversal(b *testing.B) {
-	path := os.Getenv("TOKEN_USAGE_BENCH_DB")
-	if path == "" {
-		b.Skip("set TOKEN_USAGE_BENCH_DB to a disposable database copy")
-	}
-	st, err := Open(path)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer st.Close()
-	for range b.N {
-		count := 0
-		if err := st.WalkPricingAggregates(context.Background(), model.Filter{}, func(model.UsageEvent) error {
-			count++
-			return nil
-		}); err != nil {
-			b.Fatal(err)
-		}
-		if count == 0 {
-			b.Fatal("no pricing aggregates")
-		}
-	}
-}
-
-func BenchmarkDashboardQueries(b *testing.B) {
-	path := os.Getenv("TOKEN_USAGE_BENCH_DB")
-	if path == "" {
-		b.Skip("set TOKEN_USAGE_BENCH_DB to a disposable database copy")
-	}
-	st, err := Open(path)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer st.Close()
-	filter := model.Filter{SinceDate: "2026-01-01", UntilDate: "2026-01-08"}
-	b.Run("summary-7d", func(b *testing.B) {
-		for range b.N {
-			if _, err := st.Summary(context.Background(), filter); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
-	b.Run("timeseries-all", func(b *testing.B) {
-		for range b.N {
-			if _, err := st.Timeseries(context.Background(), model.Filter{}, "day"); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
-	b.Run("dimensions", func(b *testing.B) {
-		for range b.N {
-			if _, err := st.Dimensions(context.Background()); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
-	b.Run("breakdown-model-7d", func(b *testing.B) {
-		for range b.N {
-			if _, err := st.Breakdown(context.Background(), filter, "model", 100); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
-	b.Run("breakdown-thread-7d", func(b *testing.B) {
-		for range b.N {
-			if _, err := st.Breakdown(context.Background(), filter, "thread", 100); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
-	b.Run("sessions-7d", func(b *testing.B) {
-		for range b.N {
-			if _, err := st.Sessions(context.Background(), filter, 100, 0); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
-}
 
 func TestHourlyTimeseriesUsesInclusiveSinceAndExclusiveUntil(t *testing.T) {
 	ctx := context.Background()
@@ -272,11 +123,11 @@ func TestPricingAggregatesMatchRawEventsAndDimensions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	raw, _ := pricing.NewBuilder(nil)
-	if err := st.WalkPricingEvents(ctx, model.Filter{}, raw.Add); err != nil {
+	raw := pricing.NewBuilder(nil, time.Local)
+	if err := st.WalkEvents(ctx, model.Filter{}, raw.Add); err != nil {
 		t.Fatal(err)
 	}
-	aggregated, _ := pricing.NewBuilder(nil)
+	aggregated := pricing.NewBuilder(nil, time.Local)
 	if err := st.WalkPricingAggregates(ctx, model.Filter{}, aggregated.Add); err != nil {
 		t.Fatal(err)
 	}
@@ -285,16 +136,16 @@ func TestPricingAggregatesMatchRawEventsAndDimensions(t *testing.T) {
 	}
 	rawSessions := map[string]*pricing.Builder{}
 	for _, sessionID := range []string{"s1", "s2", "s3", "s4", "s5"} {
-		rawSessions[sessionID], _ = pricing.NewBuilder(nil)
+		rawSessions[sessionID] = pricing.NewBuilder(nil, time.Local)
 	}
-	if err := st.WalkPricingEvents(ctx, model.Filter{}, func(event model.UsageEvent) error {
+	if err := st.WalkEvents(ctx, model.Filter{}, func(event model.UsageEvent) error {
 		return rawSessions[event.SessionID].Add(event)
 	}); err != nil {
 		t.Fatal(err)
 	}
 	aggregatedSessions := map[string]*pricing.Builder{}
 	for sessionID := range rawSessions {
-		aggregatedSessions[sessionID], _ = pricing.NewBuilder(nil)
+		aggregatedSessions[sessionID] = pricing.NewBuilder(nil, time.Local)
 	}
 	if err := st.WalkSessionPricingAggregates(ctx, model.Filter{}, []string{"s1", "s2", "s3", "s4", "s5"}, func(event model.UsageEvent) error {
 		return aggregatedSessions[event.SessionID].Add(event)
@@ -315,7 +166,7 @@ func TestPricingAggregatesMatchRawEventsAndDimensions(t *testing.T) {
 		!reflect.DeepEqual(dimensions.Projects, []string{"/p1", "/p2"}) {
 		t.Fatalf("unexpected dimensions: %#v", dimensions)
 	}
-	sessions, err := st.Sessions(ctx, model.Filter{Search: "p2"}, 100, 0)
+	sessions, err := st.Sessions(ctx, model.Filter{Search: "p2"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -415,248 +266,8 @@ func TestWarningsAreGroupedByKindAndPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status.WarningCount != 1 || status.AccountingMode != "jsonl_only" {
+	if status.WarningCount != 1 {
 		t.Fatalf("unexpected status: %+v", status)
-	}
-}
-
-func TestLegacyCumulativeResetWarningsAreHistorical(t *testing.T) {
-	ctx := context.Background()
-	st, err := Open(filepath.Join(t.TempDir(), "usage.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	if err := st.AddWarning(ctx, "cumulative_reset", "legacy.jsonl", "already accounted with last_token_usage"); err != nil {
-		t.Fatal(err)
-	}
-	warnings, err := st.Warnings(ctx, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(warnings) != 0 {
-		t.Fatalf("legacy informational warning remained actionable: %+v", warnings)
-	}
-	status, err := st.Status(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status.WarningCount != 0 {
-		t.Fatalf("legacy informational warning kept the red status active: %+v", status)
-	}
-	summary, err := st.Summary(ctx, model.Filter{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if summary.CoverageIncomplete {
-		t.Fatalf("legacy informational warning marked coverage incomplete: %+v", summary)
-	}
-	var retained int
-	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM warnings WHERE kind='cumulative_reset'`).Scan(&retained); err != nil {
-		t.Fatal(err)
-	}
-	if retained != 1 {
-		t.Fatalf("legacy audit row was deleted: %d", retained)
-	}
-}
-
-func TestV2MigrationPreservesDerivedRowsUntilApprovedRebuild(t *testing.T) {
-	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "usage.sqlite")
-	st, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	at := time.Date(2026, 7, 30, 1, 0, 0, 0, time.UTC)
-	if _, err := st.InsertEvent(ctx, model.UsageEvent{
-		ID: "old-json", Timestamp: at, Usage: model.TokenUsage{Input: 8, Output: 2, Total: 10},
-		Provenance: model.ProvenanceSessionJSONL, Confidence: model.ConfidenceExact,
-	}, "old.jsonl"); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
-	}
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`UPDATE meta SET value='2' WHERE key='schema_version';
-		CREATE TABLE otel_series(series_key TEXT PRIMARY KEY);
-		CREATE TABLE otel_coverage(run_id TEXT PRIMARY KEY,started_at INTEGER,last_at INTEGER);
-		INSERT INTO otel_coverage VALUES('legacy',1,2);`); err != nil {
-		db.Close()
-		t.Fatal(err)
-	}
-	db.Close()
-
-	st, err = Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	summary, err := st.Summary(ctx, model.Filter{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if summary.GrandTotal != 10 || summary.EventCount != 1 {
-		t.Fatalf("legacy derived rows were changed before approval: %+v", summary)
-	}
-	if reason, pending, err := st.HistoricalRebuildReason(ctx); err != nil || !pending || reason == "" {
-		t.Fatalf("migration did not request an approved rebuild: pending=%v reason=%q err=%v", pending, reason, err)
-	}
-	var count int
-	if err := st.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name LIKE 'otel_%'`).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count != 2 {
-		t.Fatalf("legacy tables were removed before approval: %d", count)
-	}
-	if err := st.ResetHistorical(ctx); err != nil {
-		t.Fatal(err)
-	}
-	summary, _ = st.Summary(ctx, model.Filter{})
-	if summary.GrandTotal != 0 || summary.EventCount != 0 {
-		t.Fatalf("approved rebuild did not clear derived rows: %+v", summary)
-	}
-	if _, pending, err := st.HistoricalRebuildReason(ctx); err != nil || pending {
-		t.Fatalf("approved rebuild left pending marker: pending=%v err=%v", pending, err)
-	}
-}
-
-func TestV3MigrationAddsEventSegmentAndWaitsForApproval(t *testing.T) {
-	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "usage.sqlite")
-	st, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.InsertEvent(ctx, model.UsageEvent{
-		ID: "v3-derived", Timestamp: time.Now(), SessionID: "session", Segment: 2,
-		Usage:      model.TokenUsage{Input: 8, Output: 2, Total: 10},
-		Provenance: model.ProvenanceSessionJSONL, Confidence: model.ConfidenceExact,
-	}, "old.jsonl"); err != nil {
-		st.Close()
-		t.Fatal(err)
-	}
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
-	}
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`UPDATE meta SET value='3' WHERE key='schema_version';
-		ALTER TABLE usage_events DROP COLUMN segment;`); err != nil {
-		db.Close()
-		t.Fatal(err)
-	}
-	db.Close()
-
-	st, err = Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	summary, err := st.Summary(ctx, model.Filter{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if summary.EventCount != 1 || summary.GrandTotal != 10 {
-		t.Fatalf("v3 derived rows were changed before approval: %+v", summary)
-	}
-	if reason, pending, err := st.HistoricalRebuildReason(ctx); err != nil || !pending || reason == "" {
-		t.Fatalf("migration did not request an approved rebuild: pending=%v reason=%q err=%v", pending, reason, err)
-	}
-	var segmentColumns int
-	rows, err := st.db.Query(`PRAGMA table_info(usage_events)`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for rows.Next() {
-		var cid, notNull, primaryKey int
-		var name, typ string
-		var defaultValue any
-		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &primaryKey); err != nil {
-			rows.Close()
-			t.Fatal(err)
-		}
-		if name == "segment" {
-			segmentColumns++
-		}
-	}
-	rows.Close()
-	if segmentColumns != 1 {
-		t.Fatalf("segment column count = %d", segmentColumns)
-	}
-}
-
-func TestV4MigrationPreservesHistoryUntilSingleMetadataRebuildApproved(t *testing.T) {
-	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "usage.sqlite")
-	st, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.InsertEvent(ctx, model.UsageEvent{
-		ID: "v4-derived", Timestamp: time.Now(), SessionID: "single-meta-fork",
-		Usage:      model.TokenUsage{Input: 8, Output: 2, Total: 10},
-		Provenance: model.ProvenanceSessionJSONL, Confidence: model.ConfidenceExact,
-	}, "single-meta-fork.jsonl"); err != nil {
-		st.Close()
-		t.Fatal(err)
-	}
-	if err := st.PutCursor(ctx, FileCursor{
-		Path: "single-meta-fork.jsonl", SessionID: "single-meta-fork", ForkedFromID: "parent",
-		Cumulative: model.TokenUsage{Input: 8, Output: 2, Total: 10},
-	}); err != nil {
-		st.Close()
-		t.Fatal(err)
-	}
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`UPDATE meta SET value='4' WHERE key='schema_version'`); err != nil {
-		db.Close()
-		t.Fatal(err)
-	}
-	db.Close()
-
-	st, err = Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	summary, err := st.Summary(ctx, model.Filter{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if summary.EventCount != 1 || summary.GrandTotal != 10 {
-		t.Fatalf("v4 derived rows were changed before approval: %+v", summary)
-	}
-	if _, ok, err := st.GetCursor(ctx, "single-meta-fork.jsonl"); err != nil || !ok {
-		t.Fatalf("v4 cursor was removed before approval: ok=%v err=%v", ok, err)
-	}
-	if reason, pending, err := st.HistoricalRebuildReason(ctx); err != nil || !pending || reason == "" {
-		t.Fatalf("migration did not request an approved rebuild: pending=%v reason=%q err=%v", pending, reason, err)
-	}
-	var version string
-	if err := st.db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version); err != nil {
-		t.Fatal(err)
-	}
-	if version != "11" {
-		t.Fatalf("schema version = %q, want 11", version)
-	}
-	if err := st.ResetHistorical(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok, err := st.GetCursor(ctx, "single-meta-fork.jsonl"); err != nil || ok {
-		t.Fatalf("approved rebuild did not clear v4 cursor: ok=%v err=%v", ok, err)
 	}
 }
 
@@ -670,8 +281,8 @@ func TestCanonicalViewsUseOnlyJSONL(t *testing.T) {
 	at := time.Date(2026, 7, 30, 10, 0, 0, 0, time.UTC)
 	for _, event := range []model.UsageEvent{
 		{ID: "json", Timestamp: at, SessionID: "session", Usage: model.TokenUsage{Input: 80, Output: 20, Total: 100}, Provenance: model.ProvenanceSessionJSONL, Confidence: model.ConfidenceExact},
-		{ID: "legacy-otel", Timestamp: at, Usage: model.TokenUsage{Input: 120, Output: 30, Total: 150}, Provenance: "otel", Confidence: model.ConfidenceExact},
-		{ID: "legacy-state", Usage: model.TokenUsage{Total: 90}, Provenance: "state_fallback", Confidence: model.ConfidenceAggregateOnly},
+		{ID: "other", Timestamp: at, Usage: model.TokenUsage{Input: 120, Output: 30, Total: 150}, Provenance: "other", Confidence: model.ConfidenceExact},
+		{ID: "another", Usage: model.TokenUsage{Total: 90}, Provenance: "another", Confidence: model.ConfidenceExact},
 	} {
 		if _, err := st.InsertEvent(ctx, event, event.ID); err != nil {
 			t.Fatal(err)
@@ -783,29 +394,4 @@ func TestResetHistoricalEmptiesEveryDerivedTable(t *testing.T) {
 			t.Errorf("meta %s lost: %v", key, err)
 		}
 	}
-}
-
-// WalkPricingEvents walks the canonical pricing view one request at a time:
-// the reference the aggregated walk the estimator uses is checked against.
-func (s *Store) WalkPricingEvents(ctx context.Context, filter model.Filter, fn func(model.UsageEvent) error) error {
-	where, args := canonicalWhere(filter)
-	rows, err := s.reader().QueryContext(ctx, `SELECT id,usage_at,local_date,local_hour,observed_at,machine_id,
-		session_id,turn_id,model,source,agent_type,project_path,thread_title,
-		input_tokens,cached_input_tokens,cache_write_input_tokens,output_tokens,
-		reasoning_output_tokens,total_tokens,provenance,confidence,codex_home,service_mode,service_tier,mode_source
-		FROM usage_events e WHERE `+where, args...)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		item, scanErr := scanUsageEvent(rows)
-		if scanErr != nil {
-			return scanErr
-		}
-		if err := fn(item); err != nil {
-			return err
-		}
-	}
-	return rows.Err()
 }

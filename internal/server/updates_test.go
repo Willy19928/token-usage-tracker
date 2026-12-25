@@ -11,7 +11,7 @@ import (
 )
 
 func TestUpdateAPIRequiresExplicitConfirmationAndSameOrigin(t *testing.T) {
-	s := &Server{Updates: updater.New(t.TempDir(), "2.5.0", "windows", "amd64", nil)}
+	s := testServer(t, &Server{Updates: updater.New(t.TempDir(), "2.5.0", "windows", "amd64", nil)})
 	for _, tc := range []struct {
 		path, method, body, origin string
 		code                       int
@@ -40,7 +40,7 @@ func TestUpdateAPIRequiresExplicitConfirmationAndSameOrigin(t *testing.T) {
 }
 
 func TestUpdateDirectoryAPI(t *testing.T) {
-	s := &Server{Updates: updater.New(t.TempDir(), "2.6.1", "windows", "amd64", nil)}
+	s := testServer(t, &Server{Updates: updater.New(t.TempDir(), "2.6.1", "windows", "amd64", nil)})
 	want := filepath.Join(t.TempDir(), "downloads")
 	data, _ := json.Marshal(map[string]string{"download_dir": want})
 	r := httptest.NewRequest("POST", "http://127.0.0.1/api/v1/updates/preferences", strings.NewReader(string(data)))

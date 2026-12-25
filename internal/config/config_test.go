@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"tokenusage/internal/pricing"
@@ -134,9 +135,9 @@ func TestLoadDropsOverridesForModelsThatGainedBuiltInPrices(t *testing.T) {
 		cfg.PricingOverrides["internal-review"].AliasOf != "gpt-6.2-sol" {
 		t.Fatalf("overrides=%+v", cfg.PricingOverrides)
 	}
-	rate, ok, err := pricing.Resolve("gpt-6.2-sol", cfg.PricingOverrides)
-	if err != nil || !ok || rate.Custom || rate.InputNanoPerToken != 2000 {
-		t.Fatalf("official price must apply: rate=%+v ok=%v err=%v", rate, ok, err)
+	official, _ := pricing.Resolve("gpt-6.2-sol", nil)
+	if rate, ok := pricing.Resolve("gpt-6.2-sol", cfg.PricingOverrides); !ok || !reflect.DeepEqual(rate, official) {
+		t.Fatalf("official price must apply: rate=%+v ok=%v", rate, ok)
 	}
 	if err := Save(paths, Config{Port: 43189, PricingOverrides: map[string]pricing.Override{"gpt-6.2-sol": {AliasOf: "gpt-6-sol"}}}); err == nil {
 		t.Fatal("a new override for a built-in model must still be refused")

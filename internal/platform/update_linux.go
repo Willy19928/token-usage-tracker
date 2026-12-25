@@ -12,6 +12,7 @@ func ManagedUpdateService() bool {
 	data, _ := os.ReadFile("/proc/self/cgroup")
 	return strings.Contains(string(data), "/token-usage.service")
 }
+
 func StartUpdateHelper(executable, job, stateDir string, managed bool) error {
 	if !managed {
 		return StartDetached(executable, "_apply-update", job)
@@ -35,6 +36,7 @@ func StartUpdateHelper(executable, job, stateDir string, managed bool) error {
 	}
 	return nil
 }
+
 func StopForUpdate(executable, stateDir string, managed bool) error {
 	pid, _ := ReadPID(stateDir)
 	if managed {
@@ -51,6 +53,7 @@ func StopForUpdate(executable, stateDir string, managed bool) error {
 	}
 	return stopProcess(pid, running)
 }
+
 func StartAfterUpdate(executable string, managed bool) error {
 	if !managed {
 		return StartDetached(executable, "daemon")
@@ -61,4 +64,5 @@ func StartAfterUpdate(executable string, managed bool) error {
 	}
 	return nil
 }
+
 func RemoveFinishedUpdateHelpers() {}

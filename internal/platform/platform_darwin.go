@@ -15,6 +15,7 @@ import (
 )
 
 func launchDomain() string { return "gui/" + strconv.Itoa(os.Getuid()) }
+
 func launchAgentPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -22,14 +23,17 @@ func launchAgentPath() (string, error) {
 	}
 	return filepath.Join(home, "Library", "LaunchAgents", launchAgentLabel+".plist"), nil
 }
+
 func plistString(value string) string {
 	var b bytes.Buffer
 	_ = xml.EscapeText(&b, []byte(value))
 	return "<string>" + b.String() + "</string>"
 }
+
+// launchPlist is the launchd job that runs executable with args for stateDir.
 func launchPlist(label, executable, stateDir string, args []string, keepAlive bool) (string, error) {
 	if !filepath.IsAbs(executable) || !filepath.IsAbs(stateDir) || strings.ContainsAny(executable+stateDir, "\x00\r\n") {
-		return "", fmt.Errorf("invalid launch agent path")
+		return "", fmt.Errorf("服務路徑無效或包含不安全的控制字元")
 	}
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>Label</key>`)
@@ -53,6 +57,7 @@ func launchPlist(label, executable, stateDir string, args []string, keepAlive bo
 	b.WriteString("<key>ProcessType</key><string>Background</string><key>ExitTimeOut</key><integer>25</integer></dict></plist>")
 	return b.String(), nil
 }
+
 func launchctl(args ...string) error {
 	output, err := exec.Command("/bin/launchctl", args...).CombinedOutput()
 	if err != nil {
@@ -86,6 +91,7 @@ func InstallService(executable, stateDir string) (ServiceResult, error) {
 	}
 	return ServiceResult{Detail: path}, nil
 }
+
 func UninstallService(executable, stateDir string) error {
 	if err := stopLaunchAgent(executable, stateDir); err != nil {
 		return err
@@ -97,39 +103,13 @@ func UninstallService(executable, stateDir string) error {
 	if err = os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	_ = os.Remove(filepath.Join(stateDir, "token-usage.pid"))
+	_ = os.Remove(pidPath(stateDir))
 	return nil
 }
-func LockDown(path string) error  { return os.Chmod(path, 0700) }
-func SetPrivateUmask()            { syscall.Umask(0077) }
-func HideConsole()                {}
+
 func HasGUI() bool                { return os.Getenv("SSH_CONNECTION") == "" }
 func OpenURL(rawURL string) error { return exec.Command("/usr/bin/open", rawURL).Start() }
-func StartDetached(executable string, args ...string) error {
-	command := exec.Command(executable, args...)
-	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := command.Start(); err != nil {
-		return err
-	}
-	return command.Process.Release()
-}
-func RemoveInstalledExecutable(executable, stateDir string, purge bool) error {
-	if filepath.Base(executable) != "token-usage" {
-		return fmt.Errorf("refusing to remove a different executable")
-	}
-	if purge {
-		if err := ValidatePurgeStateDir(stateDir); err != nil {
-			return err
-		}
-	}
-	if err := os.Remove(executable); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	if purge {
-		return os.RemoveAll(stateDir)
-	}
-	return nil
-}
+
 func stopDarwinProcess(pid int, executable string) error {
 	if pid <= 0 || pid == os.Getpid() {
 		return nil
@@ -139,7 +119,7 @@ func stopDarwinProcess(pid int, executable string) error {
 		return err
 	}
 	if !matches {
-		return fmt.Errorf("service PID does not match installed application")
+		return fmt.Errorf("服務處理程序與安裝的程式不符")
 	}
 	if err = syscall.Kill(pid, syscall.SIGTERM); err != nil && err != syscall.ESRCH {
 		return err
@@ -182,18 +162,10 @@ func waitDarwinProcessExit(pid int, executable string) error {
 	if pid <= 0 || pid == os.Getpid() {
 		return nil
 	}
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
+	return waitExit(func() (bool, error) {
 		matches, live, err := darwinProcessIdentity(pid, executable)
-		if err != nil {
-			return err
-		}
-		if !live || !matches {
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return fmt.Errorf("application did not stop; operation cancelled")
+		return live && matches, err
+	})
 }
 
 // stopLaunchAgent unloads the LaunchAgent (waiting for the daemon to exit) or,
@@ -225,7 +197,7 @@ func bootoutLaunchAgent(pid int, executable string) (loaded bool, err error) {
 	deadline := time.Now().Add(5 * time.Second)
 	for launchctl("print", target) == nil {
 		if time.Now().After(deadline) {
-			return true, fmt.Errorf("launchd did not unload %s; operation cancelled", target)
+			return true, fmt.Errorf("launchd 沒有卸載 %s，已取消操作", target)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}

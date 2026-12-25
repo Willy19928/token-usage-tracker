@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"tokenusage/internal/sqlitedb"
 )
 
 const (
@@ -324,5 +326,40 @@ func TestClaudeLoginAmongSeveralConfigFolders(t *testing.T) {
 	home, _ := os.UserHomeDir()
 	if got, state := c.credentialsPath(), c.statePath(); got != filepath.Join(home, ".claude", claudeCredentials) || state != filepath.Join(home, ".claude.json") {
 		t.Errorf("by default = %s, %s", got, state)
+	}
+}
+
+// One rollout that cannot be read holds back neither the others nor the
+// corrections an upgrade makes once; what it told before stays.
+func TestCodexUnreadableRolloutHoldsNothingBack(t *testing.T) {
+	ctx := context.Background()
+	start := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
+	reset := start.Add(3 * 24 * time.Hour)
+	r := newSwitchRig(t, start, false)
+	r.signIn("a", "plus", start)
+	first, second := start.Add(time.Minute+5*time.Second), start.Add(time.Hour+5*time.Second)
+	r.write("rollout-a.jsonl", rateLine(first, "plus", weekly(20, reset), nil))
+	r.collect(first.Add(10 * time.Minute))
+	// The first rollout's compressed copy is damaged when the upgrade reads it.
+	plain := filepath.Join(r.dir, "rollout-a.jsonl")
+	if err := os.WriteFile(plain+".zst", []byte("no frame"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(plain); err != nil {
+		t.Fatal(err)
+	}
+	if err := sqlitedb.SetMeta(ctx, r.st.db, codexReadingsRebuilt, "1"); err != nil {
+		t.Fatal(err)
+	}
+	r.write("rollout-b.jsonl", rateLine(second, "plus", weekly(30, reset), nil))
+	r.now = second.Add(10 * time.Minute)
+	if err := r.collector.Collect(ctx); err == nil {
+		t.Fatal("the unreadable rollout was not reported")
+	}
+	if got := readingTimes(t, r.st); got != "00:01:05=20 01:00:05=30 " {
+		t.Fatalf("readings = %s", got)
+	}
+	if done, err := sqlitedb.Meta(ctx, r.st.db, codexReadingsRebuilt); err != nil || done != codexReadingsRules {
+		t.Fatalf("rebuild done = %q, %v", done, err)
 	}
 }

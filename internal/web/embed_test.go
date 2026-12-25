@@ -26,13 +26,11 @@ func TestHandlerUsesContentVersionedAssets(t *testing.T) {
 		t.Fatalf("index cache control=%q", got)
 	}
 	text := string(body)
-	for _, pattern := range []string{`/styles\.css\?v=[0-9a-f]{12}`, `/i18n\.js\?v=[0-9a-f]{12}`, `/app\.js\?v=[0-9a-f]{12}`, `/icon\.svg\?v=[0-9a-f]{12}`, `/favicon-32\.png\?v=[0-9a-f]{12}`, `/apple-touch-icon\.png\?v=[0-9a-f]{12}`, `/manifest\.json\?v=[0-9a-f]{12}`} {
-		if !regexp.MustCompile(pattern).MatchString(text) {
-			t.Fatalf("index missing versioned asset %q", pattern)
-		}
+	// Every file the page asks for is named with the version of its content.
+	if found := regexp.MustCompile(`(?:src|href)="/[^"]+\.\w+"`).FindString(text); found != "" {
+		t.Fatalf("index names %s without its version", found)
 	}
-
-	for _, asset := range []string{"/styles.css?v=test", "/i18n.js?v=test", "/app.js?v=test", "/icon.svg?v=test", "/favicon-32.png?v=test", "/apple-touch-icon.png?v=test", "/manifest.json?v=test", "/icon-192.png", "/icon-512.png"} {
+	for _, asset := range []string{"/styles.css?v=test", "/i18n.js?v=test", "/app.js?v=test", "/limits.js?v=test", "/pricing.js?v=test", "/updates.js?v=test", "/icon.svg?v=test", "/favicon-32.png?v=test", "/apple-touch-icon.png?v=test", "/manifest.json?v=test", "/icon-192.png", "/icon-512.png"} {
 		assetResponse, err := http.Get(server.URL + asset)
 		if err != nil {
 			t.Fatal(err)

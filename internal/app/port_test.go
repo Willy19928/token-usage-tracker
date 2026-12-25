@@ -2,9 +2,11 @@ package app
 
 import (
 	"bytes"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"tokenusage/internal/cliui"
@@ -30,7 +32,7 @@ func TestEnsurePortMovesAwayFromAnotherProgram(t *testing.T) {
 	if err := cli.ensurePort(paths, &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Port == taken || !portFree(cfg.ListenAddress, cfg.Port) {
+	if cfg.Port == taken || !portFree(cfg.Port) {
 		t.Fatalf("port = %d, taken = %d", cfg.Port, taken)
 	}
 	saved, err := config.Load(paths)
@@ -73,6 +75,49 @@ func TestLogTailReturnsOnlyNewLines(t *testing.T) {
 	writeFile(t, path, "old line\none\ntwo\nthree\n")
 	if got := logTail(path, start, 2); got != "two\nthree" {
 		t.Fatalf("logTail = %q", got)
+	}
+}
+
+// A service that cut its log down at the start still has its last lines shown.
+func TestLogTailOfALogCutDownMeanwhile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "daemon.log")
+	writeFile(t, path, "one\ntwo\n")
+	if got := logTail(path, 1000, 1); got != "two" {
+		t.Fatalf("logTail = %q", got)
+	}
+}
+
+// The service's log keeps its last lines, whole, when it has grown too long.
+func TestOpenLogCutsALongLog(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TOKEN_USAGE_HOME", dir)
+	path := filepath.Join(dir, "daemon.log")
+	line := "a line of the log\n"
+	for _, long := range []bool{false, true} {
+		size := maxLog / 2
+		if long {
+			size = 2 * maxLog
+		}
+		writeFile(t, path, strings.Repeat(line, size/len(line))+"last\n")
+		before := fileSize(path)
+		file, err := openLog()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = file.WriteString("new\n")
+		if err := errors.Join(err, file.Close()); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(string(data), line) || !strings.HasSuffix(string(data), line+"last\nnew\n") {
+			t.Fatalf("long=%v: %d bytes starting %.30q", long, len(data), data)
+		}
+		if kept := int64(len(data)) == before+int64(len("new\n")); kept == long || len(data) > maxLog {
+			t.Fatalf("long=%v: %d bytes of %d", long, len(data), before)
+		}
 	}
 }
 

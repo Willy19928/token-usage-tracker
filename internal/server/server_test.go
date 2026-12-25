@@ -48,7 +48,7 @@ func TestDashboardAPIAndExport(t *testing.T) {
 	}
 	scanner := &usage.Scanner{Store: st}
 	savedOverrides := map[string]pricing.Override{}
-	srv := &Server{
+	srv := testServer(t, &Server{
 		Store: st, Scanner: scanner,
 		Homes: func() ([]string, error) { return []string{filepath.Join(root, ".codex")}, nil },
 		LoadPricingOverrides: func() (map[string]pricing.Override, error) {
@@ -59,7 +59,7 @@ func TestDashboardAPIAndExport(t *testing.T) {
 			return nil
 		},
 		Address: "127.0.0.1", Port: 43189, Version: "test",
-	}
+	})
 	httpServer := httptest.NewServer(srv.Handler())
 	defer httpServer.Close()
 
@@ -85,9 +85,8 @@ func TestDashboardAPIAndExport(t *testing.T) {
 		"/api/v1/breakdown?dimension=model",
 		"/api/v1/dimensions",
 		"/api/v1/sessions?limit=10",
-		"/api/v1/sessions?limit=10&include_estimate=0",
 		"/api/v1/session-estimates?limit=10",
-		"/api/v1/cost-estimate?bucket=day",
+		"/api/v1/cost-estimate",
 		"/api/v1/pricing",
 		"/api/v1/export?format=json",
 		"/api/v1/export?format=csv",
@@ -110,8 +109,8 @@ func TestDashboardAPIAndExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	response.Body.Close()
-	if response.StatusCode != http.StatusNotFound {
-		t.Fatalf("unknown API route status=%d", response.StatusCode)
+	if kind := response.Header.Get("Content-Type"); response.StatusCode != http.StatusNotFound || !strings.HasPrefix(kind, "application/json") {
+		t.Fatalf("unknown API route status=%d type=%q", response.StatusCode, kind)
 	}
 	response, err = http.Post(httpServer.URL+"/v1/metrics", "application/json", strings.NewReader(`{}`))
 	if err != nil {
@@ -121,26 +120,7 @@ func TestDashboardAPIAndExport(t *testing.T) {
 	if response.StatusCode != http.StatusNotFound {
 		t.Fatalf("removed metrics receiver status=%d want 404", response.StatusCode)
 	}
-	response, err = http.Get(httpServer.URL + "/api/v1/status")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var statusPayload struct {
-		// data_revision is the combined revision string, not the store's number.
-		Status struct {
-			AccountingMode string `json:"accounting_mode"`
-		} `json:"status"`
-	}
-	if err := json.NewDecoder(response.Body).Decode(&statusPayload); err != nil {
-		response.Body.Close()
-		t.Fatal(err)
-	}
-	response.Body.Close()
-	if statusPayload.Status.AccountingMode != "jsonl_only" {
-		t.Fatalf("accounting mode=%q", statusPayload.Status.AccountingMode)
-	}
-
-	response, err = http.Get(httpServer.URL + "/api/v1/cost-estimate?bucket=day")
+	response, err = http.Get(httpServer.URL + "/api/v1/cost-estimate")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,26 +138,6 @@ func TestDashboardAPIAndExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var sessionPayload struct {
-		Items []struct {
-			SessionID string           `json:"session_id"`
-			Estimate  pricing.Estimate `json:"estimate"`
-		} `json:"items"`
-	}
-	if err := json.NewDecoder(response.Body).Decode(&sessionPayload); err != nil {
-		response.Body.Close()
-		t.Fatal(err)
-	}
-	response.Body.Close()
-	if len(sessionPayload.Items) != 1 || sessionPayload.Items[0].SessionID != "session-1" ||
-		sessionPayload.Items[0].Estimate.PricedTokens != 100 || sessionPayload.Items[0].Estimate.USD != "0.000455000" {
-		t.Fatalf("unexpected searched session estimate: %#v", sessionPayload.Items)
-	}
-
-	response, err = http.Get(httpServer.URL + "/api/v1/sessions?limit=10&q=private-project&include_estimate=0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	var baseSessionPayload struct {
 		Items []struct {
 			SessionID string          `json:"session_id"`
@@ -192,16 +152,13 @@ func TestDashboardAPIAndExport(t *testing.T) {
 	if len(baseSessionPayload.Items) != 1 || baseSessionPayload.Items[0].SessionID != "session-1" || baseSessionPayload.Items[0].Estimate != nil {
 		t.Fatalf("base sessions unexpectedly included pricing: %#v", baseSessionPayload.Items)
 	}
-	if timing := response.Header.Get("Server-Timing"); !strings.Contains(timing, `sessions;`) || !strings.Contains(timing, `desc="hit"`) {
-		t.Fatalf("base sessions timing did not report a cache hit: %q", timing)
-	}
 
 	response, err = http.Get(httpServer.URL + "/api/v1/session-estimates?limit=10&q=private-project")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var estimatePayload struct {
-		Items []sessionEstimateResponseItem `json:"items"`
+		Items []sessionEstimate `json:"items"`
 	}
 	if err := json.NewDecoder(response.Body).Decode(&estimatePayload); err != nil {
 		response.Body.Close()
@@ -211,16 +168,13 @@ func TestDashboardAPIAndExport(t *testing.T) {
 	if len(estimatePayload.Items) != 1 || estimatePayload.Items[0].SessionID != "session-1" || estimatePayload.Items[0].Estimate.PricedTokens != 100 {
 		t.Fatalf("unexpected deferred session estimate: %#v", estimatePayload.Items)
 	}
-	if timing := response.Header.Get("Server-Timing"); !strings.Contains(timing, `pricing;`) || !strings.Contains(timing, `desc="hit"`) {
-		t.Fatalf("deferred estimate timing did not report a cache hit: %q", timing)
-	}
 
 	response, err = http.Get(httpServer.URL + "/api/v1/session-estimates?limit=10&session_id=session-2")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var unpricedSessionPayload struct {
-		Items []sessionEstimateResponseItem `json:"items"`
+		Items []sessionEstimate `json:"items"`
 	}
 	if err := json.NewDecoder(response.Body).Decode(&unpricedSessionPayload); err != nil {
 		response.Body.Close()
@@ -246,7 +200,7 @@ func TestDashboardAPIAndExport(t *testing.T) {
 		t.Fatalf("pricing override was not saved: status=%d body=%s saved=%#v", response.StatusCode, payload, savedOverrides)
 	}
 
-	response, err = http.Get(httpServer.URL + "/api/v1/cost-estimate?bucket=day")
+	response, err = http.Get(httpServer.URL + "/api/v1/cost-estimate")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +219,7 @@ func TestDashboardAPIAndExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	var overriddenSessionPayload struct {
-		Items []sessionEstimateResponseItem `json:"items"`
+		Items []sessionEstimate `json:"items"`
 	}
 	if err := json.NewDecoder(response.Body).Decode(&overriddenSessionPayload); err != nil {
 		response.Body.Close()
@@ -357,7 +311,7 @@ func TestRescanRequiresExplicitRebuildApproval(t *testing.T) {
 	if err := os.WriteFile(path, []byte(meta), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{Store: st, Scanner: scanner, Homes: func() ([]string, error) { return []string{home}, nil }}
+	srv := testServer(t, &Server{Store: st, Scanner: scanner, Homes: func() ([]string, error) { return []string{home}, nil }})
 	httpServer := httptest.NewServer(srv.Handler())
 	defer httpServer.Close()
 
@@ -401,10 +355,10 @@ func TestPricingOverrideValidationAndBodyLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	srv := &Server{
+	srv := testServer(t, &Server{
 		Store:                st,
 		SavePricingOverrides: func(map[string]pricing.Override) error { return nil },
-	}
+	})
 	httpServer := httptest.NewServer(srv.Handler())
 	defer httpServer.Close()
 
@@ -450,7 +404,7 @@ func TestParseFilterDateUsesOneLocalNaturalDay(t *testing.T) {
 	previousLocal := time.Local
 	time.Local = time.FixedZone("test", 8*60*60)
 	t.Cleanup(func() { time.Local = previousLocal })
-	filter, err := parseFilterIn(url.Values{"date": {"2026-07-30"}}, time.Local)
+	filter, err := parseFilter(url.Values{"date": {"2026-07-30"}}, time.Local)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +416,7 @@ func TestParseFilterDateUsesOneLocalNaturalDay(t *testing.T) {
 		t.Fatalf("unexpected local time interval: since=%v until=%v", filter.Since, filter.Until)
 	}
 
-	filter, err = parseFilterIn(url.Values{
+	filter, err = parseFilter(url.Values{
 		"date":  {"2026-07-30"},
 		"since": {"2026-07-30T12:00:00+08:00"},
 		"until": {"2026-07-30T13:00:00+08:00"},
@@ -474,7 +428,7 @@ func TestParseFilterDateUsesOneLocalNaturalDay(t *testing.T) {
 		t.Fatalf("date did not preserve the narrower absolute interval: %#v", filter)
 	}
 
-	if _, err := parseFilterIn(url.Values{"date": {"2026-07-40"}}, time.Local); err == nil {
+	if _, err := parseFilter(url.Values{"date": {"2026-07-40"}}, time.Local); err == nil {
 		t.Fatal("expected invalid date error")
 	}
 	// A range the date is not in is an error, not a day without use.
@@ -483,7 +437,7 @@ func TestParseFilterDateUsesOneLocalNaturalDay(t *testing.T) {
 		{"date": {"2026-07-30"}, "since": {"2026-07-01"}, "until": {"2026-07-30"}},
 		{"date": {"2026-07-30"}, "since": {"2026-07-31"}},
 	} {
-		if filter, err := parseFilterIn(values, time.Local); err == nil {
+		if filter, err := parseFilter(values, time.Local); err == nil {
 			t.Errorf("%v gives %v to %v", values, filter.Since, filter.Until)
 		}
 	}

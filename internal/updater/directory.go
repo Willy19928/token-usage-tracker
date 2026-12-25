@@ -1,9 +1,7 @@
 package updater
 
 import (
-	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -101,20 +99,8 @@ func stageDownload(source, destination, digest string) error {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)
-	if err != nil {
+	if err := fspath.WriteFrom(destination, in, 0o700); err != nil {
 		return err
-	}
-	_, copyErr := io.Copy(out, in)
-	if copyErr == nil {
-		copyErr = out.Sync()
-	}
-	closeErr := out.Close()
-	if copyErr != nil {
-		return copyErr
-	}
-	if closeErr != nil {
-		return closeErr
 	}
 	return Verify(destination, digest)
 }
@@ -228,16 +214,12 @@ func removeLegacyDownloadDir(dir, name string) {
 // exited. The automatic rollback has happened by then, so the backups have no
 // further use. A failed update keeps them for manual recovery.
 func (m *Manager) removeFinishedUpdate() {
-	var result Result
-	data, err := os.ReadFile(ResultPath(m.stateDir))
-	if err != nil || json.Unmarshal(data, &result) != nil {
+	result, ok := readResult(m.stateDir)
+	if !ok || (result.Phase != "updated" && result.Phase != "rolled_back") || processAlive(result.PID) {
 		return
 	}
-	if (result.Phase != "updated" && result.Phase != "rolled_back") || processAlive(result.PID) {
-		return
-	}
-	removeFinishedRuns(filepath.Join(m.stateDir, ".token-usage-updates"))
-	removeEmptyDir(filepath.Join(m.stateDir, ".token-usage-updates"))
+	removeFinishedRuns(WorkDir(m.stateDir))
+	removeEmptyDir(WorkDir(m.stateDir))
 }
 
 // removeEmptyDir removes a folder when it is empty. Synced folders such as

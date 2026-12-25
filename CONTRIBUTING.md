@@ -12,13 +12,17 @@
 | `cmd/token-usage` | 程式進入點 |
 | `internal/app` | 命令列、安裝、背景服務與排程掃描 |
 | `internal/usage` | Codex JSONL 掃描與去重 |
+| `internal/sqlitedb` | 各資料庫共用的開啟、交易與讀取 |
 | `internal/store` | Codex 統計資料庫與查詢 |
 | `internal/ledger` | Claude Code 與 Antigravity 帳本：掃描、去重、計價與查詢 |
+| `internal/limits` | 額度讀數的收集與紀錄 |
 | `internal/pricing` | 費用估算（Codex 價格表與外部已計價事件的彙總） |
+| `internal/updater`、`internal/platform` | 軟體更新；各系統的服務安裝與啟動 |
 | `internal/server` | 本機 HTTP API 與來源切換（`provider` 參數） |
 | `internal/web/static` | 網頁（HTML、CSS、JavaScript、圖示） |
 | `cmd/token-usage/winres` | Windows 程式圖示（`icon.ico`）；`rsrc_windows_*.syso` 由它產生 |
 | `scripts/winicon` | 把 `icon.ico` 轉成 Go 連結時嵌入的 Windows 圖示資源 |
+| `.github/workflows/release.yml` | 推送版本標籤時編譯發布檔案 |
 
 ## 常用指令
 
@@ -44,6 +48,12 @@ token-usage serve
 ```bash
 go run ./scripts/winicon -ico cmd/token-usage/winres/icon.ico -out cmd/token-usage
 ```
+
+## 發布
+
+1. 更新 `internal/app/app.go` 的版本，並在本機完成測試。
+2. 提交後推送同版本的標籤，例如 `v1.2.3`。GitHub Actions 會執行測試、編譯各平台檔案，並建立草稿發布。
+3. 下載草稿裡的檔案實測，補上發布說明後再公開。
 
 ## 修改原則
 

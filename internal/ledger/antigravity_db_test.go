@@ -2,7 +2,6 @@ package ledger
 
 import (
 	"context"
-	"database/sql"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -10,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"tokenusage/internal/fspath"
+	"tokenusage/internal/sqlitedb"
 )
 
 func pbVarint(v uint64) []byte {
@@ -60,7 +59,7 @@ func writeAntigravityDB(t *testing.T, path string, steps ...agTestStep) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", fspath.SQLiteURI(path, ""))
+	db, err := sqlitedb.Create(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,14 +193,9 @@ func TestAntigravityRescanSkipsUnchangedConversations(t *testing.T) {
 	writeAntigravityDB(t, filepath.Join(home, "antigravity", "conversations", "conv-2.db"),
 		agTestStep{idx: 1, at: time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC), model: "gemini-3.8-flash-n", genUsage: agTestUsage(10, 0, 0, 5)})
 	p := openAntigravityHome(t, home)
-	ctx := context.Background()
-	scan := func() agScan {
+	scan := func() scanInfo {
 		t.Helper()
-		result, err := scanAntigravity(ctx, p.ledger, home, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return result
+		return agScanOnce(t, p, home)
 	}
 	if s := scan(); s.FilesProcessed != 2 || s.UnchangedSources != 0 {
 		t.Fatalf("first scan = %+v", s)
@@ -219,9 +213,6 @@ func TestAntigravityRescanSkipsUnchangedConversations(t *testing.T) {
 	file.Close()
 	if s := scan(); s.FilesProcessed != 1 || s.UnchangedSources != 1 || s.Observations != 2 {
 		t.Fatalf("rescan after a change = %+v", s)
-	}
-	if err := p.Reload(ctx); err != nil {
-		t.Fatal(err)
 	}
 	if n := len(p.Entries()); n != 3 {
 		t.Fatalf("entries = %d", n)

@@ -64,10 +64,7 @@ func settingsFixture(t *testing.T) (*store.Store, string, string, string) {
 
 func turnModes(t *testing.T, st *store.Store) map[string]model.UsageEvent {
 	t.Helper()
-	events, err := st.Events(context.Background(), store.EventQuery{Limit: 100})
-	if err != nil {
-		t.Fatal(err)
-	}
+	events := listEvents(t, st)
 	out := map[string]model.UsageEvent{}
 	for _, event := range events {
 		out[event.TurnID] = event
@@ -108,14 +105,8 @@ func TestThreadSettingsServiceTierSetsTurnMode(t *testing.T) {
 					t.Fatalf("turn %s mode=%+v want %s", turn, got, mode)
 				}
 			}
-			builder, err := pricing.NewBuilderForBasis(nil, pricing.FastWeightedBasis, time.Local)
-			if err != nil {
-				t.Fatal(err)
-			}
-			all, err := st.Events(context.Background(), store.EventQuery{Limit: 100})
-			if err != nil {
-				t.Fatal(err)
-			}
+			builder := pricing.NewBuilder(nil, time.Local)
+			all := listEvents(t, st)
 			for _, event := range all {
 				if err := builder.Add(event); err != nil {
 					t.Fatal(err)
@@ -123,8 +114,8 @@ func TestThreadSettingsServiceTierSetsTurnMode(t *testing.T) {
 			}
 			// 1.5M Fast input tokens at $8 per million, weighted 2x; 375K regular.
 			got := builder.Report().Summary
-			if got.FastModeUSD != "24.000000000" || got.FastSurchargeUSD != "12.000000000" || got.RegularModeUSD != "3.000000000" {
-				t.Fatalf("estimate fast=%s surcharge=%s regular=%s", got.FastModeUSD, got.FastSurchargeUSD, got.RegularModeUSD)
+			if got.FastModeUSD != "24.000000000" || got.RegularModeUSD != "3.000000000" {
+				t.Fatalf("estimate fast=%s regular=%s", got.FastModeUSD, got.RegularModeUSD)
 			}
 		})
 	}
@@ -132,10 +123,7 @@ func TestThreadSettingsServiceTierSetsTurnMode(t *testing.T) {
 
 func requestModes(t *testing.T, st *store.Store) map[string]model.ServiceMode {
 	t.Helper()
-	events, err := st.Events(context.Background(), store.EventQuery{Limit: 100})
-	if err != nil {
-		t.Fatal(err)
-	}
+	events := listEvents(t, st)
 	out := map[string]model.ServiceMode{}
 	for _, event := range events {
 		out[event.ID] = event.ServiceMode
@@ -290,7 +278,6 @@ func TestTurnSwitchedInEarlierFileKeepsEachRequestsTier(t *testing.T) {
 // file's modes as read. Opening it with this version reads them again, and
 // the tier found there carries on into usage appended later.
 func TestUpgradeBackfillsThreadSettingsModes(t *testing.T) {
-	ctx := context.Background()
 	st, home, path, dbPath := settingsFixture(t)
 	appendAccounting(t, path, `{"type":"session_meta","payload":{"id":"`+settingsThread+`"}}`+"\n"+
 		settingsLine(settingsThread, "gpt-6.3-astra", `"priority"`)+startedLine("one")+
@@ -318,7 +305,7 @@ func TestUpgradeBackfillsThreadSettingsModes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if st.ModeFileChecked(ctx, path) {
+	if modesBackfilled(t, st, path) {
 		t.Fatal("opening an older ledger kept its mode checkpoints")
 	}
 	scanResponses(t, st, home)
@@ -504,7 +491,6 @@ func TestOffsetMovedByOlderVersionIsNotRewrite(t *testing.T) {
 // A turn that goes on in the session's next file keeps the tier the earlier
 // file applied to it, also when the files are read again after an upgrade.
 func TestTurnGoingOnInNextFileKeepsItsTier(t *testing.T) {
-	ctx := context.Background()
 	st, home, _, dbPath := settingsFixture(t)
 	dir := filepath.Join(home, "sessions")
 	meta := `{"type":"session_meta","payload":{"id":"` + settingsThread + `"}}` + "\n"
@@ -515,10 +501,7 @@ func TestTurnGoingOnInNextFileKeepsItsTier(t *testing.T) {
 		modelRecordTotal("spanning", "first-b", "", 20, 30))
 	check := func(label string) {
 		t.Helper()
-		events, err := st.Events(ctx, store.EventQuery{Limit: 100})
-		if err != nil {
-			t.Fatal(err)
-		}
+		events := listEvents(t, st)
 		if len(events) != 2 {
 			t.Fatalf("%s: events = %+v", label, events)
 		}

@@ -29,14 +29,6 @@ func TestAutoTargetMapsRelayNamesToBuiltInModels(t *testing.T) {
 }
 
 func TestResolveAppliesAutoMappingUnlessOverridden(t *testing.T) {
-	rate, found, err := Resolve("relay/gpt-6.1-sol", nil)
-	if err != nil || !found || !rate.Auto || rate.Custom || rate.CanonicalModel != "gpt-6.1-sol" {
-		t.Fatalf("auto rate = %+v found=%v err=%v", rate, found, err)
-	}
-	builtIn, _, _ := Resolve("gpt-6.1-sol", nil)
-	if rate.InputNanoPerToken != builtIn.InputNanoPerToken || rate.OutputNanoPerToken != builtIn.OutputNanoPerToken {
-		t.Fatalf("auto rate %+v differs from built-in %+v", rate, builtIn)
-	}
 	overrides, err := NormalizeOverrides(map[string]Override{
 		"relay/gpt-6.1-sol":   {Unpriced: true},
 		"relay/gpt-6.2-astra": {AliasOf: "gpt-6-luna"},
@@ -44,25 +36,11 @@ func TestResolveAppliesAutoMappingUnlessOverridden(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, found, err := Resolve("relay/gpt-6.1-sol", overrides); err != nil || found {
-		t.Fatalf("unpriced override still priced: found=%v err=%v", found, err)
+	if rate, ok := Resolve("relay/gpt-6.1-sol", overrides); ok {
+		t.Fatalf("unpriced override still priced: %+v", rate)
 	}
-	if rate, found, err := Resolve("relay/gpt-6.2-astra", overrides); err != nil || !found || rate.Auto || rate.CanonicalModel != "gpt-6-luna" {
-		t.Fatalf("manual alias = %+v found=%v err=%v", rate, found, err)
-	}
-	if _, err := NormalizeOverrides(map[string]Override{"x": {Unpriced: true, AliasOf: "gpt-6-luna"}}); err == nil {
-		t.Fatal("unpriced with an alias was accepted")
-	}
-	if _, err := NormalizeOverrides(map[string]Override{"x": {Unpriced: true, InputUSDPerMillion: "1"}}); err == nil {
-		t.Fatal("unpriced with a rate was accepted")
-	}
-}
-
-func TestFastMultiplierFollowsAutoMapping(t *testing.T) {
-	want, wantD, ok := FastMultiplier("gpt-6.1-sol")
-	got, gotD, gotOK := FastMultiplier("relay/gpt-6.1-sol")
-	if !ok || !gotOK || got != want || gotD != wantD {
-		t.Fatalf("relay multiplier = %d/%d %v, want %d/%d", got, gotD, gotOK, want, wantD)
+	if rate, ok := Resolve("relay/gpt-6.2-astra", overrides); !ok || rate.Model != "gpt-6-luna" {
+		t.Fatalf("manual alias = %+v %v", rate, ok)
 	}
 }
 

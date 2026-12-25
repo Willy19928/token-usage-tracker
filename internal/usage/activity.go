@@ -27,11 +27,11 @@ func (p *ActivityProbe) Changed(ctx context.Context, homes []string) (bool, erro
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		for _, path := range walkRollouts(home) {
+		for _, path := range WalkRollouts(home) {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
-			info, err := statRollout(path)
+			info, err := StatRollout(path)
 			if err != nil || info.IsDir() {
 				continue
 			}

@@ -93,7 +93,7 @@ func TestEndedCodexWindowTotalsFollowTheAccountMinutes(t *testing.T) {
 		WindowMinutes: 300, UsedPercent: 40, ResetsAt: reset, ObservedAt: first}); err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{Store: data, Limits: &limits.Manager{Store: st}}
+	s := testServer(t, &Server{Store: data, Limits: &limits.Manager{Store: st}})
 	tokens := func() int64 {
 		t.Helper()
 		w := httptest.NewRecorder()
@@ -169,7 +169,7 @@ func TestRescanWakesTheCodexLimits(t *testing.T) {
 		return time.Time{}
 	}
 	first := attempt(time.Time{})
-	srv := &Server{Store: data, Scanner: &usage.Scanner{Store: data}, Homes: homes, Limits: manager}
+	srv := testServer(t, &Server{Store: data, Scanner: &usage.Scanner{Store: data}, Homes: homes, Limits: manager})
 	w := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(w, httptest.NewRequest("POST", "http://127.0.0.1:43189/api/v1/rescan", strings.NewReader("{}")))
 	if w.Code != 200 {

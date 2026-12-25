@@ -2,6 +2,7 @@ package limits
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -214,7 +215,7 @@ func TestMistakenLatestReadingsGoFromEveryAccount(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := st.dropLatest(context.Background(), Codex, func(string, reading) bool { return true }); err != nil {
+	if err := st.dropLatest(context.Background(), Codex, func(*sql.Tx, string, reading) (bool, error) { return true, nil }); err != nil {
 		t.Fatal(err)
 	}
 	if latest, err := st.Latest(context.Background(), Codex, at); err != nil || len(latest) != 0 {

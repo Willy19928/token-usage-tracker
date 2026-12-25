@@ -57,7 +57,7 @@ func TestClaudeDefaultsAndPricing(t *testing.T) {
 		t.Fatalf("usage = %+v, want %+v", e.Usage, want)
 	}
 	// 10×4 + 1000×0.2 + 50×20 + 100×8 USD per million = $0.00204.
-	cost := e.Price.RegularNano + e.Price.CachedNano + e.Price.CacheWriteNano + e.Price.OutputNano
+	cost := e.Price.Nano
 	if !e.Price.Priced || cost != 2_040_000 {
 		t.Fatalf("price = %+v (nano %d)", e.Price, cost)
 	}
@@ -73,8 +73,8 @@ func TestClaudeUnverifiedDateStaysUnpriced(t *testing.T) {
 func TestClaudeOverridesRepriceAndValidate(t *testing.T) {
 	ctx := context.Background()
 	p := openClaudeFixture(t, claudeLine("a", "req_a", "2026-09-01T00:00:00Z", ""))
-	info := p.Pricing(ctx)
-	if len(info.Unpriced) != 1 || info.Unpriced[0].ReasonKind != "unverified_rate" || len(info.Catalog) == 0 || !info.Separate1h {
+	info, err := p.Pricing(ctx)
+	if err != nil || len(info.Unpriced) != 1 || info.Unpriced[0].ReasonKind != "unverified_rate" || len(info.Catalog) == 0 || !info.Separate1h {
 		t.Fatalf("pricing before override = %+v", info)
 	}
 	if err := p.SetOverrides(ctx, []DatedOverride{{Model: "claude-opus-5-5", ValidFrom: "2026-13-01"}}); err == nil {
@@ -87,11 +87,21 @@ func TestClaudeOverridesRepriceAndValidate(t *testing.T) {
 	}
 	e := p.Entries()[0]
 	// 10×4 + 1000×0.2 + 50×20 + 100×8 USD per million = $0.00204.
-	if cost := e.Price.RegularNano + e.Price.CachedNano + e.Price.CacheWriteNano + e.Price.OutputNano; !e.Price.Priced || cost != 2_040_000 {
+	if cost := e.Price.Nano; !e.Price.Priced || cost != 2_040_000 {
 		t.Fatalf("price after override = %+v", e.Price)
 	}
-	if info := p.Pricing(ctx); len(info.Unpriced) != 0 || len(info.Overrides) != 1 {
-		t.Fatalf("pricing after override = %+v", info)
+	if info, err := p.Pricing(ctx); err != nil || len(info.Unpriced) != 0 || len(info.Overrides) != 1 {
+		t.Fatalf("pricing after override = %+v, %v", info, err)
+	}
+	// Rates that cannot be read are an error, never the built-in prices.
+	if _, err := p.ledger.db.Exec(`UPDATE state SET payload='{' WHERE id='pricing-overrides'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Pricing(ctx); err == nil {
+		t.Fatal("unreadable overrides taken for none")
+	}
+	if err := p.Reload(ctx); err == nil || !p.Entries()[0].Price.Priced {
+		t.Fatalf("requests repriced without the overrides: %v, %+v", err, p.Entries()[0].Price)
 	}
 }
 
@@ -104,7 +114,7 @@ func TestClaudeOtherModelsPricedAndSyntheticSkipped(t *testing.T) {
 	}
 	// 10×10 + 1000×0.25 + 50×50 + 100×20 USD per million = $0.00485.
 	e := entries[0]
-	cost := e.Price.RegularNano + e.Price.CachedNano + e.Price.CacheWriteNano + e.Price.OutputNano
+	cost := e.Price.Nano
 	if !e.Price.Priced || cost != 4_850_000 {
 		t.Fatalf("price = %+v (nano %d)", e.Price, cost)
 	}
@@ -124,14 +134,14 @@ func TestClaudeDeduplicatesRepeatedBlocksAndSidechainReplays(t *testing.T) {
 
 func TestClaudeRescanIsIdempotent(t *testing.T) {
 	p := openClaudeFixture(t, claudeLine("a", "req_a", "2026-10-01T00:00:00Z", ""))
-	before, err := p.ledger.records(context.Background())
+	before, err := records(context.Background(), p.ledger.db)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Scan(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	after, err := p.ledger.records(context.Background())
+	after, err := records(context.Background(), p.ledger.db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +206,7 @@ func TestAntigravityTranscriptCounters(t *testing.T) {
 		t.Fatalf("usage = %+v", e.Usage)
 	}
 	// 1000×2 + 4000×0.2 + 200×12 USD per million.
-	if cost := e.Price.RegularNano + e.Price.CachedNano + e.Price.OutputNano; !e.Price.Priced || cost != 5_200_000 {
+	if cost := e.Price.Nano; !e.Price.Priced || cost != 5_200_000 {
 		t.Fatalf("price = %+v", e.Price)
 	}
 }
@@ -218,10 +228,10 @@ func TestAntigravityTextEstimate(t *testing.T) {
 
 func TestAntigravityPricesSonnet46(t *testing.T) {
 	name := canonicalModel(normalizeAGModel("Claude Sonnet 4.6 (Thinking)"))
-	record := AntigravityRecord{Model: name, Totals: agTotals{Input: 1000, Cached: 2000, Output: 100, Total: 3100}}
+	record := AntigravityRecord{Model: name, Totals: totals{Input: 1000, Cached: 2000, Output: 100, Total: 3100}}
 	price := priceAntigravity(record, mustDate("2026-10-01T00:00:00Z"), nil, time.UTC)
 	// 1000×3 + 2000×0.3 + 100×15 USD per million = $0.0051.
-	if cost := price.RegularNano + price.CachedNano + price.CacheWriteNano + price.OutputNano; name != "claude-sonnet-4-6" || !price.Priced || cost != 5_100_000 {
+	if cost := price.Nano; name != "claude-sonnet-4-6" || !price.Priced || cost != 5_100_000 {
 		t.Fatalf("model %q price %+v", name, price)
 	}
 }
@@ -229,9 +239,9 @@ func TestAntigravityPricesSonnet46(t *testing.T) {
 // Antigravity serves the Claude models at Anthropic's own rates.
 func TestAntigravityPricesClaude56(t *testing.T) {
 	for label, want := range map[string]int64{"Claude Opus 5.6 (Thinking)": 4000 + 5000 + 2000, "Claude Sonnet 5.6": 2000 + 2500 + 1000} {
-		record := AntigravityRecord{Model: normalizeAGModel(label), Totals: agTotals{Input: 1000, CacheCreation: 1000, Output: 100, Total: 2100}}
+		record := AntigravityRecord{Model: normalizeAGModel(label), Totals: totals{Input: 1000, CacheCreation: 1000, Output: 100, Total: 2100}}
 		price := priceAntigravity(record, mustDate("2026-12-24T00:00:00Z"), nil, time.UTC)
-		if cost := price.RegularNano + price.CacheWriteNano + price.OutputNano; !price.Priced || cost != want*1000 {
+		if cost := price.Nano; !price.Priced || cost != want*1000 {
 			t.Errorf("%s: %+v", label, price)
 		}
 	}
@@ -239,7 +249,7 @@ func TestAntigravityPricesClaude56(t *testing.T) {
 
 func TestAntigravityRoutingModelNeedsExplicitChoice(t *testing.T) {
 	reported := "gemini-pro-default"
-	record := AntigravityRecord{Model: "gemini-3.1-pro", ReportedModel: &reported, Totals: agTotals{Input: 10, Total: 10}}
+	record := AntigravityRecord{Model: "gemini-3.1-pro", ReportedModel: &reported, Totals: totals{Input: 10, Total: 10}}
 	if price := priceAntigravity(record, mustDate("2026-10-01T00:00:00Z"), nil, time.UTC); price.Priced || price.ReasonKind != "ambiguous_routing_model" {
 		t.Fatalf("price = %+v", price)
 	}
@@ -412,7 +422,7 @@ func TestAntigravityGemini4NeonPricedFromLaunch(t *testing.T) {
 		t.Fatalf("before launch = %+v", entries[0].Price)
 	}
 	price := entries[1].Price
-	if !price.Priced || price.RegularNano != usdNano(1000000, 3) || price.CachedNano != usdNano(1000000, .15) || price.OutputNano != usdNano(1000000, 15) {
+	if !price.Priced || price.Nano != usdNano(1000000, 3)+usdNano(1000000, .15)+usdNano(1000000, 15) {
 		t.Fatalf("after launch = %+v", price)
 	}
 	for _, name := range []string{"Gemini 4 Neon (Low)", "Gemini 4 Neon (XHigh)", "gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-neon-s", "gemini-4-neon-trial"} {
@@ -438,7 +448,7 @@ func TestClaude56Priced(t *testing.T) {
 	}
 	for _, e := range entries {
 		price := e.Price
-		total := price.RegularNano + price.CachedNano + price.OutputNano
+		total := price.Nano
 		name := e.Model + " " + e.Mode
 		if cost := want[name]; price.Priced != (cost > 0) || total != usdNano(1000000, cost) {
 			t.Errorf("%s: %+v, want $%v", name, price, cost)
@@ -485,7 +495,7 @@ func TestClaudeZeroTopLevelUsesMessageIterations(t *testing.T) {
 
 func TestGemini4CacheWritesPricedFromTheirStartDate(t *testing.T) {
 	record := func(name string) AntigravityRecord {
-		return AntigravityRecord{Model: name, Totals: agTotals{Input: 1000, CacheCreation: 1000000, Output: 100, Total: 1001100}}
+		return AntigravityRecord{Model: name, Totals: totals{CacheCreation: 1000000, Total: 1000000}}
 	}
 	before := time.Date(2027, 1, 11, 12, 0, 0, 0, time.UTC)
 	after := time.Date(2027, 1, 12, 0, 0, 0, 0, time.UTC)
@@ -494,7 +504,7 @@ func TestGemini4CacheWritesPricedFromTheirStartDate(t *testing.T) {
 			t.Errorf("%s cache writes before 2027-01-12 = %+v", name, p)
 		}
 		p := priceAntigravity(record(name), after, nil, time.UTC)
-		if !p.Priced || p.CacheWriteNano != usdNano(1000000, write) {
+		if !p.Priced || p.Nano != usdNano(1000000, write) {
 			t.Errorf("%s cache writes from 2027-01-12 = %+v, want %v per 1M", name, p, write)
 		}
 	}
@@ -506,7 +516,7 @@ func TestAntigravitySavedServedIDLoadsAsItsModel(t *testing.T) {
 	ctx := context.Background()
 	p := openAntigravityHome(t, t.TempDir())
 	record := AntigravityRecord{Line: 1, Timestamp: "2026-12-19T00:00:00Z", Model: "gemini-4-helium", Precision: "recorded",
-		TokenSource: "steps-metadata", Session: "s1", AccountingRevision: 3, Totals: agTotals{Input: 1000, Output: 100, Total: 1100}}
+		TokenSource: "steps-metadata", Session: "s1", Totals: totals{Input: 1000, Output: 100, Total: 1100}}
 	payload, err := marshalJS(record)
 	if err != nil {
 		t.Fatal(err)
@@ -518,14 +528,14 @@ func TestAntigravitySavedServedIDLoadsAsItsModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := p.Entries()[0]
-	if e.Model != "gemini-helium" || !e.Price.Priced || e.Price.RegularNano != usdNano(1000, 1.5) || e.Price.OutputNano != usdNano(100, 7.5) {
+	if e.Model != "gemini-helium" || !e.Price.Priced || e.Price.Nano != usdNano(1000, 1.5)+usdNano(100, 7.5) {
 		t.Fatalf("entry = %+v", e)
 	}
 	// A custom rate saved for the model's name prices the row too.
 	if err := p.SetOverrides(ctx, []DatedOverride{{Model: "gemini-helium", ValidFrom: "2026-12-01", Input: 2, Output: 8}}); err != nil {
 		t.Fatal(err)
 	}
-	if e := p.Entries()[0]; !e.Price.Priced || e.Price.RegularNano != usdNano(1000, 2) || e.Price.OutputNano != usdNano(100, 8) {
+	if e := p.Entries()[0]; !e.Price.Priced || e.Price.Nano != usdNano(1000, 2)+usdNano(100, 8) {
 		t.Fatalf("entry with custom rate = %+v", e)
 	}
 }
@@ -543,7 +553,7 @@ func TestClaudeCustomRateMatchesCapitalizedModel(t *testing.T) {
 	}
 	e := p.Entries()[0]
 	// 10×4 + 1000×0.2 + 50×20 + 100×8 USD per million = $0.00204.
-	if cost := e.Price.RegularNano + e.Price.CachedNano + e.Price.CacheWriteNano + e.Price.OutputNano; e.Model != "glm-4.6" || !e.Price.Priced || cost != 2_040_000 {
+	if cost := e.Price.Nano; e.Model != "glm-4.6" || !e.Price.Priced || cost != 2_040_000 {
 		t.Fatalf("entry = %+v", e)
 	}
 }

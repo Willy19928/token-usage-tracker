@@ -1,11 +1,12 @@
 param(
-    [string]$Version = "1.1.27"
+    [string]$Version  # internal/app/app.go names it unless given
 )
 
 $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $Dist = Join-Path $ProjectRoot "dist"
 $Go = if ($env:GO) { $env:GO } else { "go" }
+$App = "tokenusage/internal/app"
 $BuildDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 $Commit = "source"
 if (Test-Path -LiteralPath (Join-Path $ProjectRoot ".git")) {
@@ -42,7 +43,8 @@ try {
         $Name = "token-usage-$($Target.OS)-$($Target.Arch)$($Target.Suffix)"
         $Output = Join-Path $Dist $Name
         $Artifacts += $Output
-        $Ldflags = "-s -w -X tokenusage/internal/app.Version=$Version -X tokenusage/internal/app.Commit=$Commit -X tokenusage/internal/app.BuildDate=$BuildDate"
+        $Ldflags = "-s -w -X $App.Commit=$Commit -X $App.BuildDate=$BuildDate"
+        if ($Version) { $Ldflags += " -X $App.Version=$Version" }
         & $Go build -trimpath -buildvcs=false -ldflags $Ldflags -o $Output ./cmd/token-usage
         if ($LASTEXITCODE -ne 0) { throw "build failed for $($Target.OS)/$($Target.Arch)" }
     }
