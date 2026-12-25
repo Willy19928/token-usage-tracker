@@ -164,24 +164,23 @@ func (s *Store) usedAt(ctx context.Context, home string, at time.Time) (bool, er
 }
 
 // dropUsageAccounts removes the times of a home that its rollouts, read again,
-// do not have: those in wrong, and a minute written before 1.1.24 that times
-// or wrong now tell to the second. Those in times stay, and so do those in
-// pending, whose account is still to be told.
-func (s *Store) dropUsageAccounts(ctx context.Context, home string, times map[int64]string, pending, wrong map[int64]bool) error {
+// do not have: the wrong ones, and a minute written before 1.1.24 that they now
+// tell to the second. Those with an account stay, and so do the pending ones.
+func (s *Store) dropUsageAccounts(ctx context.Context, times homeTimes) error {
 	gone := map[int64]bool{}
-	for at := range wrong {
+	for at := range times.wrong {
 		gone[at], gone[at-at%60] = true, true
 	}
-	for at := range times {
+	for at := range times.account {
 		gone[at-at%60] = true
 	}
 	defer s.forgetSpans()
 	return sqlitedb.Tx(ctx, s.db, func(tx *sql.Tx) error {
 		for at := range gone {
-			if times[at] != "" || pending[at] {
+			if times.account[at] != "" || times.pending[at] {
 				continue
 			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM codex_usage_accounts WHERE home=? AND at=?`, home, at); err != nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM codex_usage_accounts WHERE home=? AND at=?`, times.home, at); err != nil {
 				return err
 			}
 		}

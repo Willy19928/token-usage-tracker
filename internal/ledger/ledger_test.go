@@ -3,6 +3,7 @@ package ledger
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,6 +80,12 @@ func TestClaudeOverridesRepriceAndValidate(t *testing.T) {
 	}
 	if err := p.SetOverrides(ctx, []DatedOverride{{Model: "claude-opus-5-5", ValidFrom: "2026-13-01"}}); err == nil {
 		t.Fatal("invalid start date accepted")
+	}
+	for rate, valid := range map[float64]bool{0: true, .0001: true, 999999.9999: true, 1e6: true,
+		.00001: false, 999999.99999: false, 1e6 + 1: false, -1: false, math.NaN(): false, math.Inf(1): false} {
+		if err := p.SetOverrides(ctx, []DatedOverride{{Model: "claude-opus-5-5", ValidFrom: "2026-08-01", Output: rate}}); (err == nil) != valid {
+			t.Errorf("rate %v: %v", rate, err)
+		}
 	}
 	write1h := 8.0
 	if err := p.SetOverrides(ctx, []DatedOverride{{Model: "claude-opus-5-5", ValidFrom: "2026-08-01",

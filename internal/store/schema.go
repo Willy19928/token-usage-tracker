@@ -266,6 +266,8 @@ func (s *Store) migrate(ctx context.Context) error {
 			// They kept the paths of Codex's state database as it writes them: of
 			// a rollout's compressed copy, and with the extended-length prefix.
 			`UPDATE sessions SET rollout_path=substr(rollout_path,1,length(rollout_path)-4) WHERE rollout_path LIKE '%.jsonl.zst'`,
+			`UPDATE sessions SET rollout_path='\\'||substr(rollout_path,9) WHERE rollout_path LIKE '\\?\UNC\%'`,
+			`UPDATE sessions SET rollout_path=substr(rollout_path,5) WHERE rollout_path LIKE '\\?\%'`,
 			`UPDATE sessions SET project_path='\\'||substr(project_path,9) WHERE project_path LIKE '\\?\UNC\%'`,
 			`UPDATE sessions SET project_path=substr(project_path,5) WHERE project_path LIKE '\\?\%'`,
 		}); err != nil {

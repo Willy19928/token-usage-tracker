@@ -82,7 +82,11 @@ func TestPageLimitSegments(t *testing.T) {
 	check("windows told in turns", segments([{ t: at(1), resets_at: at(6) }, { t: at(2), resets_at: at(9) }, { t: at(3), resets_at: at(6) }, { t: at(4), resets_at: at(9) }]),
 		[[1, at(1), at(2)], [2, at(2), at(9)]]);
 	check("a reading after the reset", segments([{ t: at(1), resets_at: at(6) }, { t: at(6, 1), resets_at: at(6) }]), [[1, at(1), at(6)]]);
-	check("drifting resets, out of order", segments([{ t: at(4), resets_at: at(8, 1) }, { t: at(3), resets_at: at(8) }]), [[2, at(3), at(8)]]);
+	check("drifting resets, out of order", segments([{ t: at(4), resets_at: at(8, 1) }, { t: at(3), resets_at: at(8) }]), [[2, at(3), at(8, 1)]]);
+	check("a peak at its own reset", segments([{ t: at(3), resets_at: at(8) }, { t: at(8, 1), resets_at: at(8, 1) }, { t: at(9), resets_at: at(14) }]),
+		[[2, at(3), at(8, 1)], [1, at(9), at(14)]]);
+	check("a reading after the next window began", segments([{ t: at(3), resets_at: at(8) }, { t: at(7), resets_at: at(12) }, { t: at(8), resets_at: at(8) }]),
+		[[1, at(3), at(7)], [1, at(7), at(12)]]);
 	`)
 }
 
@@ -189,19 +193,35 @@ func TestPagePricingCards(t *testing.T) {
 	`)
 }
 
-// A range asked for on the overview is not asked for again after leaving it.
+// A range asked for on the overview is neither shown nor asked for again after
+// leaving it, and the form starts from the range on screen.
 func TestPageLeavingTheOverviewDropsTheRangeAskedFor(t *testing.T) {
-	runPage(t, pageSource(t, "loadLimits")+`
-	const nodes = {}, $ = (id) => nodes[id] ||= {}, t = (key) => key, escapeHTML = t, i18n = {}, toast = t;
-	const state = { provider: "all", limitsRequested: { since: "1", until: "2" }, requestSerial: { limits: 0 } };
-	let limitsRefreshTimer;
-	const loadLimitsOverview = async () => {}, renderLimitsNote = () => {}, renderLimits = () => {}, scheduleLimitsRefresh = () => {}, api = async () => ({});
+	runPage(t, pageSource(t, "markChosen", "openLimitsRange", "chooseLimitsRange", "leaveLimitsOverview", "showLimitsRangeError", "loadLimitsOverview")+`
+	const nodes = {}, $ = (id) => nodes[id] ||= { focus() {} }, $$ = () => [], t = (key) => key, escapeHTML = t, toast = t;
+	const state = { limitsDays: "7", limitsCustom: { since: "3", until: "4" }, limitsRequested: null, requestSerial: { limits: 0 } };
+	const measurementTimezone = "UTC", LIMIT_PROVIDERS = [], scheduleLimitsRefresh = () => {}, renderLimitsSummary = () => {}, measuredMinute = (date) => Math.round((Date.now() - date) / 86400_000);
+	const drawn = [], renderLimitsChart = (data) => drawn.push(data);
+	let answer;
+	const api = (url) => new Promise((resolve) => { answer = () => resolve(url.replace(/^.*\?/, "")); });
+	const form = () => [nodes["#limitsRangeForm"].hidden, nodes["#limitsRangeStart"].value, nodes["#limitsRangeEnd"].value];
 	(async () => {
-		await loadLimits();
-		check("on the overview", state.limitsRequested, { since: "1", until: "2" });
-		state.provider = "claude";
-		await loadLimits();
-		check("on a source", state.limitsRequested, null);
+		openLimitsRange();
+		check("the form over the last week", form(), [false, 7, 0]);
+		state.limitsRequested = { since: "1", until: "2" };
+		showLimitsRangeError("wrong");
+		const left = loadLimitsOverview({ preserve: true });
+		leaveLimitsOverview();
+		answer();
+		await left;
+		check("left", [drawn, state.limitsDays, state.limitsCustom, state.limitsRequested, form()[0], nodes["#limitsRangeError"].hidden], [[], "7", { since: "3", until: "4" }, null, true, true]);
+		const plain = loadLimitsOverview({ preserve: true });
+		leaveLimitsOverview();
+		answer();
+		await plain;
+		check("left while the range on screen was read again", drawn, ["days=7"]);
+		chooseLimitsRange("custom");
+		openLimitsRange();
+		check("the form over a custom range", form(), [false, "3", "4"]);
 	})();
 	`)
 }
@@ -236,6 +256,7 @@ func TestPageTranslatesServerMessages(t *testing.T) {
 	const { translateServer } = globalThis.TokenUsageI18n;
 	check("a rate", translateServer('模型 "m" 的 cached input 單價: 必須是非負十進位字串'), 'cached input rate for model "m": must be a non-negative decimal string');
 	check("a range", translateServer("until: 結束時間必須晚於開始時間"), "until: End time must be after start time");
+	check("too many places", translateServer("m 的單價必須是 0 到 1,000,000 之間、最多四位小數的數字"), "Rates for m must be numbers from 0 to 1,000,000 with at most four decimal places");
 	check("a time", translateServer('since: 計量時區 Europe/Berlin 中不存在該時間 "2026-03-29T02:30"'), 'since: Time "2026-03-29T02:30" does not exist in accounting timezone Europe/Berlin');
 	`)
 }

@@ -616,13 +616,42 @@ func TestClaudeCollectorReadsServerLimitRows(t *testing.T) {
 	if windows, err := st.Windows(context.Background(), Claude); err != nil || len(windows) != 3 {
 		t.Fatalf("windows = %+v, %v", windows, err)
 	}
-	// A reply that names no meter at all tells nothing of them.
-	reply = `{"limits":[]}`
-	if err := collector.Collect(context.Background()); err != nil {
-		t.Fatal(err)
+	// Replies without limits[] name each limit the account has, one with
+	// nothing to tell for now too; null is one it does not have.
+	reply = `{"five_hour":{"utilization":null,"resets_at":null},"seven_day":{"utilization":83,"resets_at":"2026-11-14T07:00:00Z"},"seven_day_opus":null}`
+	for _, next := range []string{reply, `{"limits":[]}`} { // The last names none at all, and tells nothing.
+		reply = next
+		now = now.Add(time.Minute)
+		if err := collector.Collect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		latest, _ = st.Latest(context.Background(), Claude, now)
+		if len(latest) != 2 || latest[0].Key != "five_hour" || latest[0].LastPercent != 35 {
+			t.Fatalf("latest after %s = %+v", reply, latest)
+		}
 	}
-	if latest, _ := st.Latest(context.Background(), Claude, now); len(latest) != 2 {
-		t.Fatalf("latest after an empty reply = %+v", latest)
+	// At 0% with no reset, what ran was reset early, once.
+	reply = `{"limits":[{"kind":"session","group":"session","percent":0,"resets_at":null},
+		{"kind":"weekly_all","group":"weekly","percent":83,"resets_at":"2026-11-14T07:00:00Z"}]}`
+	ended := now.Add(time.Minute)
+	for range 2 {
+		now = now.Add(time.Minute)
+		if err := collector.Collect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	latest, _ = st.Latest(context.Background(), Claude, now)
+	if len(latest) != 2 || latest[0].Key != "five_hour" || latest[0].LastPercent != 0 {
+		t.Fatalf("latest after an early reset = %+v", latest)
+	}
+	windows, err := st.Windows(context.Background(), Claude)
+	if err != nil || len(windows) != 3 {
+		t.Fatalf("windows after an early reset = %+v, %v", windows, err)
+	}
+	for _, w := range windows {
+		if (w.Key == "five_hour") != w.EndedAt.Equal(ended) {
+			t.Errorf("window after an early reset = %+v", w)
+		}
 	}
 }
 
@@ -901,7 +930,7 @@ func TestAntigravityCollectorReadsDiscoveryAndGroupsVariants(t *testing.T) {
 	// First Claude Opus is out of its weekly quota; later only its 5-hour
 	// window is reported, while Argon's weekly window nears its reset.
 	models := `{"label":"Gemini 4 Argon (High)","modelId":"gemini-4-argon-high","quotaInfo":{"remainingFraction":0.25,"resetTime":"2026-11-10T06:00:00Z"}},
-			{"label":"Gemini 4 Argon (Low)","modelId":"gemini-4-argon-low","quotaInfo":{"remainingFraction":0.25,"resetTime":"2026-11-10T06:00:00Z"}},
+			{"label":"Gemini 4 Argon (Low)","modelId":"gemini-4-argon-tiered-xhigh","quotaInfo":{"remainingFraction":0.25,"resetTime":"2026-11-10T06:00:00Z"}},
 			{"label":"Claude Opus 5.5 (High)","modelId":"claude-opus-5-5-high","quotaInfo":{"resetTime":"2026-11-12T09:00:00Z"}},
 			{"label":"Tab","modelId":"tab_flash_lite_preview","quotaInfo":{"remainingFraction":1}}`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

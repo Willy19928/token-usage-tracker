@@ -211,13 +211,13 @@ func download(ctx context.Context, client *http.Client, r Release, name, path st
 	if info.Size() != binary.Size || hex.EncodeToString(hash.Sum(nil)) != want {
 		return "", fmt.Errorf("下載的檔案未通過 SHA256 校驗")
 	}
+	if err = f.Chmod(0700); err != nil {
+		return "", err
+	}
 	if err = f.Sync(); err != nil {
 		return "", err
 	}
 	if err = f.Close(); err != nil {
-		return "", err
-	}
-	if err = os.Chmod(path, 0700); err != nil {
 		return "", err
 	}
 	ok = true

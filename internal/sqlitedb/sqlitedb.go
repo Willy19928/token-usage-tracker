@@ -33,8 +33,17 @@ func Create(path string) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	return open(path, 1, "_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"+
+	log, err := os.Stat(path + "-wal")
+	large := err == nil && log.Size() > keptWAL
+	db, err := open(path, 1, "_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"+
 		"&_pragma=journal_size_limit("+strconv.Itoa(keptWAL)+")")
+	if err == nil && large {
+		// SQLite itself would cut down what an earlier version left only once as
+		// much is written again. While another program reads the database, it
+		// stays as it is.
+		_, _ = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	}
+	return db, err
 }
 
 // keptWAL is how much of the write-ahead log stays on disk once its content is

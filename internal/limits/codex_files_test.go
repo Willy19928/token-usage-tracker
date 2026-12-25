@@ -304,38 +304,56 @@ func TestCodexTurnEndRebuildsOnlyWhatItMoves(t *testing.T) {
 	reset := start.Add(3 * 24 * time.Hour)
 	begun := start.Add(2 * time.Hour)
 	turn := "01900000-0000-7000-8000-0000000000a1"
-	content := func(id, end string) string {
+	startedAt := func(at time.Time, id, end string) string {
 		return codexLine(start, "session_meta", `{"id":"`+id+`"}`) +
-			codexLine(start, "event_msg", fmt.Sprintf(`{"type":"task_started","turn_id":%q,"started_at":%d}`, turn, begun.Unix())) +
+			codexLine(start, "event_msg", fmt.Sprintf(`{"type":"task_started","turn_id":%q,"started_at":%d}`, turn, at.Unix())) +
 			codexLine(start, "turn_context", fmt.Sprintf(`{"turn_id":%q}`, turn)) +
 			rateLine(start, "plus", weekly(20, reset), nil) + end
 	}
+	content := func(id, end string) string { return startedAt(begun, id, end) }
+	// A turn that told no start, or one no later than the opening, was taken at
+	// the opening.
+	untold := func(end string) string {
+		return strings.Replace(content("own", end), fmt.Sprintf(`,"started_at":%d`, begun.Unix()), "", 1)
+	}
+	early := func(end string) string { return startedAt(start.Add(-time.Second), "own", end) }
 	ended := codexLine(start, "event_msg", fmt.Sprintf(`{"type":"task_complete","turn_id":%q,"completed_at":%d}`, turn, begun.Unix()+100))
 	aborted := codexLine(start, "event_msg", fmt.Sprintf(`{"type":"turn_aborted","turn_id":%q}`, turn))
 	for _, c := range []struct {
-		name, content string
+		name          string
+		before, after string
+		taken         time.Time
 		rebuild       bool
 	}{
-		{"ended", content("own", ended), true},
-		{"rewritten and ended", content("new", ended), true},
-		{"interrupted", content("own", aborted), false},
-		{"rewritten and still running", content("new", ""), false},
+		{"ended", content("own", ""), content("own", ended), begun, true},
+		{"rewritten and ended", content("own", ""), content("new", ended), begun, true},
+		{"rewritten further on and ended", content("own", ""), content(strings.Repeat("new", 500), ended), begun, true},
+		{"interrupted", content("own", ""), content("own", aborted), begun, false},
+		{"rewritten and still running", content("own", ""), content("new", ""), begun, false},
+		{"ended without a start", untold(""), untold(ended), start, true},
+		{"ended after an early start", early(""), early(ended), start, true},
+		{"interrupted without a start", untold(""), untold(aborted), start, false},
 	} {
 		r := newSwitchRig(t, start, false)
 		r.signIn("a", "plus", start)
 		r.collect(start)
-		r.write("rollout-a.jsonl", content("own", ""))
+		r.write("rollout-a.jsonl", c.before)
 		r.collect(begun.Add(time.Minute))
-		if usedBy(t, r.st, begun) == "" {
+		if usedBy(t, r.st, c.taken) == "" {
 			t.Fatalf("%s: the turn was not taken at its start", c.name)
 		}
-		if err := os.WriteFile(filepath.Join(r.dir, "rollout-a.jsonl"), []byte(c.content), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(r.dir, "rollout-a.jsonl"), []byte(c.after), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		r.collect(begun.Add(5 * time.Minute))
 		done, err := sqlitedb.Meta(ctx, r.st.db, codexReadingsRebuilt)
 		if err != nil || (done == "") != c.rebuild {
 			t.Errorf("%s: rebuild done = %q, %v", c.name, done, err)
+		}
+		// The next pass leaves the turn at its end alone.
+		r.collect(begun.Add(10 * time.Minute))
+		if c.rebuild && (usedBy(t, r.st, c.taken) != "" || usedBy(t, r.st, begun.Add(100*time.Second)) == "") {
+			t.Errorf("%s: the turn is still at its start", c.name)
 		}
 	}
 }

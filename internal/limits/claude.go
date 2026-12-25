@@ -169,17 +169,24 @@ func (c *ClaudeCollector) Collect(ctx context.Context) error {
 			return err
 		}
 	}
-	observations := claudeRows(body)
-	if observations == nil {
-		observations = claudeNamedLimits(body)
+	meters := claudeRows(body)
+	if meters == nil {
+		meters = claudeNamedLimits(body)
 	}
-	if len(observations) == 0 {
+	if len(meters) == 0 {
 		return nil
 	}
 	current := map[string]bool{}
-	for _, o := range observations {
+	for _, meter := range meters {
+		o := meter.Observation
 		current[o.Key] = true
 		o.Provider, o.Account, o.Plan, o.ObservedAt = Claude, c.account.ID, c.account.Plan, now
+		if meter.unused {
+			// What ran until now was reset, whether that was due or not.
+			if o.ResetsAt, err = c.Store.runningReset(ctx, Claude, o.Account, o.Key, now); err != nil {
+				return err
+			}
+		}
 		if err := c.Store.Observe(ctx, o); err != nil {
 			return err
 		}
@@ -199,16 +206,26 @@ type claudeRow struct {
 	Scope    json.RawMessage `json:"scope"`
 }
 
-// claudeReading is what the endpoint tells of the limit key. One that has no
+// claudeMeter is what the endpoint tells of one limit. One that has no
 // percentage or no reset for now, as before its first use, is still a limit of
 // the account, and its observation has no reset.
-func claudeReading(key, label string, minutes int, percent *float64, resetsAt *string) Observation {
-	o := Observation{Key: key, Label: label, WindowMinutes: minutes}
-	if percent != nil && resetsAt != nil {
-		o.UsedPercent = *percent
-		o.ResetsAt, _ = time.Parse(time.RFC3339Nano, *resetsAt)
+type claudeMeter struct {
+	Observation
+	// unused is set for one at 0% with no reset: none of its windows runs.
+	unused bool
+}
+
+func claudeReading(key, label string, minutes int, percent *float64, resetsAt *string) claudeMeter {
+	m := claudeMeter{Observation: Observation{Key: key, Label: label, WindowMinutes: minutes}}
+	switch {
+	case percent == nil:
+	case resetsAt != nil:
+		m.UsedPercent = *percent
+		m.ResetsAt, _ = time.Parse(time.RFC3339Nano, *resetsAt)
+	default:
+		m.unused = *percent == 0
 	}
-	return o
+	return m
 }
 
 // claudeMinutes is the length of a meter's window, or 0 when neither its group
@@ -226,13 +243,13 @@ func claudeMinutes(group, kind string) int {
 }
 
 // claudeRows reads limits[]; nil when the reply has no such list.
-func claudeRows(body map[string]json.RawMessage) []Observation {
+func claudeRows(body map[string]json.RawMessage) []claudeMeter {
 	raw, ok := body["limits"]
 	var rows []claudeRow
 	if !ok || json.Unmarshal(raw, &rows) != nil || rows == nil {
 		return nil
 	}
-	out := []Observation{}
+	out := []claudeMeter{}
 	for _, row := range rows {
 		if row.Kind == "" {
 			continue
@@ -290,11 +307,12 @@ func claudeScope(raw json.RawMessage) (id, label string) {
 
 // claudeNamedLimits reads the endpoint's named fields, for replies that
 // predate limits[].
-func claudeNamedLimits(body map[string]json.RawMessage) []Observation {
-	var out []Observation
+func claudeNamedLimits(body map[string]json.RawMessage) []claudeMeter {
+	var out []claudeMeter
 	for _, limit := range claudeLimits {
-		var value claudeLimit
-		if raw, ok := body[limit.key]; !ok || json.Unmarshal(raw, &value) != nil || value.Utilization == nil {
+		// A limit the account does not have is null.
+		var value *claudeLimit
+		if raw, ok := body[limit.key]; !ok || json.Unmarshal(raw, &value) != nil || value == nil {
 			continue
 		}
 		out = append(out, claudeReading(limit.key, limit.key, limit.minutes, value.Utilization, value.ResetsAt))

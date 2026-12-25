@@ -37,9 +37,11 @@ type limitWindow struct {
 // foldLimitWindows merges Antigravity's per-model readings of one shared quota
 // (same account, reset and readings), and marks windows that have not reset yet.
 func foldLimitWindows(windows []limits.Window, now time.Time) []limitWindow {
-	// Shared quotas report resets a few seconds apart.
+	// Models that share a quota report its reset a few seconds apart. Any other
+	// limit is a quota of its own, and two of them never merge, even when both
+	// are untouched and report the same sliding reset.
 	same := func(f limitWindow, w limits.Window) bool {
-		return perModelQuota(w) && perModelQuota(f.members[0]) &&
+		return w.OfModel() && f.members[0].OfModel() &&
 			f.Account == w.Account && f.WindowMinutes == w.WindowMinutes && nearby(f.ResetsAt, w.ResetsAt) && f.EndedAt.Equal(w.EndedAt) &&
 			samePercent(f.MaxPercent, w.MaxPercent) && samePercent(f.LastPercent, w.LastPercent)
 	}
@@ -62,14 +64,6 @@ func foldLimitWindows(windows []limits.Window, now time.Time) []limitWindow {
 		sort.Strings(out[i].Labels)
 	}
 	return out
-}
-
-// perModelQuota says a window is one model's view of a quota it may share.
-// Antigravity's summary buckets, Claude's limits and Codex's windows are each
-// their own quota, and two of them never merge, even when both are untouched
-// and report the same sliding reset.
-func perModelQuota(w limits.Window) bool {
-	return w.Provider == limits.Antigravity && !strings.HasSuffix(w.Key, "-5h") && !strings.HasSuffix(w.Key, "-weekly")
 }
 
 // samePercent compares two readings to two decimals.

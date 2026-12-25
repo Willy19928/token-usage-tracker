@@ -190,11 +190,13 @@ func sameFile(a, b string) bool {
 	return err1 == nil && err2 == nil && os.SameFile(x, y)
 }
 
-func copyExecutable(source, destination string) error {
+func copyExecutable(source, destination string) error { return copyFile(source, destination, 0o755) }
+
+func copyFile(source, destination string, mode os.FileMode) error {
 	input, err := fspath.OpenHeld(source)
 	if err != nil {
 		return err
 	}
 	defer input.Close()
-	return fspath.WriteFrom(destination, input, 0o755)
+	return fspath.WriteFrom(destination, input, mode)
 }

@@ -6,9 +6,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"tokenusage/internal/statedir"
 )
+
+// StopTime is how long the service goes on with what it is at once told to
+// stop: Claude can take 20 seconds to renew a login, and saving it 10 more
+// while other programs hold its files. Whoever stops the service waits longer.
+const StopTime = 32 * time.Second
 
 type ServiceResult struct {
 	Warning string

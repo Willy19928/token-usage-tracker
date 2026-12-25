@@ -504,8 +504,9 @@ function limitSeriesName(series, payloads) {
 // Reported reset times drift by a few seconds within one window, as in the store.
 const LIMIT_RESET_TOLERANCE_MS = 2 * 60_000;
 
-// Splits a series into its windows. A window's line ends at its reset, or
-// where the next window began when an early reset started that one sooner.
+// Splits a series into its windows. A window's line ends at the last reset time
+// its readings told, or where the next window began when an early reset started
+// that one sooner.
 function limitSegments(series, until) {
   const segments = [];
   let last;
@@ -516,13 +517,14 @@ function limitSegments(series, until) {
     let segment = resets === Infinity
       ? last?.resets === Infinity && last
       : segments.find((item) => Math.abs(item.resets - resets) <= LIMIT_RESET_TOLERANCE_MS);
-    if (!segment) segments.push(segment = { resets, first: new Date(point.t).getTime(), points: [] });
+    if (!segment) segments.push(segment = { resets, end: resets, first: new Date(point.t).getTime(), points: [] });
     segment.points.push(point);
+    segment.end = Math.max(segment.end, resets);
     last = segment;
   }
   return segments.map((segment, index) => {
     const next = segments[index + 1];
-    const end = Math.max(segment.first, Math.min(segment.resets, until, next?.first ?? Infinity));
+    const end = Math.max(segment.first, Math.min(segment.end, until, next?.first ?? Infinity));
     // What another rollout still reports of a window after its end is no part
     // of the line, which would go back in time from there.
     return { points: segment.points.filter((point) => new Date(point.t).getTime() <= end), first: segment.first, end };
@@ -692,8 +694,8 @@ function renderLimitsSummary(payloads) {
 // range on screen.
 function openLimitsRange() {
   const now = new Date();
-  const { since, until } = state.limitsCustom
-    || { since: measuredMinute(new Date(now.getTime() - state.limitsDays * 24 * 3600_000)), until: measuredMinute(now) };
+  const { since, until } = state.limitsDays === "custom" ? state.limitsCustom
+    : { since: measuredMinute(new Date(now.getTime() - state.limitsDays * 24 * 3600_000)), until: measuredMinute(now) };
   $("#limitsRangeStart").value = since;
   $("#limitsRangeEnd").value = until;
   $("#limitsRangeError").hidden = true;
@@ -707,6 +709,15 @@ function chooseLimitsRange(days) {
   state.limitsDays = days;
   state.limitsRequested = null;
   markChosen($$("[data-limits-days]"), (button) => button.dataset.limitsDays === days, { aria: "aria-pressed", roving: false });
+}
+
+// A range asked for but not shown yet is dropped with the overview, and so is
+// the form it was asked with.
+function leaveLimitsOverview() {
+  if (state.limitsRequested) ++state.requestSerial.limits;
+  state.limitsRequested = null;
+  $("#limitsRangeForm").hidden = true;
+  showLimitsRangeError("");
 }
 
 function showLimitsRangeError(message) {
@@ -764,8 +775,6 @@ async function loadLimits({ preserve = false } = {}) {
   $("#limitsRange").hidden = !overview;
   $(".limits-account").hidden = overview;
   if (overview) return loadLimitsOverview({ preserve });
-  // A range asked for but not shown yet is dropped with the overview.
-  state.limitsRequested = null;
   const serial = ++state.requestSerial.limits;
   renderLimitsNote(provider);
   const keepVisible = preserve && state.limits?.provider === provider;

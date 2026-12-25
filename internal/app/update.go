@@ -283,10 +283,7 @@ func copyUpdateFile(source, destination string) error {
 	if err != nil {
 		return err
 	}
-	if err = copyExecutable(source, destination); err != nil {
-		return err
-	}
-	return os.Chmod(destination, info.Mode().Perm())
+	return copyFile(source, destination, info.Mode().Perm())
 }
 
 func waitUpdateHealth(url, version string) error {

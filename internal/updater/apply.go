@@ -93,7 +93,7 @@ func (t Transaction) Run() (string, error) {
 		return "failed", fmt.Errorf("%v；還原執行檔失敗: %w", err, restoreErr)
 	}
 	for i, path := range t.DataFiles {
-		if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
+		if removeErr := fspath.WhileHeld(func() error { return os.Remove(path) }); removeErr != nil && !os.IsNotExist(removeErr) {
 			return "failed", fmt.Errorf("%v；還原資料失敗: %w", err, removeErr)
 		}
 		if present[i] {

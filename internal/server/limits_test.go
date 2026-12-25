@@ -27,11 +27,11 @@ func TestLimitsAPIFoldsSharedQuotasAndTogglesClaude(t *testing.T) {
 	ctx := context.Background()
 	reset := time.Now().Add(3 * time.Hour).Truncate(time.Second)
 	for _, o := range []limits.Observation{
-		{Provider: limits.Antigravity, Account: "a", Key: "claude-opus-5-5", Label: "Claude Opus 5.5", WindowMinutes: 300, UsedPercent: 40, ResetsAt: reset},
-		{Provider: limits.Antigravity, Account: "a", Key: "gpt-oss-120b", Label: "GPT-OSS 120B", WindowMinutes: 300, UsedPercent: 40, ResetsAt: reset.Add(20 * time.Second)},
-		{Provider: limits.Antigravity, Account: "a", Key: "gemini-4-argon", Label: "Gemini 4 Argon", WindowMinutes: 10080, UsedPercent: 70, ResetsAt: reset.Add(-200 * time.Hour)},
+		{Provider: limits.Antigravity, Account: "a", Key: "claude-opus-5-5:300", Label: "Claude Opus 5.5", WindowMinutes: 300, UsedPercent: 40, ResetsAt: reset},
+		{Provider: limits.Antigravity, Account: "a", Key: "gpt-oss-120b:300", Label: "GPT-OSS 120B", WindowMinutes: 300, UsedPercent: 40, ResetsAt: reset.Add(20 * time.Second)},
+		{Provider: limits.Antigravity, Account: "a", Key: "gemini-4-argon:10080", Label: "Gemini 4 Argon", WindowMinutes: 10080, UsedPercent: 70, ResetsAt: reset.Add(-200 * time.Hour)},
 		// Untouched: current only, never a window or a chart point.
-		{Provider: limits.Antigravity, Account: "a", Key: "gemini-3-flash", Label: "Gemini 3 Flash", WindowMinutes: 300, UsedPercent: 0, ResetsAt: reset.Add(time.Hour)},
+		{Provider: limits.Antigravity, Account: "a", Key: "gemini-3-flash:300", Label: "Gemini 3 Flash", WindowMinutes: 300, UsedPercent: 0, ResetsAt: reset.Add(time.Hour)},
 	} {
 		o.ObservedAt = time.Now()
 		if err := st.Observe(ctx, o); err != nil {

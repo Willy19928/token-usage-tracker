@@ -2,6 +2,8 @@ package limits
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 )
@@ -125,8 +127,8 @@ func TestCodexUsageRangesSeeLaterRecords(t *testing.T) {
 }
 
 // A window still reported after its reset is over: such a reading tells how
-// far it got, not that it was still counting, and hides no later window. One
-// that nothing else tells of is known as of its reset.
+// far it got by then, not that it was still counting, and hides no later
+// window.
 func TestReadingsAfterTheResetDoNotStretchTheWindow(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
@@ -149,8 +151,8 @@ func TestReadingsAfterTheResetDoNotStretchTheWindow(t *testing.T) {
 	if err != nil || len(windows) != 3 {
 		t.Fatalf("windows = %+v, %v", windows, err)
 	}
-	if w := windows[1]; !w.LastSeen.Equal(start.Add(4*time.Hour)) || w.LastPercent != 50 || w.MaxPercent != 55 {
-		t.Errorf("window = %+v; want it last read at 50 before its reset, and 55 at most", w)
+	if w := windows[1]; !w.LastSeen.Equal(reset) || w.LastPercent != 55 || w.MaxPercent != 55 || !w.GrewAt.Equal(reset) {
+		t.Errorf("window = %+v; want it at 55 by its reset", w)
 	}
 	if w := windows[2]; !w.LastSeen.Equal(w.ResetsAt) || !w.FirstSeen.Equal(w.ResetsAt) {
 		t.Errorf("window only read later = %+v; want it as of its reset", w)
@@ -162,7 +164,9 @@ func TestReadingsAfterTheResetDoNotStretchTheWindow(t *testing.T) {
 }
 
 // Opening the store once brings what earlier versions recorded after a
-// window's reset back to it.
+// window's reset back to it, also after 1.2.2: that one left a reading of the
+// two minutes after the reset beyond the window's end, and lost the higher of
+// two or never charted it.
 func TestOpenEndsReadingsAtTheReset(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -173,22 +177,35 @@ func TestOpenEndsReadingsAtTheReset(t *testing.T) {
 	defer func() { st.Close() }()
 	execAll(t, st,
 		`INSERT INTO windows(provider,account,limit_key,window_minutes,resets_at,first_seen,last_seen,max_percent,last_percent) VALUES
-			('antigravity','a','3p-5h',300,100000,90000,100300,60,60),('antigravity','a','3p-5h',300,200000,190000,200100,30,30)`,
+			('antigravity','a','3p-5h',300,100000,90000,100300,60,60),('antigravity','a','3p-5h',300,200000,190000,200100,30,30),
+			('antigravity','a','3p-5h',300,300000,290000,300000,95,95),('antigravity','a','3p-5h',300,400000,390000,400000,66,66),
+			('antigravity','a','3p-5h',300,500000,490000,495000,70,60)`,
 		`INSERT INTO readings(provider,account,limit_key,window_minutes,used_percent,resets_at,observed_at) VALUES
-			('antigravity','a','3p-5h',300,50,100000,90000),('antigravity','a','3p-5h',300,60,100000,100300),('antigravity','a','3p-5h',300,30,200000,190000)`,
-		`DELETE FROM meta WHERE key='windows_read_until_their_reset'`)
+			('antigravity','a','3p-5h',300,50,100000,90000),('antigravity','a','3p-5h',300,60,100000,100300),('antigravity','a','3p-5h',300,30,200000,190000),
+			('antigravity','a','3p-5h',300,50,300000,300000),('antigravity','a','3p-5h',300,65,400000,399000),('antigravity','a','3p-5h',300,66,400003,400050),
+			('antigravity','a','3p-5h',300,60,500000,490000)`,
+		`DELETE FROM meta WHERE key='readings_end_at_their_reset'`)
 	for range 2 {
 		st.Close()
 		if st, err = Open(dir); err != nil {
 			t.Fatal(err)
 		}
 		windows, err := st.Windows(ctx, Antigravity)
-		if err != nil || len(windows) != 2 || windows[1].LastSeen.Unix() != 100000 || windows[1].MaxPercent != 60 || windows[0].LastSeen.Unix() != 200100 {
-			t.Fatalf("windows = %+v, %v", windows, err)
+		got := ""
+		for _, w := range slices.Backward(windows) {
+			got += fmt.Sprintf("%d-%d %v %v %d\n", w.FirstSeen.Unix(), w.LastSeen.Unix(), w.MaxPercent, w.LastPercent, w.GrewAt.Unix())
+		}
+		if want := "90000-100000 60 60 100000\n190000-200000 30 30 190000\n290000-300000 95 95 300000\n" +
+			"390000-400003 66 66 400003\n490000-500000 70 70 500000\n"; err != nil || got != want {
+			t.Fatalf("windows = %v\n%swant\n%s", err, got, want)
 		}
 		readings, err := st.Readings(ctx, time.Unix(0, 0), time.Unix(1<<40, 0))
-		if err != nil || len(readings) != 3 || readings[1].ObservedAt.Unix() != 100000 || readings[1].UsedPercent != 60 {
-			t.Fatalf("readings = %+v, %v", readings, err)
+		got = ""
+		for _, r := range readings {
+			got += fmt.Sprintf("%d=%v ", r.ObservedAt.Unix(), r.UsedPercent)
+		}
+		if want := "90000=50 100000=60 190000=30 300000=95 399000=65 400003=66 490000=60 500000=70 "; err != nil || got != want {
+			t.Fatalf("readings = %v\n%s\nwant\n%s", err, got, want)
 		}
 	}
 }
@@ -246,6 +263,64 @@ func TestAntigravityEarlyResetKeepingItsTime(t *testing.T) {
 		}
 		// The reading like the one before it was not kept.
 		check("split", hour(4))
+	}
+}
+
+// The part before a reset keeps the plan it was read on, whatever the plan
+// changed to later in the same window, and what is only read after the reset
+// time splits nothing.
+func TestSplitWindowsKeepTheirPlan(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { st.Close() }()
+	execAll(t, st,
+		`INSERT INTO windows(provider,account,plan,limit_key,label,window_minutes,resets_at,first_seen,last_seen,max_percent,last_percent) VALUES
+			('antigravity','a','Ultra','gemini-weekly','New',10080,1000000,500000,1000100,99,1)`,
+		`INSERT INTO readings(provider,account,plan,limit_key,label,window_minutes,used_percent,resets_at,observed_at) VALUES
+			('antigravity','a','Pro','gemini-weekly','Old',10080,99,1000000,600000),('antigravity','a','Pro','gemini-weekly','Old',10080,5,1000000,650000),
+			('antigravity','a','Ultra','gemini-weekly','New',10080,40,1000000,700000),('antigravity','a','Ultra','gemini-weekly','New',10080,1,1000000,1000100)`,
+		`DELETE FROM meta WHERE key IN ('readings_end_at_their_reset','antigravity_early_resets_split')`)
+	st.Close()
+	if st, err = Open(dir); err != nil {
+		t.Fatal(err)
+	}
+	windows, err := st.Windows(ctx, Antigravity)
+	if err != nil || len(windows) != 2 {
+		t.Fatalf("windows = %+v, %v; want two", windows, err)
+	}
+	if w := windows[1]; w.Plan != "Pro" || w.Label != "Old" || w.MaxPercent != 99 || w.EndedAt.Unix() != 600000 {
+		t.Errorf("first window = %+v", w)
+	}
+	if w := windows[0]; w.Plan != "Ultra" || w.Label != "New" || w.MaxPercent != 40 || w.StartedAt.Unix() != 600000 || w.LastSeen.Unix() != 1000000 {
+		t.Errorf("second window = %+v", w)
+	}
+}
+
+// After an early reset that kept the reset time, a reading made after that
+// time is of the window running since: the server had forgotten the one before.
+func TestReadingAfterTheResetIsOfTheWindowSinceAnEarlyReset(t *testing.T) {
+	ctx := context.Background()
+	reset := time.Date(2026, 11, 8, 0, 0, 0, 0, time.UTC)
+	for _, since := range []float64{0, 10} {
+		st := openTestStore(t)
+		for _, r := range []struct {
+			percent float64
+			at      time.Duration
+		}{{90, -3 * time.Hour}, {since, -2 * time.Hour}, {60, 5 * time.Minute}} {
+			if err := st.Observe(ctx, Observation{Provider: Antigravity, Account: "a", Plan: "Pro", Key: "3p-5h", WindowMinutes: 300,
+				UsedPercent: r.percent, ResetsAt: reset, ObservedAt: reset.Add(r.at)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		windows, err := st.Windows(ctx, Antigravity)
+		if err != nil || len(windows) != 2 || windows[1].MaxPercent != 90 || !windows[1].EndedAt.Equal(reset.Add(-3*time.Hour)) ||
+			windows[0].MaxPercent != 60 || !windows[0].LastSeen.Equal(reset) || !windows[0].StartedAt.Equal(windows[1].EndedAt) {
+			t.Errorf("since at %v: windows = %+v, %v; want one of 90 and one of 60", since, windows, err)
+		}
 	}
 }
 

@@ -111,6 +111,29 @@ func TestWriteAheadLogIsCutDown(t *testing.T) {
 	if size() <= 2*keptWAL {
 		t.Fatalf("fixture left %d bytes", size())
 	}
+	// A log an earlier version left that large is cut down on opening.
+	left := filepath.Join(t.TempDir(), "left.sqlite")
+	for _, suffix := range []string{"", "-wal"} {
+		data, err := os.ReadFile(path + suffix)
+		if err == nil {
+			err = os.WriteFile(left+suffix, data, 0o600)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	reopened, err := Create(left)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if info, err := os.Stat(left + "-wal"); err != nil || info.Size() != 0 {
+		t.Fatalf("the log left is %v, %v", info, err)
+	}
+	var rows int
+	if err := reopened.QueryRow(`SELECT COUNT(*) FROM data`).Scan(&rows); err != nil || rows != 16 {
+		t.Fatalf("rows = %d, %v", rows, err)
+	}
 	// The next transactions start the log over once it is in the database.
 	for range 2 {
 		if _, err := db.Exec(`INSERT INTO data VALUES('x')`); err != nil {

@@ -54,7 +54,7 @@ func launchPlist(label, executable, stateDir string, args []string, keepAlive bo
 	if keepAlive {
 		b.WriteString("<key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>5</integer>")
 	}
-	b.WriteString("<key>ProcessType</key><string>Background</string><key>ExitTimeOut</key><integer>25</integer></dict></plist>")
+	b.WriteString("<key>ProcessType</key><string>Background</string><key>ExitTimeOut</key><integer>" + strconv.Itoa(int((StopTime + 3*time.Second).Seconds())) + "</integer></dict></plist>")
 	return b.String(), nil
 }
 

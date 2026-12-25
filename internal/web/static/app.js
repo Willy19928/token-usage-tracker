@@ -1483,7 +1483,10 @@ function switchView(next) {
   const preserve = Boolean(state.viewVisited[next]);
   state.view = next;
   document.documentElement.dataset.view = next;
-  if (next !== "limits") clearTimeout(limitsRefreshTimer);
+  if (next !== "limits") {
+    clearTimeout(limitsRefreshTimer);
+    leaveLimitsOverview();
+  }
   markChosen($$(".nav-tab"), (tab) => tab.dataset.view === next, { name: "active" });
   history.replaceState(null, "", `#${next}`);
   currentPanel.hidden = true;
@@ -1599,6 +1602,7 @@ function switchProvider(next) {
   state.treeOffset = 0;
   state.limitsAccount = null;
   state.limitsHistoryLimit = {};
+  leaveLimitsOverview();
   state.viewVisited = { [state.view]: true };
   filtersChanged();
 }

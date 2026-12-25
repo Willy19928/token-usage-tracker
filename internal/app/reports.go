@@ -62,6 +62,9 @@ func (c CLI) summary(args []string) error {
 	if err != nil {
 		return err
 	}
+	if !fileExists(paths.Database) {
+		return errors.New(c.tr("database.missing", paths.Database))
+	}
 	ledger, err := store.Open(paths.Database)
 	if err != nil {
 		return err
@@ -172,8 +175,18 @@ func (c CLI) doctor(args []string) error {
 // checkDatabase looks at the Codex ledger and the folder it is in, and leaves
 // both as they are.
 func (c CLI) checkDatabase(found *checks, paths config.Paths) {
+	if fileExists(paths.StateDir) {
+		switch private, err := platform.Private(paths.StateDir); {
+		case err != nil:
+			found.add("warn", "permissions", err.Error())
+		case !private:
+			found.add("warn", "permissions", c.tr("doctor.permissionsOpen", paths.StateDir))
+		default:
+			found.add("ok", "permissions", c.tr("doctor.permissions"))
+		}
+	}
 	if !fileExists(paths.Database) {
-		found.add("warn", "database", c.tr("doctor.databaseMissing", paths.Database))
+		found.add("warn", "database", c.tr("database.missing", paths.Database))
 		return
 	}
 	st, err := store.OpenReadOnly(paths.Database)
@@ -182,13 +195,6 @@ func (c CLI) checkDatabase(found *checks, paths config.Paths) {
 		return
 	}
 	defer st.Close()
-	if private, err := platform.Private(paths.StateDir); err != nil {
-		found.add("warn", "permissions", err.Error())
-	} else if !private {
-		found.add("warn", "permissions", c.tr("doctor.permissionsOpen", paths.StateDir))
-	} else {
-		found.add("ok", "permissions", c.tr("doctor.permissions"))
-	}
 	status, err := st.Status(context.Background())
 	if err != nil {
 		found.add("error", "database", err.Error())

@@ -52,7 +52,8 @@ func execAll(t *testing.T, st *Store, statements ...string) {
 func TestReadingsTellTheSameInAnyOrder(t *testing.T) {
 	ctx := context.Background()
 	at := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
-	reset := at.Add(48 * time.Hour)
+	const T = 48 * 3600
+	reset, next := at.Add(T*time.Second), at.Add(2*T*time.Second)
 	reading := func(second int, percent float64, reset time.Time) Observation {
 		return Observation{Provider: Codex, Account: "a", Key: "codex:10080", WindowMinutes: 10080, UsedPercent: percent,
 			ResetsAt: reset, ObservedAt: at.Add(time.Duration(second) * time.Second)}
@@ -65,6 +66,13 @@ func TestReadingsTellTheSameInAnyOrder(t *testing.T) {
 		"beside a higher one":      {reading(1, 95, reset), reading(1, 90, reset), reading(2, 96, reset)},
 		"with the last second":     {reading(1, 94, reset), reading(3, 94, reset), reading(3, 90, reset)},
 		"nothing used in a window": {reading(1, 5, reset), reading(1, 0, reset.Add(24*time.Hour)), reading(1, 6, reset)},
+		"after the reset":          {reading(T-300, 40, reset), reading(T+200, 50, reset), reading(T-100, 45, reset)},
+		"only after the reset":     {reading(T+200, 50, reset), reading(T+20, 40, reset), reading(T+900, 45, reset)},
+		"alike after the reset":    {reading(T-300, 50, reset), reading(T+200, 50, reset), reading(T, 50, reset)},
+		"late beside the next":     {reading(T+200, 80, reset), reading(T+100, 10, next), reading(T-50, 70, reset)},
+		"at once beside the next":  {reading(T+60, 80, reset), reading(T+50, 10, next), reading(T+300, 12, next)},
+		"two late, and the next":   {reading(T+60, 80, reset), reading(T+400, 81, reset), reading(T+50, 10, next)},
+		"both over":                {reading(T+60, 80, reset), reading(2*T+60, 10, next), reading(2*T+400, 79, reset)},
 	} {
 		want := ""
 		for _, order := range [][]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}} {
@@ -90,6 +98,24 @@ func TestReadingsTellTheSameInAnyOrder(t *testing.T) {
 	}
 	if got := readingTimes(t, st); got != "00:00:01=94 00:00:02=100 00:00:03=94 " {
 		t.Errorf("readings = %s", got)
+	}
+	// What is read after the reset tells how far the window got by then, and
+	// the window that runs since stays the latest.
+	st = openTestStore(t)
+	for _, o := range []Observation{reading(T+200, 50, reset), reading(T+100, 10, next), reading(T-300, 40, reset), reading(T+300, 49, reset)} {
+		if err := st.Observe(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	windows, err := st.Windows(ctx, Codex)
+	if err != nil || len(windows) != 2 {
+		t.Fatalf("windows = %+v, %v", windows, err)
+	}
+	if w := windows[1]; !w.FirstSeen.Equal(reset.Add(-300*time.Second)) || !w.LastSeen.Equal(reset) || !w.GrewAt.Equal(reset) || w.MaxPercent != 50 || w.LastPercent != 50 {
+		t.Errorf("window = %+v; want it at 50 by its reset", w)
+	}
+	if latest, err := st.Latest(ctx, Codex, reset.Add(400*time.Second)); err != nil || len(latest) != 1 || latest[0].LastPercent != 10 {
+		t.Errorf("latest = %+v, %v; want the window running now", latest, err)
 	}
 }
 
@@ -206,6 +232,23 @@ func TestCorrectedWindowForgetsOnlyTheMistakenReading(t *testing.T) {
 	}
 }
 
+// A window that otherwise only a mistaken reading tells of takes what was read
+// after its reset, as of that reset.
+func TestCorrectedWindowTakesAReadingAfterItsReset(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	execAll(t, st, `INSERT INTO windows(provider,account,limit_key,window_minutes,resets_at,first_seen,last_seen,max_percent,last_percent)
+			VALUES('codex','a','w',300,1000000,990000,990000,70,70)`,
+		`INSERT INTO readings(provider,account,limit_key,used_percent,resets_at,observed_at) VALUES('codex','a','w',70,1000000,990000)`)
+	real := Observation{Provider: Codex, Account: "a", Key: "w", UsedPercent: 40, ResetsAt: time.Unix(1000000, 0), ObservedAt: time.Unix(1000300, 0)}
+	if err := st.correctLimit(ctx, Codex, "a", "w", []reading{{"w", 70, 1000000, 990000}}, []Observation{real}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := everything(t, st), "a w 40.0 1000000 1000000\n--\na w 1000000 1000000 1000000 40.0 40.0 0\n--\n--\n--\n"; got != want {
+		t.Errorf("corrected to\n%swant\n%s", got, want)
+	}
+}
+
 // Two accounts can have read the same limit alike in one second.
 func TestMistakenLatestReadingsGoFromEveryAccount(t *testing.T) {
 	st := openTestStore(t)
@@ -287,7 +330,7 @@ func TestCodexMinutesOfEarlierVersionsAreNotKeptByUnusedReadings(t *testing.T) {
 		t.Fatal(err)
 	}
 	times := map[int64]string{minute + 20: "a", minute + 80: "a", minute + 140: "a", minute + 180: "a"}
-	if err := st.dropUsageAccounts(ctx, "h", times, map[int64]bool{minute + 60: true}, map[int64]bool{minute + 185: true}); err != nil {
+	if err := st.dropUsageAccounts(ctx, homeTimes{"h", times, map[int64]bool{minute + 60: true}, map[int64]bool{minute + 185: true}}); err != nil {
 		t.Fatal(err)
 	}
 	want := fmt.Sprintf("--\n--\n--\n%d old\n%d a\n", minute+60, minute+180) + "--\n"

@@ -70,7 +70,11 @@ func OpenReadOnly(path string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{db: db}
-	raw, err := sqlitedb.Meta(context.Background(), db, "machine")
+	err = checkSchemaVersion(context.Background(), db)
+	var raw string
+	if err == nil {
+		raw, err = sqlitedb.Meta(context.Background(), db, "machine")
+	}
 	if err != nil {
 		_ = db.Close()
 		return nil, err

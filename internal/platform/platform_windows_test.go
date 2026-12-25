@@ -19,6 +19,7 @@ const (
 	windowsHelperEnvironment   = "TOKEN_USAGE_WINDOWS_PROCESS_HELPER"
 	windowsLauncherEnvironment = "TOKEN_USAGE_WINDOWS_LAUNCHER_HELPER"
 	windowsStopEnvironment     = "TOKEN_USAGE_WINDOWS_STOP_HELPER"
+	windowsConsoleEnvironment  = "TOKEN_USAGE_WINDOWS_CONSOLE_HELPER"
 )
 
 // TestMain lets a copy of this program stand in for the service a launcher
@@ -27,6 +28,13 @@ func TestMain(m *testing.M) {
 	if os.Getenv(windowsLauncherEnvironment) == "1" {
 		started := filepath.Join(os.Getenv("TOKEN_USAGE_HOME"), "started")
 		if err := os.WriteFile(started, []byte(strings.Join(os.Args[1:], " ")+" "+os.Getenv("LIMITS_TRACKER_DATA")), 0o600); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if report := os.Getenv(windowsConsoleEnvironment); report != "" {
+		window, _, _ := windows.NewLazySystemDLL("kernel32.dll").NewProc("GetConsoleWindow").Call()
+		if err := os.WriteFile(report, fmt.Appendf(nil, "console %t, window %t", OwnsConsole(), window != 0), 0o600); err != nil {
 			os.Exit(1)
 		}
 		return
@@ -195,7 +203,89 @@ func TestUnsavedSettingsAreTheShellsOwn(t *testing.T) {
 	}
 }
 
+// Windows opens a window for a console program that has no console to share,
+// so a service in the background has one, without a window, for what it starts.
+func TestDetachedProgramsHaveAConsoleWithoutAWindow(t *testing.T) {
+	dir := t.TempDir()
+	target, report := filepath.Join(dir, "token-usage.exe"), filepath.Join(dir, "report")
+	copyTestProgram(t, target)
+	t.Setenv(windowsConsoleEnvironment, report)
+	if err := StartDetached(target); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	waitFor(t, "the program did not report its console", func() bool {
+		data, _ := os.ReadFile(report)
+		got = string(data)
+		return got != ""
+	})
+	if got != "console true, window false" {
+		t.Fatal(got)
+	}
+}
+
+// A folder is private when nothing gives anyone else access to it.
+func TestPrivateLooksAtEveryKindOfEntry(t *testing.T) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	own := "(A;OICI;FA;;;" + user.User.Sid.String() + ")"
+	const object = "bf967aba-0de6-11d0-a285-00aa003049e2"
+	for access, want := range map[string]bool{
+		"D:P" + own:                                             true,
+		"D:P(D;OICI;FW;;;AN)" + own:                             true,
+		"D:P(OD;OICI;FW;" + object + ";;AN)" + own:              true,
+		"D:P(XD;OICI;FW;;;AN;(Member_of {SID(WD)}))" + own:      true,
+		"D:P" + own + "(A;OICI;FA;;;WD)":                        false,
+		"D:P" + own + "(OA;OICI;FA;" + object + ";;WD)":         false,
+		"D:P" + own + "(XA;OICI;FA;;;WD;(Member_of {SID(WD)}))": false,
+		"D:NO_ACCESS_CONTROL":                                   false,
+	} {
+		descriptor, err := windows.SecurityDescriptorFromString(access)
+		if err != nil {
+			t.Fatalf("%s: %v", access, err)
+		}
+		list, _, err := descriptor.DACL()
+		if err != nil {
+			t.Fatalf("%s: %v", access, err)
+		}
+		dir := t.TempDir()
+		if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
+			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, list, nil); err != nil {
+			t.Fatalf("%s: %v", access, err)
+		}
+		if got, err := Private(dir); got != want || err != nil {
+			t.Errorf("%s: private = %v, %v; want %v", access, got, err, want)
+		}
+	}
+}
+
+// A service that ends on its own just before it is stopped is stopped.
+func TestTerminatingAnEndedProcessIsNoError(t *testing.T) {
+	_, command := startWindowsProcessHelper(t)
+	pid := uint32(command.Process.Pid)
+	held, err := windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, when := range []string{"running", "ended, still known", "gone"} {
+		if when == "gone" {
+			waitForWindowsProcessExit(t, command)
+			windows.CloseHandle(held)
+		}
+		if err := terminateWindowsProcess(pid); err != nil {
+			t.Fatalf("%s: %v", when, err)
+		}
+	}
+}
+
+// The program can still be running and its folders in use at first, and
+// nothing is left of the removal itself.
 func TestRemoveInstalledExecutableAtAnyPath(t *testing.T) {
+	temp := t.TempDir()
+	t.Setenv("TMP", temp)
+	t.Setenv("TEMP", temp)
 	dir := foreignDir(t)
 	target := filepath.Join(dir, "token-usage", "token-usage.exe")
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
@@ -212,13 +302,36 @@ func TestRemoveInstalledExecutableAtAnyPath(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	var held []*os.File
+	for _, path := range []string{target, filepath.Join(stateDir, ".token-usage-state")} {
+		file, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		held = append(held, file)
+	}
+	t.Chdir(temp)
+	if err := os.Chdir(filepath.Dir(target)); err != nil {
+		t.Fatal(err)
+	}
 	if err := RemoveInstalledExecutable(target, stateDir, true); err != nil {
 		t.Fatal(err)
+	}
+	if err := os.Chdir(temp); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	for _, file := range held {
+		file.Close()
 	}
 	waitFor(t, "the installed program or its folder is still there", func() bool {
 		left, err := os.ReadDir(dir)
 		return err == nil && len(left) == 0
 	})
+	if left, err := os.ReadDir(temp); err != nil || len(left) != 0 {
+		t.Fatalf("left in the temporary folder: %v, %v", left, err)
+	}
 }
 
 func copyTestProgram(t *testing.T, target string) {

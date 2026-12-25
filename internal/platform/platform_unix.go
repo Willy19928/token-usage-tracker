@@ -48,7 +48,7 @@ func RemoveInstalledExecutable(executable, stateDir string, purge bool) error {
 
 // waitExit waits until running reports that the service process is gone.
 func waitExit(running func() (bool, error)) error {
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(StopTime + 8*time.Second)
 	for time.Now().Before(deadline) {
 		if live, err := running(); err != nil || !live {
 			return err

@@ -215,16 +215,30 @@ var repairs = []struct {
 			OR EXISTS (SELECT 1 FROM windows AS s WHERE s.provider=r.provider AND s.account=r.account AND NOT ` + modelKey("s.limit_key") + `
 			AND r.observed_at BETWEEN s.first_seen AND ` + summaryEnd + `));
 		DELETE FROM windows WHERE id IN (SELECT id FROM ` + summaryStandIns + `)`, []any{Antigravity, toleranceSeconds}, nil},
-	// Until 1.2.2 a window still reported after its reset was read past it.
-	{"windows_read_until_their_reset", `UPDATE OR IGNORE readings SET observed_at=resets_at WHERE observed_at>resets_at+?1;
-		DELETE FROM readings WHERE observed_at>resets_at+?1;
-		UPDATE windows SET first_seen=MIN(first_seen,resets_at),last_seen=MIN(last_seen,resets_at) WHERE last_seen>resets_at+?1`,
+	// Until 1.2.3 a window still reported after its reset was read past it, by
+	// some versions for two minutes only, and 1.2.2 kept no reading of what it
+	// got to by then.
+	{"readings_end_at_their_reset", `INSERT INTO readings(` + readingColumns + `)
+			SELECT provider,account,limit_key,plan,label,window_minutes,used_percent,resets_at,resets_at FROM readings WHERE observed_at>resets_at` + joins["readings"] + `;
+		DELETE FROM readings WHERE observed_at>resets_at;
+		INSERT INTO readings(` + readingColumns + `)
+			SELECT provider,account,limit_key,plan,label,window_minutes,max_percent,resets_at,resets_at FROM windows AS w
+			WHERE ended_at=0 AND max_percent>(SELECT MAX(r.used_percent) FROM ` + windowReadings + `)` + joins["readings"] + `;
+		UPDATE windows AS w SET first_seen=MIN(first_seen,resets_at), last_seen=COALESCE((SELECT MAX(r.observed_at) FROM ` + windowReadings + `
+				AND r.observed_at>=w.resets_at),MIN(last_seen,resets_at)),
+			last_percent=COALESCE((SELECT r.used_percent FROM ` + windowReadings + ` AND r.observed_at>=w.resets_at ORDER BY r.observed_at DESC LIMIT 1),last_percent)
+			WHERE ended_at=0 AND (last_seen>resets_at OR EXISTS (SELECT 1 FROM ` + windowReadings + ` AND r.observed_at>w.last_seen))`,
 		[]any{toleranceSeconds}, nil},
 	// Until 1.2.2 only Claude's windows ended at an early reset that kept the
 	// reset time, and one of Antigravity's ran on through it.
 	{"windows_reset_early", `UPDATE windows SET reset_early=1 WHERE provider=? AND ended_at>0`, []any{Claude}, nil},
 	{"antigravity_early_resets_split", "", nil, splitAtEarlyResets},
 }
+
+// windowReadings are the readings of the window w, as a table to select from
+// with its condition; ?1 is toleranceSeconds.
+const windowReadings = `readings AS r WHERE r.provider=w.provider AND r.account=w.account AND r.limit_key=w.limit_key
+	AND r.resets_at BETWEEN w.resets_at-?1 AND w.resets_at+?1`
 
 // splitAtEarlyResets ends the Antigravity windows whose readings fell far with
 // the same reset time there, and gives what was read since a window of its own.
@@ -248,7 +262,7 @@ func splitAtEarlyResets(ctx context.Context, tx *sql.Tx) error {
 		}
 		id, peak := w.id, 0.0
 		for i, o := range readings {
-			if i > 0 && readings[i-1].Plan == o.Plan && fellFar(readings[i-1].UsedPercent, o.UsedPercent) {
+			if i > 0 && o.ObservedAt.Before(o.ResetsAt) && readings[i-1].Plan == o.Plan && fellFar(readings[i-1].UsedPercent, o.UsedPercent) {
 				before := readings[i-1]
 				at := before.ObservedAt.Unix()
 				added, err := tx.ExecContext(ctx, `INSERT INTO windows(provider,account,plan,limit_key,label,window_minutes,resets_at,first_seen,
@@ -257,8 +271,8 @@ func splitAtEarlyResets(ctx context.Context, tx *sql.Tx) error {
 				if err != nil {
 					return err
 				}
-				if _, err := tx.ExecContext(ctx, `UPDATE windows SET last_seen=?,last_percent=?,max_percent=?,ended_at=?,reset_early=1 WHERE id=?`,
-					at, before.UsedPercent, peak, at, id); err != nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE windows SET plan=?,label=?,last_seen=?,last_percent=?,max_percent=?,ended_at=?,reset_early=1 WHERE id=?`,
+					before.Plan, before.Label, at, before.UsedPercent, peak, at, id); err != nil {
 					return err
 				}
 				if id, err = added.LastInsertId(); err != nil {

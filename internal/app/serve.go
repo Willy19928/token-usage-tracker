@@ -30,7 +30,7 @@ func (c CLI) serve(args []string, daemon bool) (err error) {
 	}
 	if daemon {
 		platform.HideConsole()
-		// The service has no console, so its log is the only place where a
+		// The service has no window, so its log is the only place where a
 		// failure to start (for example a port it cannot use) can be read.
 		if file, logErr := openLog(); logErr == nil {
 			defer file.Close()
@@ -94,7 +94,7 @@ func (c CLI) serve(args []string, daemon bool) (err error) {
 	go updates.Run(ctx)
 	// These write to the databases, and a login that Claude renewed is saved
 	// before the program ends.
-	ended := runUntil(ctx, stopWait, state.server.Limits.Run, state.keepLedgersScanned, state.keepCodexScanned)
+	ended := runUntil(ctx, platform.StopTime, state.server.Limits.Run, state.keepLedgersScanned, state.keepCodexScanned)
 	if !daemon {
 		fmt.Fprint(c.Stdout, c.tr("serve.running", url))
 	}
@@ -103,10 +103,6 @@ func (c CLI) serve(args []string, daemon bool) (err error) {
 	<-ended
 	return err
 }
-
-// stopWait is how long the program goes on with what it is at once told to
-// stop: a request to Claude can take 20 seconds.
-const stopWait = 22 * time.Second
 
 // runUntil runs tasks until ctx ends. The channel it returns closes when they
 // have all ended after that, or wait has passed.

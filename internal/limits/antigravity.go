@@ -40,7 +40,7 @@ const (
 var antigravityWindows = map[string]int{"5h": 300, "weekly": 10080}
 
 // Effort and variant suffixes of one model share its quota.
-var antigravityVariant = regexp.MustCompile(`-(xhigh|high|medium|low|extra-low|tiered|thinking)$`)
+var antigravityVariant = regexp.MustCompile(`(-(xhigh|high|medium|low|extra-low|tiered|thinking))+$`)
 var antigravityLabelVariant = regexp.MustCompile(`\s*\([^)]*\)$`)
 
 // AntigravityCollector asks a running Antigravity for its quotas through the

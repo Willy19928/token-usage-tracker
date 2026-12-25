@@ -3,6 +3,7 @@
 package platform
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
@@ -20,11 +21,16 @@ import (
 	"tokenusage/internal/fspath"
 )
 
-const (
-	detachedProcess       = 0x00000008
-	createNewProcessGroup = 0x00000200
-	showWindowHide        = 0
-)
+const showWindowHide = 0
+
+// unseenCommand is a console program that runs with a console of its own that
+// has no window, and so does what it starts in turn. Windows opens a window
+// for one started without a console to share, as in the background.
+func unseenCommand(name string, args ...string) *exec.Cmd {
+	command := exec.Command(name, args...)
+	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	return command
+}
 
 // launcherPath is the script that starts the service at login.
 func launcherPath(stateDir string) string { return filepath.Join(stateDir, "token-usage-start.vbs") }
@@ -40,7 +46,7 @@ func InstallService(executable, stateDir string) (ServiceResult, error) {
 	command := `"` + system32("wscript.exe") + `" //B //Nologo "` + launcher + `"`
 	args := []string{"add", `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
 		"/v", "TokenUsage", "/t", "REG_SZ", "/d", command, "/f"}
-	output, err := exec.Command(system32("reg.exe"), args...).CombinedOutput()
+	output, err := unseenCommand(system32("reg.exe"), args...).CombinedOutput()
 	if err != nil {
 		return ServiceResult{}, fmt.Errorf("註冊目前使用者登入啟動項目: %w: %s", err, strings.TrimSpace(string(output)))
 	}
@@ -108,24 +114,28 @@ func LockDown(path string) error {
 		return fmt.Errorf("無效目前使用者 SID")
 	}
 	acl := "*" + sid + ":(OI)(CI)F"
-	result, err := exec.Command(system32("icacls.exe"), path, "/inheritance:r", "/grant:r", acl).CombinedOutput()
+	result, err := unseenCommand(system32("icacls.exe"), path, "/inheritance:r", "/grant:r", acl).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("icacls: %w: %s", err, strings.TrimSpace(string(result)))
 	}
 	return nil
 }
 
-// Private reports whether only the current user has access to a folder.
+// Private reports whether only the current user has access to a folder. One
+// without an access list, as on a drive that keeps none, is open to everyone.
 func Private(path string) (bool, error) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return false, err
 	}
 	descriptor, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-	if err != nil {
+	if err != nil || descriptor == nil {
 		return false, err
 	}
 	list, _, err := descriptor.DACL()
+	if errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {
+		return false, nil
+	}
 	if err != nil || list == nil {
 		return false, err
 	}
@@ -134,12 +144,25 @@ func Private(path string) (bool, error) {
 		if err := windows.GetAce(list, i, &entry); err != nil {
 			return false, err
 		}
-		if entry.Header.AceType == windows.ACCESS_ALLOWED_ACE_TYPE && !(*windows.SID)(unsafe.Pointer(&entry.SidStart)).Equals(user.User.Sid) {
+		switch entry.Header.AceType {
+		case windows.ACCESS_DENIED_ACE_TYPE, accessDeniedObject, accessDeniedCallback, accessDeniedCallbackObject:
+		case windows.ACCESS_ALLOWED_ACE_TYPE:
+			if !(*windows.SID)(unsafe.Pointer(&entry.SidStart)).Equals(user.User.Sid) {
+				return false, nil
+			}
+		default:
 			return false, nil
 		}
 	}
 	return true, nil
 }
+
+// The other kinds of entry that only deny access.
+const (
+	accessDeniedObject         = 0x6
+	accessDeniedCallback       = 0xA
+	accessDeniedCallbackObject = 0xC
+)
 
 func SetPrivateUmask() {}
 
@@ -147,7 +170,7 @@ func UninstallService(executable, stateDir string) error {
 	if err := stopWindowsExecutable(executable); err != nil {
 		return err
 	}
-	_, _ = exec.Command(system32("reg.exe"), "delete",
+	_, _ = unseenCommand(system32("reg.exe"), "delete",
 		`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, "/v", "TokenUsage", "/f").CombinedOutput()
 	if err := removeUninstallEntry(); err != nil {
 		return err
@@ -159,10 +182,6 @@ func UninstallService(executable, stateDir string) error {
 	}
 	return nil
 }
-
-// stopWait is how long a service asked to stop is waited for. It ends on its
-// own in less.
-const stopWait = 25 * time.Second
 
 func stopEventName(pid uint32) (*uint16, error) {
 	return windows.UTF16PtrFromString(fmt.Sprintf(`Local\token-usage-stop-%d`, pid))
@@ -206,7 +225,7 @@ func endWindowsProcess(pid uint32) bool {
 	if err := windows.SetEvent(event); err != nil {
 		return false
 	}
-	result, err := windows.WaitForSingleObject(process, uint32(stopWait.Milliseconds()))
+	result, err := windows.WaitForSingleObject(process, uint32((StopTime + 3*time.Second).Milliseconds()))
 	return err == nil && result == windows.WAIT_OBJECT_0
 }
 
@@ -287,19 +306,21 @@ func ProcessRunsExecutable(pid int, executables ...string) bool {
 
 func terminateWindowsProcess(pid uint32) error {
 	handle, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid)
+	if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+		return nil // It has ended meanwhile.
+	}
 	if err != nil {
 		return err
 	}
 	defer windows.CloseHandle(handle)
-	if err := windows.TerminateProcess(handle, 0); err != nil {
-		return err
-	}
+	// One that is ending on its own refuses to be ended.
+	refused := windows.TerminateProcess(handle, 0)
 	result, err := windows.WaitForSingleObject(handle, 5000)
 	if err != nil {
 		return err
 	}
 	if result != windows.WAIT_OBJECT_0 {
-		return fmt.Errorf("等待處理程序退出逾時 (wait=%d)", result)
+		return cmp.Or(refused, fmt.Errorf("等待處理程序退出逾時 (wait=%d)", result))
 	}
 	return nil
 }
@@ -311,14 +332,10 @@ func stopError(pid uint32, err error) error {
 	return fmt.Errorf("停止背景服務 PID %d: %w", pid, err)
 }
 
+// StartDetached runs executable apart from this process and its console.
 func StartDetached(executable string, args ...string) error {
 	return fspath.WhileHeld(func() error {
-		command := exec.Command(executable, args...)
-		command.SysProcAttr = &syscall.SysProcAttr{
-			HideWindow:    true,
-			CreationFlags: detachedProcess | createNewProcessGroup,
-		}
-		return command.Start()
+		return unseenCommand(executable, args...).Start()
 	})
 }
 
@@ -341,9 +358,9 @@ func OpenURL(rawURL string) error {
 
 func RemoveInstalledExecutable(executable, stateDir string, purge bool) error {
 	// A running Windows executable cannot delete itself. A narrowly scoped
-	// helper script waits for this process to exit, removes only the resolved
-	// install file, optionally removes the token-usage service folder, then
-	// deletes itself.
+	// command outlives this process, removes only the resolved install file and
+	// optionally the token-usage service folder, and tries again while they are
+	// in use.
 	exeAbs, err := filepath.Abs(executable)
 	if err != nil {
 		return err
@@ -355,34 +372,24 @@ func RemoveInstalledExecutable(executable, stateDir string, purge bool) error {
 	if err := checkRemoval(exeAbs, stateAbs, purge); err != nil {
 		return err
 	}
-	// The paths reach the script as variables: cmd reads the script itself in
-	// the system code page, which cannot spell every path.
-	lines := []string{
-		"@echo off",
-		"ping 127.0.0.1 -n 3 > nul",
-		`del /f /q "%TOKEN_USAGE_PROGRAM%"`,
+	// The paths reach the command as variables, which can spell any of them.
+	remove := func(tries int, delete, variable string) string {
+		return fmt.Sprintf(`(for /l %%i in (1,1,%d) do if exist "%%%[3]s%%" (%[2]s "%%%[3]s%%" 2>nul & if exist "%%%[3]s%%" ping 127.0.0.1 -n 2 >nul))`,
+			tries, delete, variable)
+	}
+	steps := []string{remove(30, "del /f /q", "TOKEN_USAGE_PROGRAM")}
+	if purge {
+		steps = append(steps, remove(30, "rmdir /s /q", "TOKEN_USAGE_STATE"))
 	}
 	if strings.EqualFold(filepath.Base(filepath.Dir(exeAbs)), "token-usage") {
-		lines = append(lines, `rmdir "%TOKEN_USAGE_PROGRAM_DIR%" 2>nul`)
+		// It stays when it holds something else.
+		steps = append(steps, remove(5, "rmdir", "TOKEN_USAGE_PROGRAM_DIR"))
 	}
-	if purge {
-		lines = append(lines, `rmdir /s /q "%TOKEN_USAGE_STATE%"`)
-	}
-	lines = append(lines, `del /f /q "%~f0"`)
-	helper := filepath.Join(os.TempDir(), fmt.Sprintf("token-usage-uninstall-%d.cmd", time.Now().UnixNano()))
-	if err := os.WriteFile(helper, []byte(strings.Join(lines, "\r\n")+"\r\n"), 0o600); err != nil {
-		return err
-	}
-	// cmd gives up on a script it cannot read at once.
-	script, err := fspath.OpenHeld(helper)
-	if err != nil {
-		return err
-	}
-	script.Close()
-	command := exec.Command(system32("cmd.exe"), "/c", helper)
+	command := unseenCommand(system32("cmd.exe"))
+	command.SysProcAttr.CmdLine = `cmd.exe /d /q /v:off /s /c "` + strings.Join(steps, " & ") + `"`
+	command.Dir = system32("") // A folder in use as this one cannot be removed.
 	command.Env = append(os.Environ(), "TOKEN_USAGE_PROGRAM="+exeAbs,
 		"TOKEN_USAGE_PROGRAM_DIR="+filepath.Dir(exeAbs), "TOKEN_USAGE_STATE="+stateAbs)
-	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: detachedProcess}
 	return command.Start()
 }
 

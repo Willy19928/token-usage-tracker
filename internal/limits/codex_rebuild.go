@@ -18,7 +18,7 @@ import (
 // codexReadingsRebuilt marks rebuildReadings done, by the version of its rules.
 const (
 	codexReadingsRebuilt = "codex_readings_rebuilt"
-	codexReadingsRules   = "4"
+	codexReadingsRules   = "5"
 	// codexReadingsRetries counts the passes in a row that could not read
 	// some rollout again; after the last one, what it told stays.
 	codexReadingsRetries = "codex_readings_retries"
@@ -39,6 +39,18 @@ type codexRebuild struct {
 	// made, and right the ones a rollout really has.
 	seen         []seenSnapshot
 	wrong, right map[reading]bool
+	// copied are the forks of which only the copied history was read; they are
+	// read from their start.
+	copied []string
+}
+
+// homeTimes is what the rollouts of one home tell of its times: the account
+// that used each, the ones whose account is still to be told, and the ones
+// earlier versions took wrongly.
+type homeTimes struct {
+	home           string
+	account        map[int64]string
+	pending, wrong map[int64]bool
 }
 
 // rebuildReadings runs once for each version of its rules, and after a turn of
@@ -49,29 +61,32 @@ type codexRebuild struct {
 // was interrupted, or never told its end, as read when it started. Until 1.2.0
 // that also stayed once a turn did end, and the token count copied with another
 // thread's compaction was a reading, which until 1.2.2 it still was when a pass
-// ended between the two. Each rollout already read is read again up
-// to where it was, its times are recorded afresh by the current rules, and what
-// only those readings told is removed; what follows is read with the current
-// rules anyway. What rollouts that are gone told stays; one that comes back is
-// read from its start. One that is there and cannot be read, for example while
-// another program holds it, is tried again in the next passes, and what it told
-// stays when it still cannot be read then.
+// ended between the two. Until 1.2.3 what a turn that told no start had used
+// stayed at the rollout's opening once it ended. Each rollout already read is
+// read again up to where it was, its times are recorded afresh by the current
+// rules, and what only those readings told is removed; what follows is read with
+// the current rules anyway. What rollouts that are gone told stays; one that
+// comes back is read from its start. While one that is there cannot be read, for example
+// because another program holds it, nothing is removed, as it may have told the
+// same: all are read again in the next passes, and what it told alone stays when
+// it still cannot be read then.
 func (c *CodexCollector) rebuildReadings(ctx context.Context, homes []string, tracked, now time.Time) error {
 	done, err := sqlitedb.Meta(ctx, c.Store.db, codexReadingsRebuilt)
 	if err != nil || done == codexReadingsRules {
 		return err
 	}
 	r := codexRebuild{wrong: map[reading]bool{}, right: map[reading]bool{}}
+	var told []homeTimes
 	there, unread := map[string]bool{}, false
 	for _, home := range homes {
 		log, err := c.signIns(ctx, home, tracked)
 		if err != nil {
 			return err
 		}
-		times, pending, wrong := map[int64]string{}, map[int64]bool{}, map[int64]bool{}
+		times := homeTimes{home, map[int64]string{}, map[int64]bool{}, map[int64]bool{}}
 		for _, path := range usage.WalkRollouts(home) {
 			there[path] = true
-			err := c.rebuildFile(ctx, home, path, log, now, &r, times, pending, wrong)
+			err := c.rebuildFile(ctx, path, log, now, &r, times)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -81,18 +96,10 @@ func (c *CodexCollector) rebuildReadings(ctx context.Context, homes []string, tr
 				return err
 			}
 		}
-		if err := c.Store.putUsageAccounts(ctx, home, times); err != nil {
+		if err := c.Store.putUsageAccounts(ctx, home, times.account); err != nil {
 			return err
 		}
-		if err := c.Store.dropUsageAccounts(ctx, home, times, pending, wrong); err != nil {
-			return err
-		}
-	}
-	if err := c.correctReadings(ctx, r); err != nil {
-		return err
-	}
-	if err := c.Store.dropCursors(ctx, func(path string) bool { return !there[path] }); err != nil {
-		return err
+		told = append(told, times)
 	}
 	if unread {
 		tried, err := sqlitedb.Meta(ctx, c.Store.db, codexReadingsRetries)
@@ -103,6 +110,17 @@ func (c *CodexCollector) rebuildReadings(ctx context.Context, homes []string, tr
 			return sqlitedb.SetMeta(ctx, c.Store.db, codexReadingsRetries, strconv.Itoa(n+1))
 		}
 	}
+	for _, times := range told {
+		if err := c.Store.dropUsageAccounts(ctx, times); err != nil {
+			return err
+		}
+	}
+	if err := c.correctReadings(ctx, r); err != nil {
+		return err
+	}
+	if err := c.Store.dropCursors(ctx, func(path string) bool { return !there[path] || slices.Contains(r.copied, path) }); err != nil {
+		return err
+	}
 	if err := sqlitedb.SetMeta(ctx, c.Store.db, codexReadingsRetries, ""); err != nil {
 		return err
 	}
@@ -112,20 +130,19 @@ func (c *CodexCollector) rebuildReadings(ctx context.Context, homes []string, tr
 // unreadRollout is the failure to read a rollout that is there.
 type unreadRollout struct{ error }
 
-// rebuildFile adds what one rollout tells to r, and to its home's times: the
-// account that used each, the ones whose account is still to be told, and the
-// ones earlier versions took wrongly.
-func (c *CodexCollector) rebuildFile(ctx context.Context, home, path string, log signInLog, now time.Time, r *codexRebuild,
-	times map[int64]string, pending, wrong map[int64]bool) error {
+func (e unreadRollout) Unwrap() error { return e.error }
+
+// rebuildFile adds what one rollout tells to r, and to its home's times.
+func (c *CodexCollector) rebuildFile(ctx context.Context, path string, log signInLog, now time.Time, r *codexRebuild, times homeTimes) error {
 	cursor, err := c.Store.cursor(ctx, path)
 	if err != nil {
 		return err
 	}
 	if cursor.offset == 0 {
-		if cursor, err = c.movedCursor(ctx, home, path); errors.Is(err, fs.ErrNotExist) {
+		if cursor, err = c.movedCursor(ctx, times.home, path); errors.Is(err, fs.ErrNotExist) {
 			return nil
 		} else if err != nil {
-			return unreadRollout{err}
+			return err
 		}
 		if cursor.offset == 0 {
 			return nil
@@ -153,7 +170,7 @@ func (c *CodexCollector) rebuildFile(ctx context.Context, home, path string, log
 			continue
 		}
 		for _, at := range []time.Time{p.written, p.begun, p.at} {
-			wrong[at.Unix()] = true
+			times.wrong[at.Unix()] = true
 			p.addReadings(at, r.wrong)
 		}
 	}
@@ -165,7 +182,7 @@ func (c *CodexCollector) rebuildFile(ctx context.Context, home, path string, log
 		}
 		for _, at := range []time.Time{p.written, p.begun} {
 			if !at.IsZero() && !at.Equal(p.at) {
-				wrong[at.Unix()] = true
+				times.wrong[at.Unix()] = true
 				p.addReadings(at, r.wrong)
 			}
 		}
@@ -192,13 +209,13 @@ func (c *CodexCollector) rebuildFile(ctx context.Context, home, path string, log
 		}
 	}
 	found, waiting, _ := attribution.usageAccounts(points, now)
-	maps.Copy(times, found)
+	maps.Copy(times.account, found)
 	for _, p := range read.points[waiting:] {
-		pending[p.at.Unix()] = true
+		times.pending[p.at.Unix()] = true
 	}
 	if cursor.offset < start {
-		// Only the copied history was read.
-		return c.Store.putCursor(ctx, path, fileCursor{})
+		r.copied = append(r.copied, path)
+		return nil
 	}
 	cursor.flat, cursor.counter = read.flat, read.counterAt(cursor.offset)
 	return c.Store.putCursor(ctx, path, cursor)

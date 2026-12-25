@@ -4,9 +4,9 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"math"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -242,8 +242,9 @@ func (p *Provider) SetOverrides(ctx context.Context, rows []DatedOverride) error
 			rates = append(rates, *row.CacheWrite1h)
 		}
 		for _, rate := range rates {
-			if rate < 0 || rate > 1e6 || math.IsNaN(rate) || math.IsInf(rate, 0) {
-				return fmt.Errorf("%s 的單價必須是 0 到 1,000,000 之間的數字", row.Model)
+			_, places, _ := strings.Cut(strconv.FormatFloat(rate, 'f', -1, 64), ".")
+			if !(rate >= 0 && rate <= 1e6) || len(places) > 4 {
+				return fmt.Errorf("%s 的單價必須是 0 到 1,000,000 之間、最多四位小數的數字", row.Model)
 			}
 		}
 		if row.MinPromptTokens < 0 {

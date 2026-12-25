@@ -76,8 +76,9 @@ func ReadStateThreads(ctx context.Context, path, codexHome string) ([]model.Sess
 // compressed copy that replaced it, which goes by the name of the original.
 func logicalRollout(path string) string {
 	path = fspath.StripExtended(path)
-	if name, compressed := strings.CutSuffix(path, ".jsonl.zst"); compressed {
-		return name + ".jsonl"
+	const compressed = ".zst"
+	if strings.HasSuffix(strings.ToLower(path), ".jsonl"+compressed) {
+		return path[:len(path)-len(compressed)]
 	}
 	return path
 }

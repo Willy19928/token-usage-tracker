@@ -185,18 +185,26 @@ func (c *CodexCollector) collectFile(ctx context.Context, home, path string, log
 }
 
 // retimed reports whether an earlier pass took part of a rewritten rollout as
-// used when its turn began, which its end, told since, has now moved. from is
-// where the rollout was read from now, and ended are the turns that ended since
-// the earlier pass, or nil when that is not known.
+// used when its turn began, or when the rollout opened if the turn told no later
+// start, which its end, told since, has now moved. from is where the rollout was
+// read from now, and ended are the turns that ended since the earlier pass, or
+// nil when the part read then is not the same any more.
 func (c *CodexCollector) retimed(ctx context.Context, home string, points []usagePoint, cursor, from fileCursor, ended map[string]bool) (bool, error) {
 	if !cursor.flat || from.offset > 0 {
 		return false, nil
 	}
 	for _, p := range points {
-		if p.start >= cursor.offset || p.begun.IsZero() || p.at.Equal(p.begun) || (ended != nil && !ended[p.turn]) {
+		if ended != nil && (p.start >= cursor.offset || !ended[p.turn]) {
 			continue
 		}
-		if found, err := c.Store.usedAt(ctx, home, p.begun); found || err != nil {
+		taken := p.written
+		if p.begun.After(taken) {
+			taken = p.begun
+		}
+		if p.at.Equal(taken) {
+			continue
+		}
+		if found, err := c.Store.usedAt(ctx, home, taken); found || err != nil {
 			return found, err
 		}
 	}
@@ -205,11 +213,12 @@ func (c *CodexCollector) retimed(ctx context.Context, home string, points []usag
 
 // movedCursor gives a rollout found at a new path the cursor of the one that
 // moved there within its home, if there is one. A rollout from another home is
-// read from its start: its times there are that home's.
+// read from its start: its times there are that home's. A failure to read the
+// rollout is an unreadRollout.
 func (c *CodexCollector) movedCursor(ctx context.Context, home, path string) (fileCursor, error) {
 	info, err := usage.StatRollout(path)
 	if err != nil {
-		return fileCursor{}, err
+		return fileCursor{}, unreadRollout{err}
 	}
 	name := filepath.Base(path)
 	paths, err := sqlitedb.Column[string](ctx, c.Store.db, `SELECT path FROM file_cursors
@@ -230,7 +239,7 @@ func (c *CodexCollector) movedCursor(ctx context.Context, home, path string) (fi
 			return fileCursor{}, err
 		}
 		if boundary, err := usage.HashBoundary(path, cursor.offset); err != nil {
-			return fileCursor{}, err
+			return fileCursor{}, unreadRollout{err}
 		} else if boundary != cursor.boundary {
 			continue
 		}

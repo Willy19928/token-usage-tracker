@@ -3,6 +3,8 @@ package limits
 import (
 	"context"
 	"database/sql"
+	"slices"
+	"strings"
 	"time"
 
 	"tokenusage/internal/sqlitedb"
@@ -107,9 +109,28 @@ func (s *Store) hasSummaryLimits(ctx context.Context, account string) (bool, err
 		UNION ALL SELECT 1 FROM latest WHERE provider=?1 AND account=?2 AND NOT `+modelKey("limit_key"), Antigravity, account)
 }
 
-// modelKey is the condition for column to be the key of one model's limit.
+// The key of one Antigravity model's limit ends in its window's length; that
+// of a limit of the quota summary does not.
+var modelKeyEnds = []string{":300", ":10080"}
+
+// OfModel reports whether the window is one model's view of a quota that other
+// models can share.
+func (w Window) OfModel() bool {
+	return w.Provider == Antigravity && slices.ContainsFunc(modelKeyEnds, func(end string) bool { return strings.HasSuffix(w.Key, end) })
+}
+
+// modelKey is the condition for column to be such a key.
 func modelKey(column string) string {
-	return `(` + column + ` LIKE '%:300' OR ` + column + ` LIKE '%:10080')`
+	return `(` + column + ` LIKE '%` + strings.Join(modelKeyEnds, `' OR `+column+` LIKE '%`) + `')`
+}
+
+// runningReset is when the window of the latest reading of a limit resets, or
+// zero when it has by now or there is none.
+func (s *Store) runningReset(ctx context.Context, provider, account, key string, now time.Time) (time.Time, error) {
+	var resets time.Time
+	_, err := sqlitedb.Row(ctx, s.db, []any{sqlitedb.Unix(&resets)}, `SELECT resets_at FROM latest
+		WHERE provider=? AND account=? AND limit_key=? AND resets_at>?`, provider, account, key, now.Unix())
+	return resets, err
 }
 
 // ownsReset reports whether account has used a window of key that resets at

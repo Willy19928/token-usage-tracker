@@ -330,8 +330,75 @@ func TestClaudeLoginAmongSeveralConfigFolders(t *testing.T) {
 	}
 }
 
-// One rollout that cannot be read holds back neither the others nor the
-// corrections an upgrade makes once; what it told before stays.
+// While a rollout cannot be read, nothing it may have told is removed, and once
+// it can be, or is left, what no rollout told is.
+func TestCodexRebuildWaitsForAnUnreadableRollout(t *testing.T) {
+	ctx := context.Background()
+	start := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
+	reset := start.Add(3 * 24 * time.Hour)
+	at := start.Add(time.Minute + 5*time.Second)
+	// A fork's copy of its parent's record has the time of another rollout's
+	// own one.
+	fork := codexLine(at, "session_meta", `{"id":"fork","forked_from_id":"parent"}`) + codexLine(at, "session_meta", `{"id":"parent"}`) +
+		codexLine(at, "event_msg", `{"type":"task_started","turn_id":"a"}`) + rateLine(at, "plus", weekly(20, reset), nil)
+	own := rateLine(at, "plus", weekly(20, reset), nil)
+	for _, readable := range []bool{true, false} {
+		r := newSwitchRig(t, start, false)
+		r.signIn("a", "plus", start)
+		r.write("rollout-b.jsonl", own)
+		r.write("rollout-c.jsonl", rateLine(at.Add(time.Minute), "plus", weekly(30, reset), nil))
+		r.collect(at.Add(10 * time.Minute))
+		r.write("rollout-a.jsonl", fork)
+		for _, path := range []string{"rollout-a.jsonl", "gone.jsonl"} {
+			if err := r.st.putCursor(ctx, filepath.Join(r.dir, path), fileCursor{offset: int64(len(fork)), size: int64(len(fork))}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := sqlitedb.SetMeta(ctx, r.st.db, codexReadingsRebuilt, "1"); err != nil {
+			t.Fatal(err)
+		}
+		plain := filepath.Join(r.dir, "rollout-b.jsonl")
+		if err := os.Rename(plain, plain+".held"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(plain+".zst", []byte("no frame"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for pass := 1; pass < maxReadingsRetries; pass++ {
+			if err := r.collector.Collect(ctx); err == nil {
+				t.Fatal("the unreadable rollout was not reported")
+			}
+			if got := readingTimes(t, r.st); got != "00:01:05=20 00:02:05=30 " || usedBy(t, r.st, at) == "" || !strings.Contains(r.cursors(), "gone.jsonl") {
+				t.Fatalf("pass %d: readings = %s, used by %q, cursors %s", pass, got, usedBy(t, r.st, at), r.cursors())
+			}
+		}
+		if readable {
+			if err := os.Remove(plain + ".zst"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(plain+".held", plain); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := r.collector.Collect(ctx); (err == nil) != readable {
+			t.Fatalf("readable %v: %v", readable, err)
+		}
+		if done, err := sqlitedb.Meta(ctx, r.st.db, codexReadingsRebuilt); err != nil || done != codexReadingsRules {
+			t.Fatalf("readable %v: rebuild done = %q, %v", readable, done, err)
+		}
+		want := "00:02:05=30 "
+		if readable {
+			want = "00:01:05=20 " + want
+		}
+		if got := readingTimes(t, r.st); got != want || (usedBy(t, r.st, at) != "") != readable || strings.Contains(r.cursors(), "gone.jsonl") {
+			t.Fatalf("readable %v: readings = %s, used by %q, cursors %s", readable, got, usedBy(t, r.st, at), r.cursors())
+		}
+	}
+}
+
+// One rollout that cannot be read holds back neither the others nor, for more
+// than a few passes, the corrections an upgrade makes once; what it told before
+// stays.
 func TestCodexUnreadableRolloutHoldsNothingBack(t *testing.T) {
 	ctx := context.Background()
 	start := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
@@ -360,9 +427,6 @@ func TestCodexUnreadableRolloutHoldsNothingBack(t *testing.T) {
 	if err := r.collector.Collect(ctx); err == nil {
 		t.Fatal("the unreadable rollout was not reported")
 	}
-	if got := r.cursors(); strings.Contains(got, "gone.jsonl") || !strings.Contains(got, plain) {
-		t.Fatalf("cursors = %s", got)
-	}
 	if got := readingTimes(t, r.st); got != "00:01:05=20 01:00:05=30 " {
 		t.Fatalf("readings = %s", got)
 	}
@@ -379,5 +443,8 @@ func TestCodexUnreadableRolloutHoldsNothingBack(t *testing.T) {
 	}
 	if got := readingTimes(t, r.st); got != "00:01:05=20 01:00:05=30 " {
 		t.Fatalf("readings after the last try = %s", got)
+	}
+	if got := r.cursors(); strings.Contains(got, "gone.jsonl") || !strings.Contains(got, plain) {
+		t.Fatalf("cursors = %s", got)
 	}
 }

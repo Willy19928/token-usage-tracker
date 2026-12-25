@@ -13,6 +13,7 @@ import (
 
 	"tokenusage/internal/config"
 	"tokenusage/internal/pricing"
+	"tokenusage/internal/store"
 )
 
 // Settings saved at the same time, such as custom rates and the Claude usage
@@ -76,7 +77,7 @@ func TestRuntimeStateCloseReleasesEveryDatabase(t *testing.T) {
 }
 
 // doctor looks at the service folder and leaves it as it is, and summary opens
-// no database but the one it adds up.
+// no database but the one it adds up, and makes none.
 func TestReportsLeaveTheRestAlone(t *testing.T) {
 	dir := t.TempDir()
 	state := filepath.Join(dir, "state")
@@ -98,22 +99,36 @@ func TestReportsLeaveTheRestAlone(t *testing.T) {
 		})
 		return names
 	}
-	run := func(command string) string {
+	run := func(want int, command string) string {
 		t.Helper()
 		var out bytes.Buffer
-		if code := (CLI{Stdout: &out, Stderr: &out}).Run([]string{command, "--json"}); code != 0 {
+		if code := (CLI{Stdout: &out, Stderr: &out}).Run([]string{command, "--json"}); code != want {
 			t.Fatalf("%s: %d %s", command, code, out.String())
 		}
 		return out.String()
 	}
-	if out := run("doctor"); !strings.Contains(out, "尚未建立") || len(files()) != 0 {
+	if out := run(0, "doctor"); !strings.Contains(out, "尚未建立") || strings.Contains(out, `"permissions"`) || fileExists(state) {
 		t.Fatalf("doctor before the service: %s left %v", out, files())
 	}
-	run("summary")
+	if out := run(1, "summary"); !strings.Contains(out, "尚未建立") || fileExists(state) {
+		t.Fatalf("summary before the service: %s left %v", out, files())
+	}
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out := run(0, "doctor"); !strings.Contains(out, `"permissions"`) || len(files()) != 0 {
+		t.Fatalf("doctor before the database: %s left %v", out, files())
+	}
+	ledger, err := store.Open(filepath.Join(state, "codex", "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger.Close()
+	run(0, "summary")
 	if got := files(); len(got) != 1 || got[0] != "usage.sqlite" {
 		t.Fatalf("summary left %v", got)
 	}
-	if out := run("doctor"); !strings.Contains(out, "events=0") || slices.Contains(files(), ".token-usage-state") {
+	if out := run(0, "doctor"); !strings.Contains(out, "events=0") || slices.Contains(files(), ".token-usage-state") {
 		t.Fatalf("doctor: %s left %v", out, files())
 	}
 }

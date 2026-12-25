@@ -48,3 +48,18 @@ func TestReadStateRelationshipsUsesExplicitUnambiguousEdges(t *testing.T) {
 		t.Fatalf("legacy state schema fallback failed: %v", parents)
 	}
 }
+
+// A rollout goes by one path however Codex's state database writes it.
+func TestLogicalRollout(t *testing.T) {
+	for path, want := range map[string]string{
+		`C:\home\rollout-a.jsonl`:            `C:\home\rollout-a.jsonl`,
+		`C:\home\rollout-a.jsonl.zst`:        `C:\home\rollout-a.jsonl`,
+		`\\?\C:\home\Rollout-A.JSONL.ZST`:    `C:\home\Rollout-A.JSONL`,
+		`\\?\UNC\server\rollout-a.jsonl.zst`: `\\server\rollout-a.jsonl`,
+		`/home/me/notes.zst`:                 `/home/me/notes.zst`,
+	} {
+		if got := logicalRollout(path); got != want {
+			t.Errorf("%s = %s, want %s", path, got, want)
+		}
+	}
+}

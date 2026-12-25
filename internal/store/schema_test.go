@@ -66,6 +66,10 @@ func TestDatabaseOfAnotherSchemaIsRefusedUnchanged(t *testing.T) {
 			st.Close()
 			t.Fatalf("schema %d was opened", version)
 		}
+		if st, err := OpenReadOnly(path); err == nil {
+			st.Close()
+			t.Fatalf("schema %d was opened to look at", version)
+		}
 		db, err := sqlitedb.OpenReadOnly(path, 1, time.Second)
 		if err != nil {
 			t.Fatal(err)
@@ -87,6 +91,8 @@ func TestSessionPathsAreRepaired(t *testing.T) {
 	rows := map[string][4]string{
 		"compressed": {`C:\home\rollout-a.jsonl.zst`, `\\?\C:\work`, `C:\home\rollout-a.jsonl`, `C:\work`},
 		"share":      {`C:\home\rollout-b.jsonl`, `\\?\UNC\server\work`, `C:\home\rollout-b.jsonl`, `\\server\work`},
+		"extended":   {`\\?\C:\home\rollout-c.jsonl.zst`, `C:\work`, `C:\home\rollout-c.jsonl`, `C:\work`},
+		"shared":     {`\\?\UNC\server\home\rollout-d.jsonl`, `C:\work`, `\\server\home\rollout-d.jsonl`, `C:\work`},
 	}
 	for i := range 3 {
 		st, err := Open(path)
