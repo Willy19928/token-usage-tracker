@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS antigravity_copies (
 	resets_at INTEGER NOT NULL,
 	used_percent REAL NOT NULL,
 	round INTEGER NOT NULL,
+	height REAL NOT NULL DEFAULT 0,
 	PRIMARY KEY(account, bucket, server)
 );
 CREATE TABLE IF NOT EXISTS accounts (
@@ -158,7 +159,7 @@ func migrateColumns(ctx context.Context, tx *sql.Tx) error {
 	}
 	const number, text = `INTEGER NOT NULL DEFAULT 0`, `TEXT NOT NULL DEFAULT ''`
 	for _, column := range []struct{ table, name, definition string }{
-		{"windows", "reset_early", number}, {"latest", "reported_at", number},
+		{"windows", "reset_early", number}, {"latest", "reported_at", number}, {"antigravity_copies", "height", `REAL NOT NULL DEFAULT 0`},
 		{"file_cursors", "boundary", text}, {"file_cursors", "modified", number}, {"file_cursors", "flat", number},
 		{"file_cursors", "counter_input", number}, {"file_cursors", "counter_output", number}, {"file_cursors", "counter_told", number},
 		{"file_cursors", "copied_input", number}, {"file_cursors", "copied_output", number},
@@ -227,8 +228,9 @@ var repairs = []struct {
 	// reset had got to, and gave one still running a reading at its reset. 1.2.4
 	// took the last reading before an early reset for one of the window since,
 	// which could then be last seen before it was first, and left some of the
-	// readings at a reset to come.
-	{"readings_end_within_their_window", `DELETE FROM readings AS r WHERE observed_at>unixepoch() AND (observed_at=resets_at
+	// readings at a reset to come. 1.2.5 left those more than two minutes past
+	// the reset that an account's copies of one window came to share.
+	{"readings_end_by_their_windows_reset", `DELETE FROM readings AS r WHERE observed_at>unixepoch() AND (observed_at=resets_at
 			OR EXISTS (SELECT 1 FROM windows AS w WHERE ` + ofWindow + ` AND w.resets_at=r.observed_at));
 		UPDATE windows AS w SET (last_seen,last_percent)=(SELECT observed_at,used_percent FROM (
 				SELECT r.observed_at,r.used_percent FROM readings AS r WHERE ` + ofWindow + `

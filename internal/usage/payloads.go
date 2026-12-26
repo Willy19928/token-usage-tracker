@@ -47,7 +47,13 @@ type sessionMetaPayload struct {
 	ThreadSource  string          `json:"thread_source"`
 	ModelProvider string          `json:"model_provider"`
 	ForkedFromID  string          `json:"forked_from_id"`
+	HistoryBase   json.RawMessage `json:"history_base"`
 }
+
+// historyElsewhere reports whether the file goes on from another one, which it
+// names and copies nothing of: a fork, or a conversation taken back to an
+// earlier point.
+func (p sessionMetaPayload) historyElsewhere() bool { return !isNull(p.HistoryBase) }
 
 // thread is the thread the metadata is of.
 func (p sessionMetaPayload) thread() string { return firstNonEmpty(p.ID, p.SessionID) }

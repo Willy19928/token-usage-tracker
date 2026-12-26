@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"tokenusage/internal/fspath"
 )
 
 // signInLog is who was signed in to one home, oldest first.
@@ -219,17 +221,13 @@ func codexAccount(home string) (Account, time.Time, bool) {
 }
 
 func codexIdentity(path string) (Account, bool) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return Account{}, false
-	}
 	var auth struct {
 		Tokens struct {
 			IDToken   string `json:"id_token"`
 			AccountID string `json:"account_id"`
 		} `json:"tokens"`
 	}
-	if json.Unmarshal(data, &auth) != nil {
+	if fspath.ReadJSON(path, &auth) != nil {
 		return Account{}, false
 	}
 	parts := strings.Split(auth.Tokens.IDToken, ".")

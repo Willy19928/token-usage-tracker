@@ -234,3 +234,121 @@ func TestRatesOutsideTheDatesOfCustomOnes(t *testing.T) {
 		}
 	}
 }
+
+// The clouds that serve Claude and Claude Code itself put parts around a
+// model's name. It stays that model, and a cloud bills by the API.
+func TestClaudeNamesOfOtherServices(t *testing.T) {
+	for name, want := range map[string]struct {
+		model string
+		api   bool
+	}{
+		"claude-opus-4-5-20251101":                       {"claude-opus-4-5", false},
+		"claude-opus-5-6[1m]":                            {"claude-opus-5-6", false},
+		"Claude-Haiku-4.5":                               {"claude-haiku-4-5", false},
+		"claude-sonnet-4-0":                              {"claude-sonnet-4", false},
+		"claude-opus-4-20250514":                         {"claude-opus-4", false},
+		"global.anthropic.claude-opus-4-5-20251101-v1:0": {"claude-opus-4-5", true},
+		"us.anthropic.claude-opus-4-6-v1[1m]":            {"claude-opus-4-6", true},
+		"anthropic.claude-opus-4-8":                      {"claude-opus-4-8", true},
+		"claude-opus-4-5@20251101":                       {"claude-opus-4-5", true},
+		"claude-sonnet-4-6@default":                      {"claude-sonnet-4-6", true},
+		"relay/claude-opus-5-5":                          {"relay/claude-opus-5-5", true},
+	} {
+		if got := claudeCanonical(name); got != want.model {
+			t.Errorf("%s is %s, want %s", name, got, want.model)
+		}
+		if got := claudeAPI(ClaudeRecord{Model: claudeCanonical(name), SelectedModel: name, ReportedModel: name}); got != want.api {
+			t.Errorf("%s by the API: %v", name, got)
+		}
+		if _, how := claudeRules.resolve(nil, name); how != mapBuiltIn && how != mapAuto {
+			t.Errorf("%s has no price: %s", name, how)
+		}
+	}
+}
+
+// A relay asked by its own name may answer with the official one, and the
+// other way round.
+func TestClaudeRelayIsToldByEitherName(t *testing.T) {
+	at := func(id, requested, reported string) string {
+		return strings.Replace(claudeModelLine(id, reported), `,"message"`, `,"requestedModel":"`+requested+`","message"`, 1)
+	}
+	p := openClaudeFixture(t, at("1", "relay/claude-opus-5-5", "claude-opus-5-5"), at("2", "claude-opus-5-5", "relay/claude-opus-5-5"),
+		at("3", "claude-opus-5-5", "claude-opus-5-5"))
+	if got := len(p.Select(model.Filter{Billing: "api"}, time.UTC)); got != 2 {
+		t.Fatalf("%d requests by the API", got)
+	}
+	if got := p.Select(model.Filter{Billing: "subscription"}, time.UTC); len(got) != 1 || !strings.HasSuffix(got[0].Timestamp.Format(time.RFC3339), "03Z") {
+		t.Fatalf("subscription %+v", got)
+	}
+}
+
+func TestClaudeModelsWithoutARegionArePriced(t *testing.T) {
+	record := ClaudeRecord{Timestamp: "2025-12-01T00:00:00.000Z", Speed: "standard", Geo: "not_available", CacheDurationKnown: true, Cache1h: 100,
+		Totals: totals{Input: 1000, Cached: 1000, CacheCreation: 200, Output: 100, Total: 2300}}
+	for name, want := range map[string]int64{
+		"claude-opus-4-5": 5_000_000 + 500_000 + 625_000 + 1_000_000 + 2_500_000, "claude-opus-4-1": 15_000_000 + 1_500_000 + 1_875_000 + 3_000_000 + 7_500_000,
+		"claude-opus-4": 28_875_000, "claude-sonnet-4-5": 3_000_000 + 300_000 + 375_000 + 600_000 + 1_500_000, "claude-sonnet-4": 5_775_000,
+	} {
+		record.Model = name
+		if got := priceClaude(record, nil, time.UTC); !got.Priced || got.Nano != want {
+			t.Errorf("%s: %+v, want %d", name, got, want)
+		}
+	}
+	record.Geo = "elsewhere"
+	if got := priceClaude(record, nil, time.UTC); got.ReasonKind != "unknown_geo" {
+		t.Errorf("%+v", got)
+	}
+}
+
+func TestEarlierGeminiModelsArePriced(t *testing.T) {
+	for _, tt := range []struct {
+		name, day string
+		want      int64
+	}{
+		{"gemini-3-flash-preview", "2026-01-01", 500_000 + 50_000 + 300_000},
+		{"Gemini 3 Flash", "2026-01-01", 850_000},
+		{"gemini-3.6-flash", "2026-08-12", 1_500_000 + 150_000 + 750_000},
+		{"gemini-3.6-flash", "2026-08-13", 750_000 + 75_000 + 375_000},
+		{"gemini-3.6-flash", "2027-01-01", 2_400_000},
+		{"gemini-3.1-flash-lite", "2026-06-01", 250_000 + 25_000 + 150_000},
+		{"gemini-2.5-flash-lite", "2026-06-01", 100_000 + 10_000 + 40_000},
+	} {
+		at, _ := time.Parse(time.DateOnly, tt.day)
+		rate, _, none := antigravityRules.rateFor(nil, normalizeAGModel(tt.name), at, time.UTC, 2000)
+		if rate == nil {
+			t.Errorf("%s on %s: %+v", tt.name, tt.day, none)
+		} else if got := rate.price(totals{Input: 1000, Cached: 1000, Output: 100}, 0); got.Nano != tt.want {
+			t.Errorf("%s on %s: %d, want %d", tt.name, tt.day, got.Nano, tt.want)
+		}
+	}
+	for _, name := range []string{"gemini-3.5-flash", "gemini-3.7-flash"} {
+		if _, how := antigravityRules.resolve(nil, name); how != mapNone {
+			t.Errorf("%s: %s", name, how)
+		}
+	}
+}
+
+// A model the user mapped before its rates were built in has its own now, and
+// the other rows can still be saved.
+func TestMappingOfAModelBuiltInSince(t *testing.T) {
+	ctx := context.Background()
+	p := openClaudeFixture(t, claudeModelLine("1", "claude-opus-4-1"), claudeModelLine("2", "other"))
+	saved := []DatedOverride{{Model: "claude-opus-4-1-20250805", AliasOf: "claude-haiku-4-5"}, {Model: "Claude-Sonnet-4.5", Unpriced: true}, {Model: "other", AliasOf: "claude-haiku-4-5"}}
+	if err := putState(ctx, p.ledger.db, "pricing-overrides", saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	opus, other := entryOf(t, p, "claude-opus-4-1"), entryOf(t, p, "other")
+	if !opus.Price.Priced || !other.Price.Priced || opus.Price.Nano != 15*other.Price.Nano {
+		t.Fatalf("opus %+v, other %+v", opus.Price, other.Price)
+	}
+	info, err := p.Pricing(ctx)
+	if err != nil || len(info.Overrides) != 1 || info.Overrides[0].Model != "other" {
+		t.Fatalf("%+v, %v", info.Overrides, err)
+	}
+	if err := p.SetOverrides(ctx, info.Overrides); err != nil {
+		t.Fatal(err)
+	}
+}

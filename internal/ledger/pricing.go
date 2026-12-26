@@ -32,12 +32,16 @@ type DatedOverride struct {
 	CacheWrite1h    *float64 `json:"cache_write_1h,omitempty"`
 }
 
-func (l *ledgerDB) overrides(ctx context.Context) ([]DatedOverride, error) {
+// overrides reads the saved rows. A model that was mapped or kept unpriced
+// before its official rates were built in has these now.
+func (l *ledgerDB) overrides(ctx context.Context, rules modelRules) ([]DatedOverride, error) {
 	rows := []DatedOverride{}
 	if _, err := l.state(ctx, "pricing-overrides", &rows); err != nil {
 		return nil, fmt.Errorf("讀取自訂單價: %w", err)
 	}
-	return rows, nil
+	return slices.DeleteFunc(rows, func(row DatedOverride) bool {
+		return (row.AliasOf != "" || row.Unpriced) && rules.builtIn(rules.canonical(row.Model))
+	}), nil
 }
 
 // RateCard is one built-in rate row in USD per million tokens, as shown in the
@@ -114,7 +118,7 @@ func (m modelRules) catalog(separate1h bool) []RateCard {
 // Pricing reports the built-in rates, saved overrides and currently unpriced
 // usage of this ledger.
 func (p *Provider) Pricing(ctx context.Context) (PricingInfo, error) {
-	overrides, err := p.ledger.overrides(ctx)
+	overrides, err := p.ledger.overrides(ctx, p.rules)
 	if err != nil {
 		return PricingInfo{}, err
 	}

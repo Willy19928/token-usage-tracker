@@ -1,6 +1,7 @@
 package limits
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -32,7 +33,11 @@ type serverSays struct {
 	used   float64
 	drift  time.Duration
 	bucket string
-	close  func()
+	// email is the account signed in, or "" for the usual one.
+	email string
+	// fails is the method it answers with an error, if any.
+	fails string
+	close func()
 }
 
 func (s *serverSays) json() string {
@@ -63,8 +68,15 @@ func (r *antigravityServers) file(name string) string {
 func (r *antigravityServers) start(t *testing.T, name string, says *serverSays) {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.URL.Path == antigravityStatusPath {
-			fmt.Fprint(w, `{"userStatus":{"email":"me@example.test"}}`)
+		switch {
+		case req.Header.Get("X-Codeium-Csrf-Token") != name:
+			http.Error(w, "not this server's token", http.StatusForbidden)
+			return
+		case req.URL.Path == says.fails:
+			http.Error(w, "failed", http.StatusInternalServerError)
+			return
+		case req.URL.Path == antigravityStatusPath:
+			fmt.Fprintf(w, `{"userStatus":{"email":%q}}`, cmp.Or(says.email, "me@example.test"))
 			return
 		}
 		fmt.Fprintf(w, `{"response":{"groups":[{"buckets":[%s]}]}}`, says.json())
@@ -72,10 +84,31 @@ func (r *antigravityServers) start(t *testing.T, name string, says *serverSays) 
 	t.Cleanup(server.Close)
 	says.close = server.Close
 	r.copies[name] = says
-	data, _ := json.Marshal(map[string]any{"httpPort": server.Listener.Addr().(*net.TCPAddr).Port, "csrfToken": name})
+	r.write(t, name, server.Listener.Addr().(*net.TCPAddr).Port, name)
+}
+
+// write leaves the discovery file of a server at port that takes token.
+func (r *antigravityServers) write(t *testing.T, name string, port int, token string) {
+	t.Helper()
+	data, _ := json.Marshal(map[string]any{"httpPort": port, "csrfToken": token})
 	if err := os.WriteFile(r.file(name), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// crash ends a server that leaves its discovery file behind.
+func (r *antigravityServers) crash(name string) {
+	r.copies[name].close()
+	delete(r.copies, name)
+}
+
+// kept counts what is stored of what servers said.
+func (r *antigravityServers) kept(t *testing.T) (n int) {
+	t.Helper()
+	if _, err := sqlitedb.Row(context.Background(), r.collector.Store.db, []any{&n}, `SELECT COUNT(*) FROM antigravity_copies`); err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
 
 func (r *antigravityServers) stop(t *testing.T, name string) {
@@ -132,7 +165,7 @@ func (r *antigravityServers) peaks(t *testing.T) string {
 // order they are asked and with the service started anew in between.
 func TestAntigravityServersAfterAnEarlyReset(t *testing.T) {
 	type says map[string]float64 // what the servers named say from then on
-	const gone = -1
+	const gone, failing = -1, -2 // failing tells no summary until it says something again
 	type step struct {
 		says says
 		want float64
@@ -152,11 +185,37 @@ func TestAntigravityServersAfterAnEarlyReset(t *testing.T) {
 		"passed again":                    {[]step{{says{"a": 30, "b": 60}, 60}, {says{"b": 2}, 2}, {says{"b": 40}, 40}, {says{"a": 45}, 45}, {says{"b": 50}, 50}}, "60 50"},
 		"started after the reset": {[]step{{says{"a": 95, "b": 95}, 95}, {says{"b": 5}, 5}, {says{"b": gone, "c": 5}, 5}, {says{"c": 8}, 8},
 			{says{"c": gone, "d": 9}, 9}}, "95 9"},
-		"the one that knows is gone":         {[]step{{says{"a": 95, "b": 95}, 95}, {says{"b": 5}, 5}, {says{"b": gone}, 5}, {nil, 5}, {says{"a": 6}, 6}}, "95 6"},
-		"the one that read the most is gone": {[]step{{says{"a": 50, "b": 95}, 95}, {says{"b": gone}, 95}, {nil, 95}, {says{"a": 96}, 96}}, "96"},
-		"given back after a start":           {[]step{{says{"a": 95}, 95}, {says{"a": gone, "b": 90}, 90}, {nil, 90}, {says{"b": 89.5}, 89.5}, {nil, 89.5}}, "95"},
-		"gone once it passed the other":      {[]step{{says{"a": 30, "b": 60}, 60}, {says{"b": 2}, 2}, {says{"b": 40}, 40}, {says{"b": gone}, 40}, {nil, 40}, {says{"a": 45}, 45}}, "60 45"},
-		"reset twice":                        {[]step{{says{"a": 95, "b": 95}, 95}, {says{"b": 5}, 5}, {says{"b": 80}, 80}, {says{"b": 3}, 3}, {says{"a": 4}, 4}}, "95 80 4"},
+		"the one that knows is gone":                   {[]step{{says{"a": 95, "b": 95}, 95}, {says{"b": 5}, 5}, {says{"b": gone}, 5}, {nil, 5}, {says{"a": 6}, 6}}, "95 6"},
+		"the one that read the most is gone":           {[]step{{says{"a": 50, "b": 95}, 95}, {says{"b": gone}, 95}, {nil, 95}, {says{"a": 96}, 96}}, "96"},
+		"given back after a start":                     {[]step{{says{"a": 95}, 95}, {says{"a": gone, "b": 90}, 90}, {nil, 90}, {says{"b": 89.5}, 89.5}, {nil, 89.5}}, "95"},
+		"gone once it passed the other":                {[]step{{says{"a": 30, "b": 60}, 60}, {says{"b": 2}, 2}, {says{"b": 40}, 40}, {says{"b": gone}, 40}, {nil, 40}, {says{"a": 45}, 45}}, "60 45"},
+		"reset twice":                                  {[]step{{says{"a": 95, "b": 95}, 95}, {says{"b": 5}, 5}, {says{"b": 80}, 80}, {says{"b": 3}, 3}, {says{"a": 4}, 4}}, "95 80 4"},
+		"one that lags behind grows":                   {[]step{{says{"a": 10, "b": 95}, 95}, {says{"a": 12, "b": 96}, 96}, {says{"b": 98}, 98}}, "98"},
+		"one that lags behind goes up and down":        {[]step{{says{"a": 15, "b": 95}, 95}, {says{"a": 14}, 95}, {says{"a": 15}, 95}, {says{"a": 14.5}, 95}, {says{"a": 16}, 95}}, "95"},
+		"told after more use, the other gone":          {[]step{{says{"a": 95, "b": 95}, 95}, {says{"b": 5}, 5}, {says{"a": 20, "b": gone}, 20}, {says{"a": 40}, 40}, {says{"a": 80}, 80}, {says{"a": 100}, 100}}, "95 100"},
+		"told after more use, the other idle":          {[]step{{says{"a": 95, "b": 95}, 95}, {says{"b": 5}, 5}, {says{"a": 20}, 20}, {says{"a": 40}, 40}, {says{"a": 80}, 80}, {says{"a": 100}, 100}}, "95 100"},
+		"told after most of the new use":               {[]step{{says{"a": 95, "b": 95}, 95}, {says{"b": 5}, 5}, {says{"a": 60}, 5}, {says{"a": 47}, 47}, {says{"a": 100}, 100}}, "95 100"},
+		"used on too close to tell, the other gone":    {[]step{{says{"a": 10, "b": 95}, 95}, {says{"b": 5}, 5}, {says{"a": 8, "b": gone}, 5}, {says{"a": 12}, 5}, {says{"a": 4}, 5}, {says{"a": 60}, 60}}, "95 60"},
+		"an old reading late":                          {[]step{{says{"a": 2, "b": 95}, 95}, {says{"b": 5}, 5}, {nil, 5}, {says{"a": 95}, 5}, {says{"b": 7}, 7}, {says{"a": 7}, 7}}, "95 7"},
+		"grows after some is given back":               {[]step{{says{"a": 95, "b": 95}, 95}, {says{"b": 5}, 5}, {says{"a": 83}, 5}, {says{"a": 84}, 5}, {says{"a": 6, "b": 6}, 6}}, "95 6"},
+		"a late rise, the other gone":                  {[]step{{says{"a": 92, "b": 95}, 95}, {says{"b": 5}, 5}, {says{"a": 95, "b": gone}, 5}, {says{"a": 6}, 6}}, "95 6"},
+		"reset after some is given back":               {[]step{{says{"a": 95, "b": 95}, 95}, {says{"a": 83}, 95}, {says{"a": 17}, 17}, {says{"a": 18}, 18}, {says{"b": 19}, 19}}, "95 19"},
+		"used on too close to tell":                    {[]step{{says{"a": 8, "b": 95}, 95}, {says{"b": 3}, 3}, {nil, 3}, {says{"a": 6}, 3}, {says{"a": 30}, 3}, {says{"b": 31}, 31}, {says{"a": 32}, 32}}, "95 32"},
+		"unused in the window before":                  {[]step{{says{"a": 0, "b": 95}, 95}, {says{"b": 5}, 5}, {nil, 5}, {says{"a": 95}, 5}, {says{"b": 7}, 7}, {says{"a": 7}, 7}}, "95 7"},
+		"rises to where it was left by a change":       {[]step{{says{"a": 95, "b": 95}, 95}, {says{"a": 45}, 95}, {says{"b": 5}, 5}, {nil, 5}, {says{"b": 6}, 6}, {says{"a": 6}, 6}}, "95 6"},
+		"grows after a change":                         {[]step{{says{"a": 95, "b": 95}, 95}, {says{"a": 45}, 95}, {says{"b": 5}, 5}, {says{"a": 46}, 5}, {says{"b": 6}, 6}, {says{"a": 6}, 6}}, "95 6"},
+		"a little given back after a change":           {[]step{{says{"a": 95, "b": 95}, 95}, {says{"a": 45}, 95}, {says{"b": 5}, 5}, {says{"a": 44.5}, 5}, {says{"b": 6}, 6}, {says{"a": 6}, 6}}, "95 6"},
+		"halves again after a change":                  {[]step{{says{"a": 95, "b": 95}, 95}, {says{"a": 45}, 95}, {says{"b": 5}, 5}, {says{"a": 22}, 22}}, "95 22"},
+		"a late rise near the latest":                  {[]step{{says{"a": 89, "b": 95}, 95}, {says{"b": 5}, 5}, {says{"b": 80}, 80}, {says{"a": 95}, 80}, {says{"b": 81}, 81}}, "95 81"},
+		"a little given back near the latest":          {[]step{{says{"a": 89, "b": 95}, 95}, {says{"b": 5}, 5}, {says{"b": 80}, 80}, {says{"a": 88.99}, 80}, {says{"b": 81}, 81}}, "95 81"},
+		"a late jump near the latest":                  {[]step{{says{"a": 29, "b": 95}, 95}, {says{"b": 5}, 5}, {says{"b": 20}, 20}, {says{"a": 95}, 20}, {says{"b": 21}, 21}}, "95 21"},
+		"grows all along":                              {[]step{{says{"a": 12, "b": 95}, 95}, {says{"b": 5}, 5}, {says{"a": 14}, 5}, {says{"a": 95}, 5}, {says{"a": 7, "b": 7}, 7}}, "95 7"},
+		"grows all along, the other unused":            {[]step{{says{"a": 9, "b": 95}, 95}, {says{"b": 0}, 0}, {says{"a": 9.5}, 0}, {says{"a": 95}, 0}, {says{"a": 1, "b": 1}, 1}}, "95 1"},
+		"a little given back of little use":            {[]step{{says{"a": 14, "b": 95}, 95}, {says{"b": 5}, 5}, {says{"a": 13.99}, 5}, {says{"b": 7}, 7}}, "95 7"},
+		"passes one that is gone":                      {[]step{{says{"a": 95, "b": 95}, 95}, {says{"b": 5}, 5}, {says{"a": 6}, 6}, {says{"b": 60}, 60}, {says{"b": gone}, 60}, {says{"a": 61}, 61}, {says{"a": 58}, 58}, {nil, 58}}, "95 61"},
+		"reset twice, first told by the one behind":    {[]step{{says{"a": 95, "b": 95}, 95}, {says{"b": 5}, 5}, {says{"b": 95}, 95}, {says{"a": 5}, 5}, {says{"b": 6}, 6}}, "95 95 6"},
+		"the one that read the most fails once":        {[]step{{says{"a": 50, "b": 95}, 95}, {says{"a": 51, "b": failing}, 95}, {says{"b": 96}, 96}}, "96"},
+		"reset while the one that read the most fails": {[]step{{says{"a": 50, "b": 95}, 95}, {says{"a": 2, "b": failing}, 2}, {says{"a": 3, "b": 95}, 3}, {says{"b": 4}, 4}}, "95 4"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -169,10 +228,12 @@ func TestAntigravityServersAfterAnEarlyReset(t *testing.T) {
 						switch {
 						case used == gone:
 							r.stop(t, server)
+						case used == failing:
+							r.copies[server].fails = antigravitySummaryPath
 						case r.copies[server] == nil:
 							r.start(t, server, &serverSays{used: used})
 						default:
-							r.copies[server].used = used
+							r.copies[server].used, r.copies[server].fails = used, ""
 						}
 					}
 					if restarted {
@@ -225,28 +286,21 @@ func TestAntigravityServersWhoseResetsDrift(t *testing.T) {
 // gone said is not kept, nor is anything of windows long over.
 func TestAntigravityForgetsServersThatAreGone(t *testing.T) {
 	r := newAntigravityServers(t)
-	kept := func() (n int) {
-		t.Helper()
-		if _, err := sqlitedb.Row(context.Background(), r.collector.Store.db, []any{&n}, `SELECT COUNT(*) FROM antigravity_copies`); err != nil {
-			t.Fatal(err)
-		}
-		return n
-	}
 	for i := range 6 {
 		r.start(t, "a", &serverSays{used: float64(10 + i)})
 		r.start(t, "b", &serverSays{used: float64(10 + i)})
 		if got := r.read(t, []string{"a", "b"}); got != float64(10+i) {
 			t.Fatalf("start %d reads %v", i, got)
 		}
-		if n := kept(); n > 3 {
+		if n := r.kept(t); n > 3 {
 			t.Errorf("start %d: %d copies kept, want the two servers' and the latest that is gone", i, n)
 		}
 		r.stopAll(t)
 	}
 	r.now = weeklyReset.Add(48 * time.Hour)
 	r.start(t, "a", &serverSays{used: 1, drift: 7 * 24 * time.Hour})
-	if got := r.read(t, []string{"a"}); got != 1 || kept() != 1 {
-		t.Errorf("the next window reads %v with %d copies kept", got, kept())
+	if got := r.read(t, []string{"a"}); got != 1 || r.kept(t) != 1 {
+		t.Errorf("the next window reads %v with %d copies kept", got, r.kept(t))
 	}
 	r.stopAll(t)
 }
@@ -271,4 +325,117 @@ func TestAntigravityDisabledBucketDoesNotHideAReading(t *testing.T) {
 			r.stopAll(t)
 		}
 	}
+}
+
+// Only a server that runs, for this account, is one: not one whose discovery
+// file is all that is left, one signed in to another account by now, nor one
+// whose port another has taken.
+func TestAntigravityServersThatAreNoLongerThere(t *testing.T) {
+	for name, leave := range map[string]func(t *testing.T, r *antigravityServers){
+		"only its file is left":     func(_ *testing.T, r *antigravityServers) { r.crash("a") },
+		"it has another account":    func(_ *testing.T, r *antigravityServers) { r.copies["a"].email = "other@example.test" },
+		"another one took its port": func(t *testing.T, r *antigravityServers) { r.crash("a") },
+	} {
+		for _, order := range [][]string{{"b", "a"}, {"a", "b"}} {
+			if order[0] == "a" && strings.Contains(name, "account") {
+				continue // The account it has now is the one read.
+			}
+			r := newAntigravityServers(t)
+			r.start(t, "a", &serverSays{used: 95})
+			if got := r.read(t, order); got != 95 {
+				t.Fatalf("%s: reads %v first, want 95", name, got)
+			}
+			leave(t, r)
+			r.start(t, "b", &serverSays{used: 90})
+			if strings.Contains(name, "port") {
+				var hub antigravityHub
+				data, _ := os.ReadFile(r.file("b"))
+				_ = json.Unmarshal(data, &hub)
+				r.write(t, "a", hub.HTTPPort, "a")
+				at := r.now.Add(time.Hour)
+				if order[0] == "b" {
+					at = r.now.Add(-time.Hour)
+				}
+				if err := os.Chtimes(r.file("a"), at, at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, used := range []float64{90, 89.5, 89.5} {
+				r.copies["b"].used = used
+				if got := r.read(t, order); got != used {
+					t.Errorf("%s, asked %v: reads %v, want %v", name, order, got, used)
+				}
+			}
+			if n := r.kept(t); n > 1 {
+				t.Errorf("%s, asked %v: %d copies kept, want 1", name, order, n)
+			}
+			r.stopAll(t)
+		}
+	}
+}
+
+// A server that lags behind in the window before says nothing of the one that
+// another told of, whether that one is due yet, nor makes it forgotten.
+func TestAntigravityServerInTheWindowBefore(t *testing.T) {
+	for _, now := range []time.Time{weeklyReset.Add(-time.Hour), weeklyReset.Add(time.Minute)} {
+		for _, failing := range []bool{false, true} {
+			r := newAntigravityServers(t)
+			r.now = now
+			r.start(t, "a", &serverSays{used: 10, drift: 7 * 24 * time.Hour})
+			r.start(t, "b", &serverSays{used: 95})
+			if got := r.read(t, orders[0]); got != 10 {
+				t.Fatalf("reads %v, want 10", got)
+			}
+			if failing {
+				r.copies["a"].fails = antigravitySummaryPath
+			} else {
+				r.stop(t, "a")
+			}
+			for range 2 {
+				if got := r.read(t, orders[0]); got != 10 {
+					t.Errorf("from %v, failing %v: reads %v, want 10", now, failing, got)
+				}
+			}
+			latest, err := r.collector.Store.Latest(context.Background(), Antigravity, r.now)
+			if err != nil || !latest[0].ResetsAt.Equal(weeklyReset.Add(7*24*time.Hour)) {
+				t.Errorf("from %v, failing %v: latest %+v, %v", now, failing, latest, err)
+			}
+			if resets, err := sqlitedb.Column[int64](context.Background(), r.collector.Store.db, `SELECT DISTINCT resets_at FROM antigravity_copies`); err != nil ||
+				!slices.Equal(resets, []int64{weeklyReset.Add(7 * 24 * time.Hour).Unix()}) {
+				t.Errorf("from %v, failing %v: copies kept of %v, %v", now, failing, resets, err)
+			}
+			r.copies["b"].used, r.copies["b"].drift = 12, 7*24*time.Hour
+			if got := r.read(t, orders[0]); got != 12 {
+				t.Errorf("from %v, failing %v: reads %v, want 12", now, failing, got)
+			}
+			r.stopAll(t)
+		}
+	}
+}
+
+// A limit that is disabled for now, or tells no reset, is still one of the
+// account's, also past its reset.
+func TestAntigravityLimitThatTellsNothingStays(t *testing.T) {
+	for _, nothing := range []string{`"disabled":true`, `"remainingFraction":1`} {
+		limitStays(t, nothing)
+	}
+}
+
+func limitStays(t *testing.T, nothing string) {
+	t.Helper()
+	r := newAntigravityServers(t)
+	const weekly = `{"bucketId":"weekly","window":"weekly","remainingFraction":0,"resetTime":"2026-12-14T00:00:00Z"}`
+	r.start(t, "a", &serverSays{bucket: weekly + `,{"bucketId":"5h","window":"5h","remainingFraction":0.5,"resetTime":"` + r.now.Add(time.Hour).Format(time.RFC3339) + `"}`})
+	for _, after := range []time.Duration{0, time.Minute, 2 * time.Hour} {
+		if r.now = r.now.Add(after); after > 0 {
+			r.copies["a"].bucket = weekly + `,{"bucketId":"5h","window":"5h",` + nothing + `}`
+		}
+		if err := r.collector.Collect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if latest, err := r.collector.Store.Latest(context.Background(), Antigravity, r.now); err != nil || len(latest) != 2 {
+			t.Errorf("%s, %v later: latest %+v, %v", nothing, after, latest, err)
+		}
+	}
+	r.stopAll(t)
 }

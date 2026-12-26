@@ -20,7 +20,7 @@ func TestModeAPIPricesCacheAndExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	for _, tier := range []string{"default", "priority", ""} {
+	for _, tier := range []string{"default", "priority", "ultrafast", ""} {
 		_, err = st.InsertEvent(context.Background(), model.UsageEvent{ID: "e" + tier, SessionID: "s", TurnID: "t" + tier, Timestamp: time.Now(), Model: "gpt-6-astra", Usage: model.TokenUsage{Input: 1000000, Total: 1000000}, ServiceMode: model.ModeFromTier(tier, "jsonl_turn_context"), Provenance: model.ProvenanceSessionJSONL}, "")
 		if err != nil {
 			t.Fatal(err)
@@ -37,14 +37,15 @@ func TestModeAPIPricesCacheAndExport(t *testing.T) {
 		}
 		return w
 	}
-	for _, tt := range []struct{ query, want string }{{"", "45.000000000"}, {"?mode=fast", "25.000000000"}, {"?mode=regular", "20.000000000"}, {"?mode=unknown", "10.000000000"}} {
+	for _, tt := range []struct{ query, want string }{{"", "125.000000000"}, {"?mode=fast", "105.000000000"}, {"?mode=fast_only", "25.000000000"},
+		{"?mode=ultrafast", "80.000000000"}, {"?mode=regular", "20.000000000"}, {"?mode=unknown", "10.000000000"}} {
 		var r pricing.Report
 		json.Unmarshal(get("/api/v1/cost-estimate"+tt.query).Body.Bytes(), &r)
 		if r.Summary.USD != tt.want {
 			t.Fatalf("%s: %+v", tt.query, r)
 		}
 	}
-	for _, tt := range []struct{ query, want string }{{"?mode=fast", "25.000000000"}, {"?mode=regular", "20.000000000"}, {"", "45.000000000"}, {"?mode=fast", "25.000000000"}} {
+	for _, tt := range []struct{ query, want string }{{"?mode=fast", "105.000000000"}, {"?mode=regular", "20.000000000"}, {"", "125.000000000"}, {"?mode=fast", "105.000000000"}} {
 		var r struct {
 			Items []struct {
 				Estimate pricing.Estimate `json:"estimate"`
@@ -58,7 +59,7 @@ func TestModeAPIPricesCacheAndExport(t *testing.T) {
 		}
 	}
 	var events []model.UsageEvent
-	json.Unmarshal(get("/api/v1/export?mode=fast").Body.Bytes(), &events)
+	json.Unmarshal(get("/api/v1/export?mode=fast_only").Body.Bytes(), &events)
 	if len(events) != 1 || events[0].ServiceMode.ServiceMode != "fast" || events[0].ModeAssumed {
 		t.Fatalf("export %+v", events)
 	}

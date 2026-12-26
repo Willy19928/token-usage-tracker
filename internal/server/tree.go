@@ -94,9 +94,7 @@ func buildTaskTree(rows []store.SessionRow, metadata map[string]model.SessionInf
 		n.Children = len(children[n.SessionID])
 		if p := nodes[n.ParentID]; p != nil {
 			p.SubtreeUsage = p.SubtreeUsage.Add(n.SubtreeUsage)
-			p.SubtreeModes.Fast = p.SubtreeModes.Fast.Add(n.SubtreeModes.Fast)
-			p.SubtreeModes.Unknown = p.SubtreeModes.Unknown.Add(n.SubtreeModes.Unknown)
-			p.SubtreeModes.Complete(p.SubtreeUsage)
+			p.SubtreeModes = p.SubtreeModes.Plus(n.SubtreeModes)
 			if n.LastUsage.After(p.LastUsage) {
 				p.LastUsage = n.LastUsage
 			}

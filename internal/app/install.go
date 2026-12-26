@@ -13,7 +13,13 @@ import (
 	"tokenusage/internal/platform"
 )
 
-func (c CLI) install(args []string) error {
+// Replaceable in tests.
+var (
+	installService   = platform.InstallService
+	uninstallService = platform.UninstallService
+)
+
+func (c CLI) install(args []string) (err error) {
 	flags := c.flags("install")
 	skipScan := flags.Bool("skip-scan", false, c.tr("flag.skipScan"))
 	if err := flags.Parse(args); err != nil {
@@ -32,14 +38,6 @@ func (c CLI) install(args []string) error {
 		return err
 	}
 	destination := paths.InstalledEXE
-	if _, statErr := os.Stat(destination); statErr == nil {
-		if err := platform.UninstallService(destination, paths.StateDir); err != nil {
-			return errors.New(c.tr("install.stopCurrent", err))
-		}
-	}
-	if home := strings.TrimSpace(os.Getenv("CODEX_HOME")); home != "" {
-		cfg.ExtraCodexHomes = append(cfg.ExtraCodexHomes, home)
-	}
 	if err := config.EnsurePrivateDir(paths.StateDir); err != nil {
 		return err
 	}
@@ -48,6 +46,25 @@ func (c CLI) install(args []string) error {
 	}
 	if err := config.EnsurePrivateDir(paths.InstallDir); err != nil {
 		return err
+	}
+	if fileExists(destination) {
+		// What is installed runs on when it cannot be replaced.
+		previous := destination + ".previous"
+		if err := copyExecutable(destination, previous); err != nil {
+			return err
+		}
+		defer func() {
+			if err != nil {
+				c.bringBack(paths, previous)
+			}
+			_ = os.Remove(previous)
+		}()
+		if err := uninstallService(destination, paths.StateDir); err != nil {
+			return errors.New(c.tr("install.stopCurrent", err))
+		}
+	}
+	if home := strings.TrimSpace(os.Getenv("CODEX_HOME")); home != "" {
+		cfg.ExtraCodexHomes = append(cfg.ExtraCodexHomes, home)
 	}
 	if err := config.Save(paths, cfg); err != nil {
 		return err
@@ -71,12 +88,12 @@ func (c CLI) install(args []string) error {
 	var service platform.ServiceResult
 	started := false
 	if err := c.startService(paths, cfg.Port, 30*time.Second, "install.health", func() (err error) {
-		service, err = platform.InstallService(destination, paths.StateDir)
+		service, err = installService(destination, paths.StateDir)
 		started = err == nil
 		return err
 	}); err != nil {
 		if started {
-			_ = platform.UninstallService(destination, paths.StateDir)
+			_ = uninstallService(destination, paths.StateDir)
 		}
 		return err
 	}
@@ -92,6 +109,26 @@ func (c CLI) install(args []string) error {
 	fmt.Fprintln(c.Stdout, "Dashboard:", dashboardURL(cfg.Port))
 	fmt.Fprintln(c.Stdout, c.tr("install.done"))
 	return nil
+}
+
+// bringBack puts the program that was installed back from its copy and has it
+// serve again, after the installation of another failed.
+func (c CLI) bringBack(paths config.Paths, previous string) {
+	if pid, err := platform.ReadPID(paths.StateDir); err == nil && platform.ProcessRunsExecutable(pid, paths.InstalledEXE) {
+		return // It could not be stopped.
+	}
+	same, err := sameContent(previous, paths.InstalledEXE)
+	if err != nil || !same {
+		err = copyExecutable(previous, paths.InstalledEXE)
+	}
+	if err == nil {
+		_, err = installService(paths.InstalledEXE, paths.StateDir)
+	}
+	if err != nil {
+		fmt.Fprintln(c.Stderr, c.tr("install.notBroughtBack"), err)
+		return
+	}
+	fmt.Fprintln(c.Stderr, c.tr("install.broughtBack"))
 }
 
 // firstScan makes the databases, and imports the Codex usage so far unless
@@ -135,7 +172,7 @@ func (c CLI) uninstall(args []string) error {
 	if *gui {
 		return c.uninstallWithDialogs(paths, portable)
 	}
-	if err := platform.UninstallService(paths.InstalledEXE, paths.StateDir); err != nil {
+	if err := uninstallService(paths.InstalledEXE, paths.StateDir); err != nil {
 		return err
 	}
 	if portable {
@@ -168,7 +205,7 @@ func (c CLI) uninstallWithDialogs(paths config.Paths, portable bool) error {
 	if !platform.ConfirmDialog(title, confirm) {
 		return nil
 	}
-	err := platform.UninstallService(paths.InstalledEXE, paths.StateDir)
+	err := uninstallService(paths.InstalledEXE, paths.StateDir)
 	if err == nil {
 		platform.NoticeDialog(title, kept, false)
 		if portable {

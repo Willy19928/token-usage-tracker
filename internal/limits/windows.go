@@ -86,17 +86,17 @@ func (s *Store) Observe(ctx context.Context, o Observation) error {
 		return nil
 	}
 	return sqlitedb.Tx(ctx, s.db, func(tx *sql.Tx) error {
-		// The latest reading of every limit is kept, untouched ones included.
-		if err := putLatest(ctx, tx, o); err != nil {
-			return err
-		}
 		w, err := windowOf(ctx, tx, o)
 		if err != nil {
 			return err
 		}
-		if o.ResetsAt.Unix() <= w.started {
+		if min(o.ResetsAt.Unix(), o.ObservedAt.Unix()) <= w.started {
 			// It is of the window before, which has already ended.
-			return nil
+			return reported(ctx, tx, o.Provider, o.Account, o.Key, o.ObservedAt)
+		}
+		// The latest reading of every limit is kept, untouched ones included.
+		if err := putLatest(ctx, tx, o); err != nil {
+			return err
 		}
 		o = o.recordedIn(w)
 		if ended, err := endAtReset(ctx, tx, w, o); err != nil {
@@ -214,10 +214,9 @@ func lowerReset(ctx context.Context, tx *sql.Tx, id int64, o Observation) error 
 }
 
 // endAtTheirReset brings what was read of the windows w that which selects
-// after their reset back to it, the highest of it. No reading is later than the
-// reset it told itself. ?1 is toleranceSeconds.
+// after their reset back to it, the highest of it. ?1 is toleranceSeconds.
 func endAtTheirReset(which string) string {
-	late := `windows AS w JOIN readings AS r ON ` + ofWindow + ` WHERE ` + which + ` AND r.observed_at BETWEEN w.resets_at+1 AND w.resets_at+?1`
+	late := `windows AS w JOIN readings AS r ON ` + ofWindow + ` WHERE ` + which + ` AND r.observed_at>w.resets_at`
 	return `INSERT INTO readings(` + readingColumns + `)
 			SELECT r.provider,r.account,r.limit_key,r.plan,r.label,r.window_minutes,r.used_percent,r.resets_at,w.resets_at FROM ` + late + joins["readings"] + `;
 		DELETE FROM readings WHERE rowid IN (SELECT r.rowid FROM ` + late + `);

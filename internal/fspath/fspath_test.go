@@ -23,3 +23,14 @@ func TestSameIgnoresSpellingDifferences(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectHasOneSpellingOfItsDrive(t *testing.T) {
+	for path, want := range map[string]string{
+		`c:\Work`: `C:\Work`, `C:\Work`: `C:\Work`, `\\?\d:\Work`: `D:\Work`, `c:/work`: `C:/work`,
+		`/home/me`: `/home/me`, `c:`: `c:`, `a:b`: `a:b`, `\\server\share`: `\\server\share`, "": "",
+	} {
+		if got := Project(path); got != want {
+			t.Errorf("Project(%q) = %q, want %q", path, got, want)
+		}
+	}
+}

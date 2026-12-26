@@ -11,7 +11,7 @@ import (
 
 const (
 	anthropicPricingSource = "https://platform.claude.com/docs/en/about-claude/pricing"
-	geminiPricingSource    = "https://ai.google.dev/gemini-api/docs/pricing"
+	geminiPricingSource    = "https://aistudio.google.com/docs/pricing"
 )
 
 // rateRow is one built-in rate in USD per million tokens, effective from
@@ -51,8 +51,13 @@ var claudeRateCards = []rateRow{
 	{Model: "claude-opus-4-8", ValidFrom: claudeLaunchRate, Input: 5, Output: 25, CacheRead: .5, CacheWrite: 6.25, Write1h: 10},
 	{Model: "claude-opus-4-7", ValidFrom: claudeLaunchRate, Input: 5, Output: 25, CacheRead: .5, CacheWrite: 6.25, Write1h: 10},
 	{Model: "claude-opus-4-6", ValidFrom: mustDate("2026-02-05T00:00:00Z"), Input: 5, Output: 25, CacheRead: .5, CacheWrite: 6.25, Write1h: 10},
+	{Model: "claude-opus-4-5", ValidFrom: claudeLaunchRate, Input: 5, Output: 25, CacheRead: .5, CacheWrite: 6.25, Write1h: 10},
+	{Model: "claude-opus-4-1", ValidFrom: claudeLaunchRate, Input: 15, Output: 75, CacheRead: 1.5, CacheWrite: 18.75, Write1h: 30},
+	{Model: "claude-opus-4", ValidFrom: claudeLaunchRate, Input: 15, Output: 75, CacheRead: 1.5, CacheWrite: 18.75, Write1h: 30},
 	{Model: "claude-sonnet-5", ValidFrom: claudeLaunchRate, Input: 2, Output: 10, CacheRead: .2, CacheWrite: 2.5, Write1h: 4},
 	{Model: "claude-sonnet-4-6", ValidFrom: claudeLaunchRate, Input: 3, Output: 15, CacheRead: .3, CacheWrite: 3.75, Write1h: 6},
+	{Model: "claude-sonnet-4-5", ValidFrom: claudeLaunchRate, Input: 3, Output: 15, CacheRead: .3, CacheWrite: 3.75, Write1h: 6},
+	{Model: "claude-sonnet-4", ValidFrom: claudeLaunchRate, Input: 3, Output: 15, CacheRead: .3, CacheWrite: 3.75, Write1h: 6},
 	{Model: "claude-haiku-4-5", ValidFrom: claudeLaunchRate, Input: 1, Output: 5, CacheRead: .1, CacheWrite: 1.25, Write1h: 2},
 	{Model: "claude-opus-5-5", ValidFrom: mustDate("2026-09-22T00:00:00Z"), Input: 4, Output: 20, CacheRead: .2, CacheWrite: 5, Write1h: 8},
 	{Model: "claude-sonnet-5-5", ValidFrom: mustDate("2026-09-28T00:00:00Z"), Input: 2, Output: 10, CacheRead: .1, CacheWrite: 2.5, Write1h: 4},
@@ -66,7 +71,7 @@ var claudeLaunchRate = mustDate("2025-01-01T00:00:00Z")
 var claudeFastModels = map[string]bool{"claude-fable-5-2": true, "claude-mythos-5-2": true, "claude-opus-5-6": true, "claude-opus-5-5": true, "claude-opus-5": true, "claude-opus-4-8": true}
 
 // Public Standard API equivalent, never subscription charges.
-// Verified 2026-12-20: https://aistudio.google.com/docs/pricing
+// Verified 2026-12-27.
 // From 2027-01-12 cache writes on all Gemini 4 models cost 1.25x base input.
 // Gemini Helium is one: it succeeds Gemini 4 Hydrogen, and Antigravity serves
 // it as gemini-4-helium. Gemini 3.5 Flash-Lite is a model of its own, not a
@@ -88,7 +93,13 @@ var geminiRateCards = []rateRow{
 	{Model: "gemini-4-argon", ValidFrom: gemini4CacheWrites, Input: 4, Output: 20, CacheRead: .2, CacheWrite: 5},
 	{Model: "gemini-3.8-flash", ValidFrom: mustDate("2026-09-02T00:00:00Z"), Input: .75, Output: 3.75, CacheRead: .075},
 	{Model: "gemini-3.8-flash", ValidFrom: mustDate("2027-01-01T00:00:00Z"), Input: 1.5, Output: 7.5, CacheRead: .15},
+	{Model: "gemini-3.6-flash", ValidFrom: mustDate("2026-07-21T00:00:00Z"), Input: 1.5, Output: 7.5, CacheRead: .15},
+	{Model: "gemini-3.6-flash", ValidFrom: mustDate("2026-08-13T00:00:00Z"), Input: .75, Output: 3.75, CacheRead: .075},
+	{Model: "gemini-3.6-flash", ValidFrom: mustDate("2027-01-01T00:00:00Z"), Input: 1.5, Output: 7.5, CacheRead: .15},
 	{Model: "gemini-3.5-flash-lite", ValidFrom: mustDate("2026-07-21T00:00:00Z"), Input: .3, Output: 2.5, CacheRead: .03},
+	{Model: "gemini-3.1-flash-lite", ValidFrom: mustDate("2026-03-03T00:00:00Z"), Input: .25, Output: 1.5, CacheRead: .025},
+	{Model: "gemini-3-flash", ValidFrom: mustDate("2025-12-17T00:00:00Z"), Input: .5, Output: 3, CacheRead: .05},
+	{Model: "gemini-2.5-flash-lite", ValidFrom: mustDate("2025-07-22T00:00:00Z"), Input: .1, Output: .4, CacheRead: .01},
 }
 
 var gemini4CacheWrites = mustDate("2027-01-12T00:00:00Z")

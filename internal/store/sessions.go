@@ -48,7 +48,7 @@ func (s *Store) UpsertSession(ctx context.Context, in model.SessionInfo) error {
 			OR (excluded.created_at>0 AND excluded.created_at<>sessions.created_at)
 			OR excluded.updated_at>sessions.updated_at
 			OR (?15 AND excluded.archived<>sessions.archived)`,
-		in.SessionID, in.RolloutPath, in.CodexHome, in.Title, in.ProjectPath, in.Model,
+		in.SessionID, in.RolloutPath, in.CodexHome, in.Title, fspath.Project(in.ProjectPath), in.Model,
 		in.Source, in.ThreadSource, defaultAgent(in.AgentType), in.CLIValue, in.TokensUsed,
 		sqlitedb.Seconds(in.CreatedAt), sqlitedb.Seconds(in.UpdatedAt), boolInt(in.Archived), boolInt(in.ArchivedKnown))
 	if err != nil {
@@ -74,7 +74,7 @@ func (s *Store) SettleSessionOrigins(ctx context.Context) (map[string]model.Sess
 				// The agent is told from the source.
 				o.Source, o.AgentType = told.Source, told.AgentType
 			}
-			o.ProjectPath = cmp.Or(told.ProjectPath, fspath.StripExtended(o.ProjectPath))
+			o.ProjectPath = cmp.Or(told.ProjectPath, fspath.Project(o.ProjectPath))
 			o.Model = cmp.Or(told.Model, o.Model)
 			out[o.SessionID] = o
 			return nil

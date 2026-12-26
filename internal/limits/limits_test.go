@@ -1508,3 +1508,26 @@ func TestAntigravityCollectorKeepsNothingSignedOut(t *testing.T) {
 		t.Fatalf("windows = %+v, accounts = %+v", windows, accounts)
 	}
 }
+
+// A window that does not tell its use is not one at 0%.
+func TestCodexWindowWithoutItsUseTellsNothing(t *testing.T) {
+	at := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
+	line := func(primary string) string {
+		return codexLine(at, "event_msg", fmt.Sprintf(`{"type":"token_count","rate_limits":{"primary":%s,"secondary":{"used_percent":0,"window_minutes":10080,"resets_at":1795000000}}}`, primary))
+	}
+	for primary, want := range map[string]string{
+		`{"window_minutes":300,"resets_at":1794400000}`:                     "10080=0 ",
+		`{"used_percent":null,"window_minutes":300,"resets_at":1794400000}`: "10080=0 ",
+		`{"used_percent":7.5,"window_minutes":300,"resets_at":1794400000}`:  "300=7.5 10080=0 ",
+	} {
+		record := parseCodexRecord([]byte(line(primary)))
+		snapshot, _ := record.snapshot()
+		got := ""
+		for _, w := range snapshot.windows {
+			got += fmt.Sprintf("%d=%v ", w.WindowMinutes, w.UsedPercent)
+		}
+		if got != want {
+			t.Errorf("%s: %q, want %q", primary, got, want)
+		}
+	}
+}

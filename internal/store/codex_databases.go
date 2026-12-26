@@ -1,14 +1,16 @@
 package store
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,6 +38,7 @@ func ReadStateThreads(ctx context.Context, path, codexHome string) ([]model.Sess
 	if err != nil {
 		return nil, err
 	}
+	names := threadNames(codexHome)
 	field := func(name, kind, fallback string) string {
 		if !columns[name] {
 			return fallback
@@ -43,22 +46,23 @@ func ReadStateThreads(ctx context.Context, path, codexHome string) ([]model.Sess
 		return "COALESCE(CAST(" + name + " AS " + kind + ")," + fallback + ")"
 	}
 	var fields []string
-	for _, name := range []string{"id", "rollout_path", "cwd", "title", "model", "source", "thread_source", "agent_role", "cli_version"} {
+	for _, name := range []string{"id", "rollout_path", "cwd", "name", "title", "model", "source", "thread_source", "agent_role", "cli_version"} {
 		fields = append(fields, field(name, "TEXT", "''"))
 	}
 	for _, name := range []string{"tokens_used", "created_at", "updated_at", "archived"} {
 		fields = append(fields, field(name, "INTEGER", "0"))
 	}
 	return sqlitedb.Collect(ctx, db, func(rows *sql.Rows, item *model.SessionInfo) error {
-		var source, agentRole string
+		var name, source, agentRole string
 		var created, updated, archived int64
 		if err := rows.Scan(&item.SessionID, &item.RolloutPath, &item.ProjectPath,
-			&item.Title, &item.Model, &source, &item.ThreadSource, &agentRole, &item.CLIValue,
+			&name, &item.Title, &item.Model, &source, &item.ThreadSource, &agentRole, &item.CLIValue,
 			&item.TokensUsed, &created, &updated, &archived); err != nil {
 			return err
 		}
 		item.CodexHome = codexHome
-		item.RolloutPath, item.ProjectPath = logicalRollout(item.RolloutPath), fspath.StripExtended(item.ProjectPath)
+		item.Title = cmp.Or(strings.TrimSpace(name), names[item.SessionID], item.Title)
+		item.RolloutPath, item.ProjectPath = logicalRollout(item.RolloutPath), fspath.Project(item.ProjectPath)
 		item.ParentSessionID = cmp.Or(model.SpawnParent(json.RawMessage(source)), parents[item.SessionID])
 		item.Source = strings.TrimSpace(source)
 		if strings.HasPrefix(item.Source, "{") {
@@ -70,6 +74,26 @@ func ReadStateThreads(ctx context.Context, path, codexHome string) ([]model.Sess
 		item.Archived, item.ArchivedKnown = archived != 0, columns["archived"]
 		return nil
 	}, "SELECT "+strings.Join(fields, ",")+" FROM threads")
+}
+
+// threadNames are the names people gave the conversations of a Codex home, as
+// the list it adds to at every change tells them: the last one of each counts.
+func threadNames(home string) map[string]string {
+	data, err := os.ReadFile(filepath.Join(home, "session_index.jsonl"))
+	if err != nil {
+		return nil
+	}
+	names := map[string]string{}
+	for line := range bytes.Lines(data) {
+		var thread struct {
+			ID   string `json:"id"`
+			Name string `json:"thread_name"`
+		}
+		if json.Unmarshal(line, &thread) == nil {
+			names[thread.ID] = strings.TrimSpace(thread.Name)
+		}
+	}
+	return names
 }
 
 // logicalRollout is the path a rollout is known by. Codex can name the
@@ -95,26 +119,45 @@ func spawnParents(ctx context.Context, db *sql.DB) (map[string]string, error) {
 		parents[child] = parent
 		return err
 	}, `SELECT child_thread_id,MIN(parent_thread_id) FROM thread_spawn_edges
-		WHERE parent_thread_id<>'' GROUP BY child_thread_id HAVING COUNT(DISTINCT parent_thread_id)=1`)
+		WHERE child_thread_id<>'' AND parent_thread_id<>'' GROUP BY child_thread_id HAVING COUNT(DISTINCT parent_thread_id)=1`)
 	return parents, err
 }
 
 // FindLatestStateDB returns the state database a Codex home last wrote to, ""
 // when it has none.
 func FindLatestStateDB(home string) string {
-	matches, _ := filepath.Glob(filepath.Join(home, "state_*.sqlite"))
-	sort.Slice(matches, func(i, j int) bool {
-		a, ea := os.Stat(matches[i])
-		b, eb := os.Stat(matches[j])
-		if ea != nil || eb != nil {
-			return matches[i] > matches[j]
-		}
-		return a.ModTime().After(b.ModTime())
-	})
-	if len(matches) == 0 {
-		return ""
+	if found := CodexDatabases(home, "state_"); len(found) > 0 {
+		return found[0]
 	}
-	return matches[0]
+	return ""
+}
+
+// CodexDatabases lists the databases of a Codex home whose name starts with
+// prefix, the one written last first. Codex keeps them in the home or in its
+// folder sqlite, where an older copy can be left.
+func CodexDatabases(home, prefix string) []string {
+	written := map[string]time.Time{}
+	for _, dir := range []string{home, filepath.Join(home, "sqlite")} {
+		entries, _ := os.ReadDir(dir)
+		for _, entry := range entries {
+			path := filepath.Join(dir, entry.Name())
+			if !strings.HasPrefix(entry.Name(), prefix) || !strings.HasSuffix(entry.Name(), ".sqlite") || !fspath.IsFile(path, entry) {
+				continue
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				continue
+			}
+			written[path] = info.ModTime()
+			// What was written last may still be in the write-ahead log only.
+			if log, err := os.Stat(path + "-wal"); err == nil && log.Size() > 0 && log.ModTime().After(info.ModTime()) {
+				written[path] = log.ModTime()
+			}
+		}
+	}
+	return slices.SortedFunc(maps.Keys(written), func(a, b string) int {
+		return cmp.Or(written[b].Compare(written[a]), cmp.Compare(b, a))
+	})
 }
 
 // flexibleEpoch reads a time given in seconds, or in milli-, micro- or

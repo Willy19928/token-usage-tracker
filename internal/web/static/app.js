@@ -109,6 +109,12 @@ const state = {
   filters: {},
   hourlyLoaded: false,
   hourlyDate: "",
+  // The day and the hour of the hourly chart, and the day of the calendar, move
+  // on with the clock unless they were picked.
+  hourlyPicked: false,
+  hourlyPointPicked: false,
+  dayPicked: false,
+  hour: "",
   hourlyNavigationDirection: 0,
   hourlyPoints: [],
   hourlyPointDate: "",
@@ -142,6 +148,7 @@ const state = {
 const responseCache = new Map();
 const inflightRequests = new Map();
 const DATA_CACHE_TTL = 5 * 60_000;
+const DATA_CACHE_SIZE = 128;
 const VISIBLE_STATUS_POLL_MS = 30_000;
 const HIDDEN_STATUS_POLL_MS = 10 * 60_000;
 const TREE_PAGE = 20;
@@ -326,7 +333,9 @@ const formatUSD = (value = "0") => {
   const digits = amount >= 1 ? 2 : amount >= .01 ? 3 : 6;
   return `$${amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: digits })}`;
 };
-const formatPercent = (value = 0) => `${(Number(value || 0) * 100).toFixed(1)}%`;
+// A share below 100% is never rounded up to it.
+const belowFull = (percent) => percent < 100 ? Math.min(percent, 99.9) : percent;
+const formatPercent = (value = 0) => `${belowFull(Number(value || 0) * 100).toFixed(1)}%`;
 const localTime = (value) => value ? i18n.formatDateTime(value, {timeZone:measurementTimezone}) : "—";
 const shortId = (value = "") => value.length > 18 ? `${value.slice(0, 8)}…${value.slice(-6)}` : value || "—";
 const shortPath = (value = "") => {
@@ -350,7 +359,11 @@ async function api(path, options = {}) {
   const key = `${requestGeneration}:${method} ${path}`;
   if (cacheable) {
     const cached = responseCache.get(key);
-    if (cached && cached.expires > Date.now()) return cached.payload;
+    responseCache.delete(key);
+    if (cached?.expires > Date.now()) {
+      responseCache.set(key, cached); // the one used last at the end
+      return cached.payload;
+    }
     if (inflightRequests.has(key)) return inflightRequests.get(key);
   }
   const request = (async () => {
@@ -367,7 +380,10 @@ async function api(path, options = {}) {
       error.payload = payload;
       throw error;
     }
-    if (cacheable && requestGeneration === cacheGeneration) responseCache.set(key, { payload, expires: Date.now() + DATA_CACHE_TTL });
+    if (cacheable && requestGeneration === cacheGeneration) {
+      responseCache.set(key, { payload, expires: Date.now() + DATA_CACHE_TTL });
+      if (responseCache.size > DATA_CACHE_SIZE) responseCache.delete(responseCache.keys().next().value);
+    }
     return payload;
   })();
   if (cacheable) inflightRequests.set(key, request);
@@ -409,14 +425,19 @@ function modesFor(row = {}) {
   const usage = row.usage || emptyUsage();
   return { regular: usage, fast: emptyUsage(), unknown: usage };
 }
+// The tokens of the modes that were sped up. The usage of Fast holds that of
+// Ultrafast, which is named only where there is some.
+function acceleratedText(row = {}) {
+  const { fast, ultrafast } = modesFor(row);
+  const ultra = usageTotal(ultrafast);
+  return `Fast ${formatToken(usageTotal(fast) - ultra)}` + (ultra ? ` / Ultrafast ${formatToken(ultra)}` : "");
+}
 function modeText(row = {}) {
-  const m = modesFor(row);
-  return `${t("mode.totalTokens")} ${formatToken(usageTotal(row.usage))} / Fast ${formatToken(usageTotal(m.fast))}`;
+  return `${t("mode.totalTokens")} ${formatToken(usageTotal(row.usage))} / ${acceleratedText(row)}`;
 }
 function modeDetail(row = {}, compact = false) {
-  const m = modesFor(row);
-  const fast = `<span class="mode-fast">Fast <b>${formatToken(usageTotal(m.fast))}</b></span>`;
-  return compact ? fast : `<span>${t("mode.regular")} ${formatToken(usageTotal(m.regular))}</span> / ${fast}`;
+  const fast = `<span class="mode-fast">${acceleratedText(row)}</span>`;
+  return compact ? fast : `<span>${t("mode.regular")} ${formatToken(usageTotal(modesFor(row).regular))}</span> / ${fast}`;
 }
 function costRulesDate(report = {}) {
   const date = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value || "")
@@ -428,7 +449,9 @@ function costRulesDate(report = {}) {
   return t("provider.note");
 }
 function costModes(estimate = {}) {
-  return `${t("mode.regular")} ${formatUSD(estimate.regular_mode_usd ?? estimate.usd ?? 0)} / Fast ${formatUSD(estimate.fast_mode_usd || 0)}`;
+  const ultra = Number(estimate.ultrafast_mode_usd || 0);
+  return `${t("mode.regular")} ${formatUSD(estimate.regular_mode_usd ?? estimate.usd ?? 0)} / Fast ${formatUSD(Number(estimate.fast_mode_usd || 0) - ultra)}`
+    + (ultra ? ` / Ultrafast ${formatUSD(ultra)}` : "");
 }
 
 function estimateTokens(estimate = {}) {
@@ -463,6 +486,36 @@ function toast(message, isError = false) {
   node.classList.remove("hidden");
   clearTimeout(toast.timer);
   toast.timer = setTimeout(() => node.classList.add("hidden"), 4200);
+}
+
+const toldFailures = new Set();
+
+// What could not be loaded is asked for again with the next look at the status,
+// and is told once until all is there.
+function loadFailed(message) {
+  state.pendingDataRefresh = true;
+  if (toldFailures.has(message)) return;
+  toldFailures.add(message);
+  toast(message, true);
+}
+
+// The counts of a usage by category, and how much of its input came from the
+// cache, cut off to two decimals.
+function tokenMetrics(usage, reasoning = "Reasoning") {
+  const input = Number(usage.input || 0);
+  const cached = Number(usage.cached_input || 0);
+  const known = input > 0 && cached >= 0 && cached <= input;
+  const count = (key, label, value) => ({ key, label, text: formatToken(value), title: fullToken(value) });
+  return [
+    count("Input", "Input", usage.input), count("Cached", "Cached", usage.cached_input),
+    {
+      key: "CacheHitRate", label: t("usage.cacheHitRate"),
+      text: known ? `${(Math.floor(cached * 10_000 / input) / 100).toFixed(2)}%` : "—",
+      title: known ? t("usage.cacheHitRatio", { cached: fullToken(cached), input: fullToken(input) }) : t("usage.cacheHitUnavailable")
+    },
+    count("CacheWrite", "Cache Write", usage.cache_write_input), count("Output", "Output", usage.output),
+    count("Reasoning", reasoning, usage.reasoning_output)
+  ];
 }
 
 // Marks the chosen one of a group of buttons. A group the arrow keys go
@@ -571,7 +624,7 @@ function renderFilterChips() {
   $("#filterChips").innerHTML = entries.map(([key, value]) => {
     const display = key === "date" ? i18n.formatDate(dateFromKey(value), { year: "numeric", month: "short", day: "numeric" })
       : key === "project" ? shortPath(value)
-      : key === "mode" ? t(value === "regular" ? "mode.regularAssumed" : `mode.${value}`)
+      : key === "mode" ? t(`mode.${value}`)
       : key === "billing" ? t(`billing.${value}`)
       : key === "confidence" ? confidenceLabel(value)
         : key === "session_id" ? shortId(value) : value;
@@ -598,9 +651,12 @@ function resetDataSelections() {
   state.hourlyPointDate = "";
   state.pulseDate = "";
   state.selectedDate = date;
+  state.dayPicked = Boolean(date);
   state.dailyInitialSelection = !date;
+  state.requestSerial.day += 1;
   if (date) {
     state.hourlyDate = date;
+    state.hourlyPicked = true;
     state.monthCursor = monthStart(dateFromKey(date));
   }
 }
@@ -704,8 +760,10 @@ async function loadOverview({ preserve = false } = {}) {
   $("#view-overview").removeAttribute("aria-busy");
   state.customRangeLoading = false;
   if (!failure) state.shown.overview = true;
-  else if (custom) state.customRangeError = failure;
-  else toast(failure, true);
+  else if (custom) {
+    state.customRangeError = failure;
+    state.pendingDataRefresh = true;
+  } else loadFailed(failure);
   syncCustomRangeControls();
 }
 
@@ -713,6 +771,8 @@ async function loadHourlyUsage({ preserve = false } = {}) {
   const serial = ++state.requestSerial.hourly;
   clearTimeout(hourlyContextTimer);
   state.requestSerial.hourlyContext += 1;
+  const latest = normalizeHourlyDate("");
+  if (!state.hourlyPicked && latest > state.hourlyDate) state.hourlyDate = latest;
   let windows = hourlyWindow();
   state.hourlyDate = windows.date;
   syncHourlyNavigator(windows);
@@ -756,7 +816,7 @@ async function loadHourlyUsage({ preserve = false } = {}) {
       state.hourlyPoints = [];
       renderHourlyUsage([], windows);
       state.hourlyNavigationDirection = 0;
-      toast(t("dynamic.hourlyError", { error: error.message }), true);
+      loadFailed(t("dynamic.hourlyError", { error: error.message }));
     }
   } finally {
     if (serial === state.requestSerial.hourly) {
@@ -800,6 +860,7 @@ function animateHourlyChart(direction) {
 
 function navigateHourlyDate(value, direction = 0) {
   const next = normalizeHourlyDate(value);
+  state.hourlyPicked = true;
   if (next === state.hourlyDate && state.hourlyLoaded) {
     syncHourlyNavigator(hourlyWindow(next));
     return;
@@ -829,11 +890,8 @@ function renderHourlySelection(point) {
   totalNode.textContent = formatToken(total);
   totalNode.title = `${fullToken(total)} Total Token`;
   totalNode.classList.remove("loading");
-  $("#hourlyLedger").innerHTML = [
-    ["hourlyInput", "Input", usage.input], ["hourlyCached", "Cached", usage.cached_input],
-    ["hourlyCacheWrite", "Cache Write", usage.cache_write_input], ["hourlyOutput", "Output", usage.output],
-    ["hourlyReasoning", "Reasoning", usage.reasoning_output]
-  ].map(([id, name, value]) => `<span><small>${name}</small><strong id="${id}" title="${fullToken(value)}">${formatToken(value)}</strong></span>`).join("");
+  $("#hourlyLedger").innerHTML = tokenMetrics(usage).map(({ key, label, text, title }) =>
+    `<span><small title="${escapeHTML(label)}">${escapeHTML(label)}</small><strong id="hourly${key}" title="${escapeHTML(title)}">${text}</strong></span>`).join("");
 }
 
 function finishHourlyContextUpdate() {
@@ -912,7 +970,7 @@ function scheduleHourlyContext(point, { immediate = false } = {}) {
     } catch (error) {
       if (serial !== state.requestSerial.hourlyContext || state.hourlyPointDate !== point.date) return;
       renderHourlyContextError(error);
-      toast(t("dynamic.hourlyContextError", { error: error.message }), true);
+      loadFailed(t("dynamic.hourlyContextError", { error: error.message }));
     }
   };
   if (immediate) void load();
@@ -956,7 +1014,10 @@ function renderHourlyLine(points) {
   line.innerHTML = `<path class="hour-line-area" d="${area}"></path><polyline class="hour-line-path" points="${polyline}"></polyline><polyline class="hour-line-fast" points="${fastPolyline}"></polyline><line class="hour-selection-guide" id="hourSelectionGuide" x1="0" x2="0" y1="${plot.top}" y2="${plot.bottom}"></line>`;
 
   const availableDates = new Set(points.map((point) => point.date));
-  if (!state.hourlyPointDate || !availableDates.has(state.hourlyPointDate)) state.hourlyPointDate = points.at(-1).date;
+  if (!state.hourlyPointPicked || !availableDates.has(state.hourlyPointDate)) {
+    state.hourlyPointDate = points.at(-1).date;
+    state.hourlyPointPicked = false;
+  }
   pointLayer.innerHTML = coordinates.map(({ point, index, total, x, y }) => {
     const windowLabel = formatHourWindow(point.start, new Date(point.start.getTime() + 60 * 60_000));
     const selected = point.date === state.hourlyPointDate;
@@ -968,9 +1029,10 @@ function renderHourlyLine(points) {
     return `<time class="${edge}" datetime="${escapeHTML(point.date)}" style="--label-x:${(x / 10).toFixed(3)}%">${escapeHTML(clock)}</time>`;
   }).join("");
 
-  const selectPoint = (index, { immediateContext = false } = {}) => {
+  const selectPoint = (index, { immediateContext = false, picked = true } = {}) => {
     const selectedPoint = points[index];
     if (!selectedPoint) return;
+    state.hourlyPointPicked ||= picked;
     state.hourlyPointDate = selectedPoint.date;
     markChosen($$("[data-hour-point]", pointLayer), (button) => Number(button.dataset.hourPoint) === index, { aria: "aria-pressed" });
     const guide = $("#hourSelectionGuide");
@@ -1000,7 +1062,7 @@ function renderHourlyLine(points) {
     cancelAnimationFrame(pointLayer.hourlyScrubFrame || 0);
     pointLayer.hourlyScrubFrame = requestAnimationFrame(() => selectPoint(next));
   };
-  selectPoint(Math.max(0, points.findIndex((point) => point.date === state.hourlyPointDate)), { immediateContext: true });
+  selectPoint(Math.max(0, points.findIndex((point) => point.date === state.hourlyPointDate)), { immediateContext: true, picked: false });
   requestAnimationFrame(() => {
     const selected = $('[data-hour-point].selected', pointLayer);
     const scroller = $(".hourly-chart-scroll");
@@ -1027,10 +1089,8 @@ function renderOverviewSummary(summary) {
   totalNode.classList.remove("loading");
   const usage = summary.usage || emptyUsage();
   $("#overviewTokenModes").innerHTML = modeDetail(summary);
-  $("#overviewTokenBreakdown").innerHTML = [
-    ["Input", usage.input], ["Cached", usage.cached_input], ["Cache Write", usage.cache_write_input],
-    ["Output", usage.output], ["Reasoning", usage.reasoning_output]
-  ].map(([label, value]) => `<span>${label}<b title="${fullToken(value)}">${formatToken(value)}</b></span>`).join("");
+  $("#overviewTokenBreakdown").innerHTML = tokenMetrics(usage).map(({ key, label, text, title }) =>
+    `<span>${escapeHTML(label)}<b id="overview${key}" title="${escapeHTML(title)}">${text}</b></span>`).join("");
 }
 
 function renderOverviewCost(cost) {
@@ -1125,7 +1185,7 @@ function renderOverviewModels(models) {
     const total = usageTotal(item.usage);
     const cost = estimateDisplay(item.estimate);
     const coverage = estimateTokens(item.estimate) ? formatPercent(item.estimate.coverage_ratio) : t("dynamic.unpriced");
-    return `<div class="rank-row"><span class="rank-name" title="${escapeHTML(nameText(item.key))}">${escapeHTML(nameText(item.key))}</span><span class="rank-signal" aria-hidden="true"><i style="width:${Math.max(1, total / max * 100)}%"></i></span><span class="rank-value" title="${fullToken(total)} Token">${formatToken(usageTotal(item.usage))}<small class="mode-fast">Fast ${formatToken(usageTotal(modesFor(item).fast))}</small><small>${cost} · ${coverage}</small></span></div>`;
+    return `<div class="rank-row"><span class="rank-name" title="${escapeHTML(nameText(item.key))}">${escapeHTML(nameText(item.key))}</span><span class="rank-signal" aria-hidden="true"><i style="width:${Math.max(1, total / max * 100)}%"></i></span><span class="rank-value" title="${fullToken(total)} Token">${formatToken(usageTotal(item.usage))}<small class="mode-fast">${acceleratedText(item)}</small><small>${cost} · ${coverage}</small></span></div>`;
   }).join("");
 }
 
@@ -1133,6 +1193,7 @@ function renderOverviewModels(models) {
 // date chosen in the filters.
 async function loadDaily({ preserve = false } = {}) {
   const serial = ++state.requestSerial.daily;
+  state.requestSerial.day += 1;
   const keep = keepShown("daily", preserve);
   const bounds = monthBounds();
   $("#monthLabel").textContent = i18n.formatDate(state.monthCursor, { year: "numeric", month: "long" });
@@ -1175,7 +1236,7 @@ async function loadDaily({ preserve = false } = {}) {
       $("#monthSummary").textContent = "—";
       clearDayDetail(message);
     } else if (!state.shown.day) showMessage("#dayModels", message);
-    toast(message, true);
+    loadFailed(message);
   } finally {
     if (serial === state.requestSerial.daily) $("#view-daily").removeAttribute("aria-busy");
   }
@@ -1226,6 +1287,7 @@ function navigateDailyDate(value) {
     return;
   }
   state.dailyInitialSelection = false;
+  state.dayPicked = true;
   if (inShownMonth(value) && state.monthReport) {
     selectCalendarDate(value);
     return;
@@ -1252,7 +1314,7 @@ function renderCalendar(report) {
     const selected = date === state.selectedDate;
     const hasCost = Number(point.estimate?.priced_tokens || 0) > 0;
     const aria = t("dynamic.calendarDayAria", { day: i18n.formatNumber(day), tokens: fullToken(total), estimate: estimateLabel(point.estimate) });
-    cells.push(`<button class="calendar-day pressable ${selected ? "selected" : ""} ${date === todayKey() ? "today" : ""} ${total ? "" : "zero"}" type="button" role="gridcell" data-calendar-date="${date}" aria-selected="${selected}" tabindex="${selected ? "0" : "-1"}" aria-label="${escapeHTML(`${aria} / ${modeText(point)}`)}"><span class="day-number">${i18n.formatNumber(day)}</span>${hasCost ? '<i class="cost-marker" aria-hidden="true"></i>' : ""}<span class="day-usage" aria-hidden="true"><i style="--day-strength:${strength}%"></i></span><span class="day-amount">${formatToken(usageTotal(point.usage))}</span><small class="day-fast-amount">Fast ${formatToken(usageTotal(modesFor(point).fast))}</small></button>`);
+    cells.push(`<button class="calendar-day pressable ${selected ? "selected" : ""} ${date === todayKey() ? "today" : ""} ${total ? "" : "zero"}" type="button" role="gridcell" data-calendar-date="${date}" aria-selected="${selected}" tabindex="${selected ? "0" : "-1"}" aria-label="${escapeHTML(`${aria} / ${modeText(point)}`)}"><span class="day-number">${i18n.formatNumber(day)}</span>${hasCost ? '<i class="cost-marker" aria-hidden="true"></i>' : ""}<span class="day-usage" aria-hidden="true"><i style="--day-strength:${strength}%"></i></span><span class="day-amount">${formatToken(usageTotal(point.usage))}</span><small class="day-fast-amount">${usageTotal(modesFor(point).ultrafast) ? t("mode.accelerated") : "Fast"} ${formatToken(usageTotal(modesFor(point).fast))}</small></button>`);
   }
   while (cells.length % 7) cells.push(`<span class="calendar-blank" aria-hidden="true"></span>`);
   const grid = $("#calendarGrid");
@@ -1280,6 +1342,7 @@ function calendarKeydown(event) {
 }
 
 function selectCalendarDate(date) {
+  state.dayPicked ||= Boolean(date);
   if (!date || date === state.selectedDate) {
     syncDailyNavigator();
     return;
@@ -1301,10 +1364,10 @@ async function loadDailySelection(date) {
     renderDayDetail(report.points?.find((item) => item.date === date) || point, report);
     state.shown.day = true;
   } catch (error) {
-    if (serial !== state.requestSerial.day) return;
+    if (serial !== state.requestSerial.day || date !== state.selectedDate) return;
     const message = t("dynamic.selectedError", { error: error.message });
     showMessage("#dayModels", message);
-    toast(message, true);
+    loadFailed(message);
   }
 }
 
@@ -1334,10 +1397,8 @@ function renderDayDetail(point, report) {
     ["write", usage.cache_write_input, "Cache Write"], ["output", usage.output, "Output"]
   ];
   $("#dayComposition").innerHTML = total ? parts.filter(([, value]) => Number(value || 0) > 0).map(([className, value, label]) => `<i class="${className}" style="width:${Number(value) / total * 100}%" title="${label} ${fullToken(value)}"></i>`).join("") : "";
-  $("#dayLedger").innerHTML = [
-    ["Input", usage.input], ["Cached", usage.cached_input], ["Cache Write", usage.cache_write_input],
-    ["Output", usage.output], ["Reasoning ⊂ Output", usage.reasoning_output]
-  ].map(([label, value]) => `<div><dt>${label}</dt><dd title="${fullToken(value)}">${formatToken(value)}</dd></div>`).join("");
+  $("#dayLedger").innerHTML = tokenMetrics(usage, "Reasoning ⊂ Output").map(({ key, label, text, title }) =>
+    `<div><dt>${escapeHTML(label)}</dt><dd id="day${key}" title="${escapeHTML(title)}">${text}</dd></div>`).join("");
   $("#dayCost").textContent = estimateDisplay(estimate);
   $("#dayCost").title = costModes(estimate);
   $("#dayCoverage").textContent = `${estimateLabel(estimate)} · ${costModes(estimate)}`;
@@ -1348,7 +1409,7 @@ function renderDayDetail(point, report) {
   }
   const models = report.models || [];
   $("#dayModelCount").textContent = models.length ? t("common.modelShort", { count: i18n.formatNumber(models.length) }) : "";
-  $("#dayModels").innerHTML = models.length ? models.map((item) => `<div class="mini-model-row"><span title="${escapeHTML(nameText(item.key))}">${escapeHTML(nameText(item.key))}</span><strong title="${fullToken(usageTotal(item.usage))}">${formatToken(usageTotal(item.usage))}<small class="mode-fast">Fast ${formatToken(usageTotal(modesFor(item).fast))}</small></strong></div>`).join("") : `<div class="empty-state">${escapeHTML(t("dynamic.noModelsDay"))}</div>`;
+  $("#dayModels").innerHTML = models.length ? models.map((item) => `<div class="mini-model-row"><span title="${escapeHTML(nameText(item.key))}">${escapeHTML(nameText(item.key))}</span><strong title="${fullToken(usageTotal(item.usage))}">${formatToken(usageTotal(item.usage))}<small class="mode-fast">${acceleratedText(item)}</small></strong></div>`).join("") : `<div class="empty-state">${escapeHTML(t("dynamic.noModelsDay"))}</div>`;
 }
 
 async function loadBreakdown({ preserve = false } = {}) {
@@ -1371,7 +1432,7 @@ async function loadBreakdown({ preserve = false } = {}) {
       showMessage("#detailBreakdown", message);
       $("#breakdownMeta").textContent = "—";
     }
-    toast(message, true);
+    loadFailed(message);
   } finally {
     if (serial === state.requestSerial.breakdown) $("#breakdownPanel").removeAttribute("aria-busy");
   }
@@ -1409,7 +1470,7 @@ async function loadSessions({ preserve = false } = {}) {
     const message = t("dynamic.sessionsError", { error: error.message });
     if (keep) endSessionEstimates();
     else showMessage("#sessionRows", message);
-    toast(message, true);
+    loadFailed(message);
   } finally {
     if (serial === state.requestSerial.sessions) $("#sessionsPanel").removeAttribute("aria-busy");
   }
@@ -1428,7 +1489,7 @@ async function loadSessionEstimates(url, serial, revision) {
   } catch (error) {
     if (serial !== state.requestSerial.sessions) return;
     endSessionEstimates();
-    toast(t("dynamic.sessionEstimateError", { error: error.message }), true);
+    loadFailed(t("dynamic.sessionEstimateError", { error: error.message }));
   }
 }
 
@@ -1453,7 +1514,7 @@ function renderBreakdown(items, dimension) {
     const aria = active
       ? t("dynamic.drillCancelAria", { value: nameText(item.key) })
       : t("dynamic.drillAria", { value: nameText(item.key) });
-    return `<div class="breakdown-row"><span class="breakdown-name" title="${escapeHTML(nameText(item.key))}">${escapeHTML(nameText(item.key))}</span><span class="breakdown-track" aria-hidden="true"><i style="width:${Math.max(1, totalTokens / max * 100)}%"></i></span><span class="breakdown-value" title="${fullToken(totalTokens)} Token">${formatToken(usageTotal(item.usage))}<small class="mode-fast">Fast ${formatToken(usageTotal(modesFor(item).fast))}</small></span>${canFilter ? `<button class="breakdown-filter pressable ${active ? "active" : ""}" type="button" data-drill-value="${escapeHTML(item.key)}" title="${escapeHTML(title)}" aria-label="${escapeHTML(aria)}" aria-pressed="${active}">${active ? "×" : "＋"}</button>` : "<span></span>"}</div>`;
+    return `<div class="breakdown-row"><span class="breakdown-name" title="${escapeHTML(nameText(item.key))}">${escapeHTML(nameText(item.key))}</span><span class="breakdown-track" aria-hidden="true"><i style="width:${Math.max(1, totalTokens / max * 100)}%"></i></span><span class="breakdown-value" title="${fullToken(totalTokens)} Token">${formatToken(usageTotal(item.usage))}<small class="mode-fast">${acceleratedText(item)}</small></span>${canFilter ? `<button class="breakdown-filter pressable ${active ? "active" : ""}" type="button" data-drill-value="${escapeHTML(item.key)}" title="${escapeHTML(title)}" aria-label="${escapeHTML(aria)}" aria-pressed="${active}">${active ? "×" : "＋"}</button>` : "<span></span>"}</div>`;
   }).join("");
   $$('[data-drill-value]', container).forEach((button) => button.addEventListener("click", () => {
     if (state.filters[dimension] === button.dataset.drillValue) delete state.filters[dimension];
@@ -1637,9 +1698,9 @@ async function loadWarnings() {
 }
 
 function setExportLinks() {
-  const bounds = currentBounds();
-  $("#exportCsv").href = apiURL("/api/v1/export", { ...bounds, format: "csv" });
-  $("#exportJson").href = apiURL("/api/v1/export", { ...bounds, format: "json" });
+  const query = { ...currentBounds(), q: state.view === "details" ? state.sessionSearch : "" };
+  $("#exportCsv").href = apiURL("/api/v1/export", { ...query, format: "csv" });
+  $("#exportJson").href = apiURL("/api/v1/export", { ...query, format: "json" });
 }
 
 function setupDialogBehavior() {
@@ -1737,7 +1798,10 @@ function setupEvents() {
   $("#usageTrendPanel").querySelector('[role="tablist"]').addEventListener("keydown", (event) => tablistKeydown(event, $$('[data-trend-view]'), (button) => switchTrendView(button.dataset.trendView)));
   $("#previousHourDay").addEventListener("click", () => navigateHourlyDate(dateKey(addDays(state.hourlyDate, -1)), -1));
   $("#nextHourDay").addEventListener("click", () => navigateHourlyDate(dateKey(addDays(state.hourlyDate, 1)), 1));
-  $("#currentHourDay").addEventListener("click", () => navigateHourlyDate(todayKey(), 1));
+  $("#currentHourDay").addEventListener("click", () => {
+    navigateHourlyDate(todayKey(), 1);
+    state.hourlyPicked = false;
+  });
   $("#hourlyDatePicker").addEventListener("change", (event) => navigateHourlyDate(event.target.value));
   enableNativeDatePicker($("#hourlyDatePicker"));
   $$('[data-overview-range]').forEach((button) => button.addEventListener("click", () => {
@@ -1781,16 +1845,21 @@ function setupEvents() {
   $("#previousMonth").addEventListener("click", () => {
     state.monthCursor = new Date(state.monthCursor.getFullYear(), state.monthCursor.getMonth() - 1, 1);
     state.selectedDate = "";
+    state.dayPicked = true;
     loadDaily();
   });
   $("#nextMonth").addEventListener("click", () => {
     state.monthCursor = new Date(state.monthCursor.getFullYear(), state.monthCursor.getMonth() + 1, 1);
     state.selectedDate = "";
+    state.dayPicked = true;
     loadDaily();
   });
   $("#dailyDatePicker").addEventListener("change", (event) => navigateDailyDate(event.target.value));
   enableNativeDatePicker($("#dailyDatePicker"));
-  $("#currentDay").addEventListener("click", () => navigateDailyDate(todayKey()));
+  $("#currentDay").addEventListener("click", () => {
+    navigateDailyDate(todayKey());
+    state.dayPicked = false;
+  });
   $("#filterButton").addEventListener("click", () => {
     syncFilterForm();
     openDialog($("#filterSheet"));
@@ -1812,7 +1881,7 @@ function setupEvents() {
     sessionSearchTimer = setTimeout(applySessionSearch, 250);
   });
   $("#sessionSearch").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
+    if (event.key === "Enter" && !event.isComposing) {
       event.preventDefault();
       applySessionSearch();
     }
@@ -1879,17 +1948,17 @@ function setupEvents() {
   $("#localeButton").addEventListener("click", () => {
     i18n.setLocale(i18n.getLocale() === "en" ? "zh-TW" : "en");
   });
-  window.addEventListener("token-usage-locale-change", async () => {
-    syncSettingsForm();
-    renderFilterOptions();
-    renderFilterChips();
-    showLimitsRangeError("");
-    try {
-      await Promise.all([loadStatus(), loadCurrentView({ preserve: false })]);
-    } catch (error) {
-      toast(error.message, true);
-    }
-  });
+  window.addEventListener("token-usage-locale-change", localeChanged);
+}
+
+async function localeChanged() {
+  syncSettingsForm();
+  renderFilterOptions();
+  renderFilterChips();
+  showLimitsRangeError("");
+  // The status may tell that what the view shows has changed.
+  await loadStatus().catch((error) => toast(error.message, true));
+  await loadCurrentView({ preserve: false });
 }
 
 function scheduleStatusPoll(delay = document.visibilityState === "visible" ? VISIBLE_STATUS_POLL_MS : HIDDEN_STATUS_POLL_MS) {
@@ -1897,16 +1966,35 @@ function scheduleStatusPoll(delay = document.visibilityState === "visible" ? VIS
   statusPollTimer = setTimeout(pollStatus, delay);
 }
 
+const measuredHour = () => measuredMinute(new Date()).slice(0, 13);
+
+// With every hour that ends by the ledger's clock, what the views show of now
+// is asked for again. A day nobody picked moves on with today.
+function followClock() {
+  const hour = measuredHour();
+  if (hour === state.hour) return;
+  const sameDay = hour.slice(0, 10) === state.hour.slice(0, 10);
+  state.hour = hour;
+  state.pendingDataRefresh = true;
+  invalidateDataCache();
+  if (sameDay) return;
+  syncRangeControls();
+  if (state.dayPicked) return;
+  state.selectedDate = "";
+  state.monthCursor = currentMonth();
+  state.dailyInitialSelection = true;
+}
+
 async function pollStatus() {
   if (statusPollRunning) return scheduleStatusPoll();
   statusPollRunning = true;
   try {
-    const changed = await loadStatus();
-    if (changed && document.visibilityState !== "visible") state.pendingDataRefresh = true;
-    if (document.visibilityState === "visible" && (changed || state.pendingDataRefresh)) {
-      state.pendingDataRefresh = false;
-      await loadCurrentView({ preserve: true });
-    }
+    if (await loadStatus()) state.pendingDataRefresh = true;
+    if (document.visibilityState !== "visible") return;
+    followClock();
+    if (!state.pendingDataRefresh) return toldFailures.clear();
+    state.pendingDataRefresh = false;
+    await loadCurrentView({ preserve: true });
   } catch {} finally {
     statusPollRunning = false;
     scheduleStatusPoll();
@@ -1921,6 +2009,8 @@ function startStatusPolling() {
     if (document.visibilityState === "visible") loadLimits({ preserve: true });
     else clearTimeout(limitsRefreshTimer);
   });
+  // A window that stayed visible while the computer slept only gets the focus.
+  window.addEventListener("focus", () => scheduleStatusPoll(0));
   scheduleStatusPoll();
 }
 
@@ -1939,7 +2029,8 @@ async function boot() {
     markChosen($$(".nav-tab"), (tab) => tab.dataset.view === requestedView, { name: "active" });
   }
   document.documentElement.dataset.view = state.view;
-  await loadStatus().catch((error) => toast(error.message, true));
+  await loadStatus().catch((error) => loadFailed(error.message));
+  state.hour = measuredHour();
   await loadCurrentView();
   startStatusPolling();
 }

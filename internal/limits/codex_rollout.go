@@ -62,6 +62,22 @@ type codexWindow struct {
 	ResetsAt      int64   `json:"resets_at"`
 }
 
+// UnmarshalJSON reads a window. One that does not tell its use, which is then
+// unknown and not 0%, tells nothing: it is read as one without a reset.
+func (w *codexWindow) UnmarshalJSON(data []byte) error {
+	type plain codexWindow
+	var told struct {
+		plain
+		UsedPercent *float64 `json:"used_percent"`
+	}
+	if err := json.Unmarshal(data, &told); err != nil || told.UsedPercent == nil {
+		return err
+	}
+	*w = codexWindow(told.plain)
+	w.UsedPercent = *told.UsedPercent
+	return nil
+}
+
 // parseCodexRecord reads a rollout line; at is zero when it has no time.
 func parseCodexRecord(line []byte) codexRecord {
 	var record codexRecord

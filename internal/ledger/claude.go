@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -32,16 +33,24 @@ func canonicalModel(name string) string {
 var (
 	claudeVersionDots = regexp.MustCompile(`^claude-(opus|sonnet|haiku|fable|mythos)-(\d)\.(\d)`)
 	claudeDateSuffix  = regexp.MustCompile(`-\d{8}$`)
-	claudeFamily      = regexp.MustCompile(`^claude-(opus|sonnet|haiku|fable|mythos)-\d`)
-	claudeMessageID   = regexp.MustCompile(`^(msg_|resp_)`)
+	claudeZero        = regexp.MustCompile(`^(claude-(?:opus|sonnet)-\d)-0$`)
+	// The names Bedrock and Vertex give the models they serve.
+	claudeBedrock   = regexp.MustCompile(`^(?:[a-z-]+\.)?anthropic\.(claude-.+?)(?:-v\d+(?::\d+)?)?$`)
+	claudeVertex    = regexp.MustCompile(`^(claude-.+)@(?:\d{8}|default)$`)
+	claudeFamily    = regexp.MustCompile(`^claude-(opus|sonnet|haiku|fable|mythos)-\d`)
+	claudeMessageID = regexp.MustCompile(`^(msg_|resp_)`)
 )
 
-// claudeCanonical is the Claude model key: saved, priced and matched to
-// custom rates. It extends the shown name to every family's dotted version
-// and drops a date suffix.
+// claudeCanonical is the Claude model key: saved, shown, priced and matched to
+// custom rates. It has one spelling of the version, and nothing of what may
+// come with a name: a date, Claude Code's mark of a long context ("[1m]") or
+// what the cloud that serves the model adds.
 func claudeCanonical(name string) string {
-	name = claudeVersionDots.ReplaceAllString(canonicalModel(strings.TrimSpace(name)), "claude-$1-$2-$3")
-	return claudeDateSuffix.ReplaceAllString(name, "")
+	name = strings.TrimSuffix(canonicalModel(strings.TrimSpace(name)), "[1m]")
+	name = claudeBedrock.ReplaceAllString(name, "$1")
+	name = claudeVertex.ReplaceAllString(name, "$1")
+	name = claudeVersionDots.ReplaceAllString(name, "claude-$1-$2-$3")
+	return claudeZero.ReplaceAllString(claudeDateSuffix.ReplaceAllString(name, ""), "$1")
 }
 
 type ClaudeRecord struct {
@@ -121,7 +130,8 @@ func priceClaude(r ClaudeRecord, overrides []DatedOverride, loc *time.Location) 
 			return unpriced("unknown_speed", "未知速度模式，未猜測加價")
 		}
 		switch r.Geo {
-		case "global":
+		// Models from before the choice of a region report "not_available".
+		case "global", "not_available":
 		case "us":
 			factor *= 1.1
 		default:
@@ -144,7 +154,7 @@ func loadClaude(ctx context.Context, db *ledgerDB, loc *time.Location) ([]Entry,
 	if err != nil {
 		return nil, err
 	}
-	overrides, err := db.overrides(ctx)
+	overrides, err := db.overrides(ctx, claudeRules)
 	if err != nil {
 		return nil, err
 	}
@@ -166,11 +176,9 @@ func loadClaude(ctx context.Context, db *ledgerDB, loc *time.Location) ([]Entry,
 			mode = model.ModeFast
 		}
 		out = append(out, Entry{
-			// The shown name, not the rate key: rows saved before names were
-			// lowercased keep the name they have always shown.
-			ID: "claude:" + r.ID, Session: r.Session, Timestamp: at, Model: canonicalModel(r.Model), Mode: mode,
+			ID: "claude:" + r.ID, Session: r.Session, Timestamp: at, Model: claudeCanonical(r.Model), Mode: mode,
 			Precision: r.Precision, TokenSource: r.TokenSource,
-			Usage: r.Totals.usage(), Price: priceClaude(r, overrides, loc), API: claudeAPI(r.Model),
+			Usage: r.Totals.usage(), Price: priceClaude(r, overrides, loc), API: claudeAPI(r),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Timestamp.Before(out[j].Timestamp) })
@@ -178,6 +186,12 @@ func loadClaude(ctx context.Context, db *ledgerDB, loc *time.Location) ([]Entry,
 }
 
 // claudeAPI reports a Claude Code request billed through an API. Claude Code
-// records neither the server it talks to nor how it signed in, so only a
-// relay's model name tells; other requests count as subscription.
-func claudeAPI(name string) bool { return pricing.RelayName(name, claudeRules.auto) }
+// records neither the server it talks to nor how it signed in, so only the
+// name of a relay's or a cloud's model tells, in the request or in the answer;
+// other requests count as subscription.
+func claudeAPI(r ClaudeRecord) bool {
+	return slices.ContainsFunc([]string{r.Model, r.SelectedModel, r.ReportedModel}, func(name string) bool {
+		name = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), "[1m]")
+		return claudeBedrock.MatchString(name) || claudeVertex.MatchString(name) || pricing.RelayName(name, claudeRules.auto)
+	})
+}

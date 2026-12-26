@@ -87,7 +87,7 @@
   $("#checkUpdates").addEventListener("click", () => action("check", {}));
   $("#autoCheckUpdates").addEventListener("change", (event) => action("preferences", { auto_check: event.target.checked }));
   $("#updateDownloadDir").addEventListener("input", () => { directoryDirty = true; render(); });
-  $("#updateDownloadDir").addEventListener("keydown", (event) => { if (event.key === "Enter" && directoryDirty && !pending && !busy()) { event.preventDefault(); action("preferences", {download_dir: $("#updateDownloadDir").value}); } });
+  $("#updateDownloadDir").addEventListener("keydown", (event) => { if (event.key === "Enter" && !event.isComposing && directoryDirty && !pending && !busy()) { event.preventDefault(); action("preferences", {download_dir: $("#updateDownloadDir").value}); } });
   $("#saveUpdateDirectory").addEventListener("click", () => action("preferences", {download_dir: $("#updateDownloadDir").value}));
   $("#resetUpdateDirectory").addEventListener("click", () => action("preferences", {download_dir: ""}));
   $("#openUpdateDirectory").addEventListener("click", () => action("open-directory", {}));

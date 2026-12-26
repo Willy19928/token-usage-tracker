@@ -18,11 +18,11 @@ func TestURI(t *testing.T) {
 		t.Fatalf("uri = %q", got)
 	}
 	if runtime.GOOS == "windows" {
-		if got := uri(`\\server\share\usage.sqlite`, ""); got != "file://server/share/usage.sqlite" {
+		if got := uri(`\\server\share\usage.sqlite`, ""); got != "file:////server/share/usage.sqlite" {
 			t.Fatalf("UNC uri = %q", got)
 		}
 		for path, want := range map[string]string{
-			`\\?\C:\data\usage.sqlite`: "file:///C:/data/usage.sqlite", `\\?\UNC\server\share\usage.sqlite`: "file://server/share/usage.sqlite",
+			`\\?\C:\data\usage.sqlite`: "file:///C:/data/usage.sqlite", `\\?\UNC\server\share\usage.sqlite`: "file:////server/share/usage.sqlite",
 		} {
 			if got := uri(path, ""); got != want {
 				t.Fatalf("uri of %s = %q", path, got)

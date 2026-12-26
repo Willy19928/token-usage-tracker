@@ -197,7 +197,7 @@ func TestOpenEndsReadingsAtTheReset(t *testing.T) {
 			('antigravity','a','3p-5h',300,50,100000,90000),('antigravity','a','3p-5h',300,60,100000,100300),('antigravity','a','3p-5h',300,30,200000,190000),
 			('antigravity','a','3p-5h',300,50,300000,300000),('antigravity','a','3p-5h',300,65,400000,399000),('antigravity','a','3p-5h',300,66,400003,400050),
 			('antigravity','a','3p-5h',300,60,500000,490000)`,
-		`DELETE FROM meta WHERE key='readings_end_within_their_window'`)
+		`DELETE FROM meta WHERE key='readings_end_by_their_windows_reset'`)
 	for range 2 {
 		st.Close()
 		if st, err = Open(dir); err != nil {
@@ -305,7 +305,7 @@ func TestSplitWindowsKeepTheirPlan(t *testing.T) {
 		`INSERT INTO readings(provider,account,plan,limit_key,label,window_minutes,used_percent,resets_at,observed_at) VALUES
 			('antigravity','a','Pro','gemini-weekly','Old',10080,99,1000000,600000),('antigravity','a','Pro','gemini-weekly','Old',10080,5,1000000,650000),
 			('antigravity','a','Ultra','gemini-weekly','New',10080,40,1000000,700000),('antigravity','a','Ultra','gemini-weekly','New',10080,1,1000000,1000100)`,
-		`DELETE FROM meta WHERE key IN ('readings_end_within_their_window','antigravity_early_resets_split')`)
+		`DELETE FROM meta WHERE key IN ('readings_end_by_their_windows_reset','antigravity_early_resets_split')`)
 	st.Close()
 	if st, err = Open(dir); err != nil {
 		t.Fatal(err)
@@ -413,7 +413,7 @@ func openMigrated(t *testing.T, repair string, rows ...string) (windows, reading
 // reading before it, which tells nothing of the window since. What 1.2.4 made
 // of it is put right.
 func TestOpenKeepsTheReadingBeforeAnEarlyResetApart(t *testing.T) {
-	const repair = "readings_end_within_their_window"
+	const repair = "readings_end_by_their_windows_reset"
 	ahead := time.Now().Add(24 * time.Hour).Unix()
 	const windows = `INSERT INTO windows(provider,account,limit_key,window_minutes,resets_at,first_seen,last_seen,max_percent,last_percent,started_at,ended_at,reset_early) VALUES `
 	const readings = `INSERT INTO readings(provider,account,limit_key,window_minutes,used_percent,resets_at,observed_at) VALUES `
@@ -438,6 +438,10 @@ func TestOpenKeepsTheReadingBeforeAnEarlyResetApart(t *testing.T) {
 			fmt.Sprintf(`('antigravity','a','k',10080,%[1]d,710000,%[1]d,40,40,0,0,0)`, ahead),
 			fmt.Sprintf(`('antigravity','a','k',10080,30,%[1]d,710000),('antigravity','a','k',10080,40,%d,%[1]d)`, ahead, ahead+5),
 			"k:710000-710000 40/30", "k:30@710000"},
+		"a reading far past the reset copies of the window share": {
+			`('codex','a','k',10080,900000,500000,900000,30,30,0,0,0)`,
+			`('codex','a','k',10080,30,900000,900150)`,
+			"k:500000-900000 30/30", "k:30@900000"},
 		"use given back before the window was over": {
 			`('antigravity','a','k',10080,900000,710000,720000,50,30,0,0,0)`,
 			`('antigravity','a','k',10080,30,900000,720000)`,
@@ -569,6 +573,60 @@ func TestReadingAfterTheResetOfAWindowOfUnknownLength(t *testing.T) {
 					t.Errorf("%s: %v then %v keeps %v, %v; want %v", name, a.UsedPercent, b.UsedPercent, got, err, want.UsedPercent)
 				}
 			}
+		}
+	}
+}
+
+// Copies of one window can drift apart by more than the tolerance from first to
+// last. What was read of any of them ends at the reset they come to share.
+func TestMergedCopiesEndAtTheResetTheyShare(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	const reset = 1000000
+	others := []string{HistoryPrefix + "plus:1", HistoryPrefix + "plus:2"}
+	for i, account := range append([]string{"a"}, others...) {
+		if err := st.Observe(ctx, Observation{Provider: Codex, Account: account, Key: "w", WindowMinutes: 300, UsedPercent: float64(10 * (i + 1)),
+			ResetsAt: time.Unix(reset+80*int64(i), 0), ObservedAt: time.Unix(reset-10+80*int64(i), 0)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := sqlitedb.Tx(ctx, st.db, func(tx *sql.Tx) error { return mergeAccounts(ctx, tx, "a", others) }); err != nil {
+		t.Fatal(err)
+	}
+	got, err := sqlitedb.Column[string](ctx, st.db, `SELECT 'reading '||observed_at||' '||CAST(used_percent AS INT) FROM readings
+		UNION ALL SELECT 'window '||last_seen||' '||resets_at||' '||CAST(last_percent AS INT) FROM windows`)
+	if want := []string{"reading 999990 10", "reading 1000000 30", "window 1000000 1000000 30"}; err != nil || !slices.Equal(got, want) {
+		t.Errorf("merged to %q, %v; want %q", got, err, want)
+	}
+}
+
+// A late reading of the window an early reset ended, whether it tells an
+// earlier reset or was made before, takes no part in what is read now. The
+// limit was still reported.
+func TestReadingsBeforeAnEarlyResetAreNotTheLatest(t *testing.T) {
+	ctx := context.Background()
+	const reset = 1000000
+	for name, late := range map[string]Observation{
+		"made before it":        {UsedPercent: 95, ResetsAt: time.Unix(reset, 0), ObservedAt: time.Unix(900000, 0)},
+		"made the second it is": {UsedPercent: 95, ResetsAt: time.Unix(reset, 0), ObservedAt: time.Unix(910000, 0)},
+		"of a reset before it":  {UsedPercent: 95, ResetsAt: time.Unix(909950, 0), ObservedAt: time.Unix(930000, 0)},
+	} {
+		st := openTestStore(t)
+		resets := int64(reset)
+		if late.ResetsAt.Unix() < resets {
+			resets = 910050
+		}
+		execAll(t, st, fmt.Sprintf(`INSERT INTO windows(provider,account,limit_key,window_minutes,resets_at,first_seen,last_seen,max_percent,last_percent,started_at,ended_at,reset_early)
+			VALUES('antigravity','a','w',10080,%[1]d,800000,910000,97,97,0,910000,1),('antigravity','a','w',10080,%[1]d,910010,910020,5,5,910000,0,0)`, resets),
+			fmt.Sprintf(`INSERT INTO latest(provider,account,limit_key,window_minutes,used_percent,resets_at,observed_at,reported_at) VALUES('antigravity','a','w',10080,5,%d,910020,910020)`, resets))
+		late.Provider, late.Account, late.Key, late.WindowMinutes = Antigravity, "a", "w", 10080
+		if err := st.Observe(ctx, late); err != nil {
+			t.Fatal(err)
+		}
+		got, err := sqlitedb.Column[string](ctx, st.db, `SELECT CAST(used_percent AS INT)||' '||observed_at||' '||reported_at FROM latest
+			UNION ALL SELECT CAST(max_percent AS INT)||'/'||CAST(last_percent AS INT)||' '||last_seen FROM windows UNION ALL SELECT 'read' FROM readings`)
+		if want := []string{fmt.Sprintf("5 910020 %d", max(910020, late.ObservedAt.Unix())), "97/97 910000", "5/5 910020"}; err != nil || !slices.Equal(got, want) {
+			t.Errorf("%s: %q, %v; want %q", name, got, err, want)
 		}
 	}
 }

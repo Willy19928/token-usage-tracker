@@ -143,3 +143,36 @@ func TestLoadDropsOverridesForModelsThatGainedBuiltInPrices(t *testing.T) {
 		t.Fatal("a new override for a built-in model must still be refused")
 	}
 }
+
+// Every name the service keeps in its folder is known, also in one that an
+// earlier version left without its marker; anything else is not its own.
+func TestResolvePathsKnowsTheServiceFolder(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TOKEN_USAGE_HOME", dir)
+	for _, name := range []string{"codex", "downloads", "limits"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := ResolvePaths(); err != nil {
+		t.Errorf("the service's own folder is refused: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "photos"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolvePaths(); err == nil {
+		t.Error("a folder with something else in it is taken")
+	}
+}
+
+// Windows' Notepad and PowerShell can save a file with a byte order mark.
+func TestLoadReadsAFileWithAByteOrderMark(t *testing.T) {
+	dir := t.TempDir()
+	paths := Paths{StateDir: dir, ConfigPath: filepath.Join(dir, "config.json")}
+	if err := os.WriteFile(paths.ConfigPath, []byte("\ufeff"+`{"listen_address":"127.0.0.1","port":45678}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := Load(paths); err != nil || cfg.Port != 45678 {
+		t.Errorf("port %d, %v", cfg.Port, err)
+	}
+}

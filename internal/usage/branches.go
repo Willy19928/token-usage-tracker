@@ -34,7 +34,7 @@ func (f *fileScan) reconcileSessionSnapshot(ctx context.Context, snap tokenSnaps
 	if !sessionScoped(cursor) || !snap.request {
 		return false, nil
 	}
-	if err := f.ensureSessionPoints(ctx); err != nil {
+	if err := f.ensureSessionPoints(ctx, cursor.SessionID); err != nil {
 		return false, err
 	}
 	detached := cursor.InheritedBaseline || snap.previous.IsZero() || !snap.state.MonotonicFrom(snap.previous)
@@ -118,8 +118,7 @@ func (f *fileScan) recordCounted(ctx context.Context, snap tokenSnapshot) error 
 
 // ensureSessionPoints records, once per session, the snapshots of the
 // session's files that were read before session points existed.
-func (f *fileScan) ensureSessionPoints(ctx context.Context) error {
-	session := f.cursor.SessionID
+func (f *fileScan) ensureSessionPoints(ctx context.Context, session string) error {
 	if f.pointsReady[session] {
 		return nil
 	}

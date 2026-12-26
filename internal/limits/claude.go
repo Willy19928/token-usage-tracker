@@ -112,10 +112,6 @@ func (c *ClaudeCollector) statePath() string { return c.configFile("", ".claude.
 // localAccount reads the signed-in account Claude Code keeps in its state
 // file. Only the account's identity and plan are read.
 func (c *ClaudeCollector) localAccount() (Account, bool) {
-	data, err := os.ReadFile(c.statePath())
-	if err != nil {
-		return Account{}, false
-	}
 	var state struct {
 		OAuthAccount struct {
 			AccountUUID      string `json:"accountUuid"`
@@ -126,7 +122,7 @@ func (c *ClaudeCollector) localAccount() (Account, bool) {
 			SeatTier         any    `json:"seatTier"`
 		} `json:"oauthAccount"`
 	}
-	if json.Unmarshal(data, &state) != nil || state.OAuthAccount.AccountUUID == "" {
+	if fspath.ReadJSON(c.statePath(), &state) != nil || state.OAuthAccount.AccountUUID == "" {
 		return Account{}, false
 	}
 	a := state.OAuthAccount
@@ -578,15 +574,10 @@ func saveClaudeLogin(path string, file map[string]any, pending *claudePending) (
 }
 
 func readClaudeCredentials(path string) (map[string]any, map[string]any, error) {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil, ErrClaudeSignedOut
-	}
-	if err != nil {
-		return nil, nil, err
-	}
 	var file map[string]any
-	if err := json.Unmarshal(data, &file); err != nil {
+	if err := fspath.ReadJSON(path, &file); errors.Is(err, os.ErrNotExist) {
+		return nil, nil, ErrClaudeSignedOut
+	} else if err != nil {
 		return nil, nil, fmt.Errorf("claude credentials: %w", err)
 	}
 	oauth, ok := file["claudeAiOauth"].(map[string]any)

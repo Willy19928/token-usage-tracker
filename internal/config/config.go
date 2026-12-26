@@ -143,7 +143,7 @@ func Portable() bool {
 // folder, besides those named .token-usage-*.
 var stateNames = []string{
 	"bin", "config.json", "daemon.log",
-	"codex", "claude", "antigravity", "limits",
+	"codex", "claude", "antigravity", "limits", "downloads",
 	"token-usage.pid", "token-usage-start.vbs",
 }
 
@@ -178,15 +178,10 @@ func EnsurePrivateDir(path string) error {
 
 func Load(paths Paths) (Config, error) {
 	cfg := Default()
-	data, err := os.ReadFile(paths.ConfigPath)
-	if errors.Is(err, os.ErrNotExist) {
+	if err := fspath.ReadJSON(paths.ConfigPath, &cfg); errors.Is(err, os.ErrNotExist) {
 		return cfg, nil
-	}
-	if err != nil {
-		return Config{}, err
-	}
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return Config{}, fmt.Errorf("解析 %s: %w", paths.ConfigPath, err)
+	} else if err != nil {
+		return Config{}, fmt.Errorf("讀取 %s: %w", paths.ConfigPath, err)
 	}
 	if cfg.ListenAddress == "" {
 		cfg.ListenAddress = "127.0.0.1"

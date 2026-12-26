@@ -12,7 +12,7 @@ type Rate struct {
 	Model                 string // the built-in model it is priced as, or the user's own
 	Input, Cached, Output int64
 	CacheWrite            *int64 // nil when no price is known
-	Fast                  multiple
+	Fast, Ultrafast       multiple
 }
 
 // free says whether a model costs nothing, whatever it is used for.
@@ -34,7 +34,7 @@ func Resolve(name string, overrides map[string]Override) (Rate, bool) {
 		case override.Unpriced:
 			return Rate{}, false
 		case override.AliasOf == "":
-			// The user's own price has no Fast multiplier: none is guessed.
+			// The user's own price has no multiplier of a mode: none is guessed.
 			return newRate(CatalogEntry{Model: name, InputUSDPerMillion: override.InputUSDPerMillion,
 				CachedInputUSDPerMillion:     override.CachedInputUSDPerMillion,
 				CacheWriteInputUSDPerMillion: override.CacheWriteInputUSDPerMillion, OutputUSDPerMillion: override.OutputUSDPerMillion})
@@ -53,7 +53,7 @@ func Resolve(name string, overrides map[string]Override) (Rate, bool) {
 // newRate reads the prices of a model, which are checked before they are
 // saved; ok is false when they cannot be read.
 func newRate(entry CatalogEntry) (rate Rate, ok bool) {
-	rate = Rate{Model: entry.Model, Fast: entry.Fast}
+	rate = Rate{Model: entry.Model, Fast: entry.Fast, Ultrafast: entry.Ultrafast}
 	for _, price := range []struct {
 		text string
 		nano *int64

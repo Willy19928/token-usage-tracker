@@ -25,6 +25,9 @@ type Scanner struct {
 	pointsUnreadable map[string]bool
 	// refused are the files that need a rebuild, as they were when read.
 	refused map[string]fileVersion
+	// pending are the files that did not show yet where their own records
+	// begin, as they were when read.
+	pending map[string]fileVersion
 }
 
 type ScanResult struct {
@@ -69,7 +72,7 @@ func (s *Scanner) Scan(ctx context.Context, homes []string, rebuild bool) (ScanR
 			return ScanResult{}, err
 		}
 		// Everything is read again from the start.
-		s.pointsUnreadable, s.refused = nil, nil
+		s.pointsUnreadable, s.refused, s.pending = nil, nil, nil
 	}
 	pass := scanPass{Scanner: s, result: ScanResult{Homes: len(homes)}, homeOf: map[string]string{}}
 	var err error

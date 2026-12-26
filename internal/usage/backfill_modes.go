@@ -350,7 +350,7 @@ func (b *modeBackfill) save(ctx context.Context) error {
 	}
 	b.lastTurnMode = turnTier{}
 	for id, usage := range b.copies {
-		if err := b.store.DeleteCopiedEvent(ctx, id, cursor.SessionID, usage); err != nil {
+		if err := b.store.CutCopiedEvent(ctx, id, cursor.SessionID, usage, model.TokenUsage{}); err != nil {
 			return err
 		}
 	}

@@ -171,7 +171,7 @@ func loadAntigravity(ctx context.Context, db *ledgerDB, loc *time.Location) ([]E
 			saved = append(saved, s)
 		}
 	}
-	overrides, err := db.overrides(ctx)
+	overrides, err := db.overrides(ctx, antigravityRules)
 	if err != nil {
 		return nil, err
 	}

@@ -109,7 +109,7 @@ func TestAntigravityWithoutASummaryReadsModels(t *testing.T) {
 	for _, c := range []struct {
 		status    int
 		hadBefore bool
-	}{{http.StatusNotFound, false}, {http.StatusNotImplemented, true}, {http.StatusInternalServerError, false}} {
+	}{{http.StatusNotFound, false}, {http.StatusMethodNotAllowed, true}, {http.StatusNotImplemented, true}, {http.StatusInternalServerError, false}} {
 		r := newAntigravityRig(t)
 		r.models, r.summary = argonModels, weeklySummary
 		want := "gemini-4-argon:10080=30 "

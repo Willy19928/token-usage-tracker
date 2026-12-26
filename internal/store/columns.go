@@ -1,6 +1,7 @@
 package store
 
 import (
+	"slices"
 	"strings"
 
 	"tokenusage/internal/model"
@@ -30,20 +31,33 @@ func eachToken(expression func(column string) string) string {
 
 var (
 	// tokenSQL are the counts of the event e, tokenSumSQL those of all events
-	// e, and modeSumSQL the fast and the unknown part of these.
+	// e, and modeSumSQL the parts of these modeParts tells.
 	tokenSQL    = eachToken(func(c string) string { return "e." + c })
 	tokenSumSQL = eachToken(func(c string) string { return "COALESCE(SUM(e." + c + "),0)" })
-	modeSumSQL  = eachToken(modeSum(model.ModeFast)) + "," + eachToken(modeSum(model.ModeUnknown))
+	modeSumSQL  = modeSums()
 )
 
-func modeSum(mode string) func(string) string {
-	return func(c string) string {
-		return "COALESCE(SUM(CASE WHEN e.service_mode='" + mode + "' THEN e." + c + " ELSE 0 END),0)"
+// acceleratedSQL holds for the events e that were sped up.
+const acceleratedSQL = "e.service_mode IN ('fast','ultrafast')"
+
+// modeParts are the parts of the usage by mode that are added up, in the order
+// modeDest reads them.
+var modeParts = []struct{ name, where string }{
+	{"fast", acceleratedSQL}, {"ultrafast", "e.service_mode='ultrafast'"}, {"unknown", "e.service_mode='unknown'"},
+}
+
+func modeSums() string {
+	sums := make([]string, len(modeParts))
+	for i, part := range modeParts {
+		sums[i] = eachToken(func(c string) string {
+			return "COALESCE(SUM(CASE WHEN " + part.where + " THEN e." + c + " ELSE 0 END),0)"
+		})
 	}
+	return strings.Join(sums, ",")
 }
 
 func modeDest(m *model.ModeUsage) []any {
-	return append(tokenDest(&m.Fast), tokenDest(&m.Unknown)...)
+	return slices.Concat(tokenDest(&m.Fast), tokenDest(&m.Ultrafast), tokenDest(&m.Unknown))
 }
 
 // row gathers the destinations of one row: single values, and lists such as

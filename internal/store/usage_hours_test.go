@@ -98,6 +98,13 @@ func TestUntilWithinASecondIncludesIt(t *testing.T) {
 			t.Errorf("until %v: %d, %v, want %d", until, got.GrandTotal, err, want)
 		}
 	}
+	// The two sides of any moment have each event once.
+	for since, want := range map[time.Time]int64{at: 5, at.Add(500 * time.Millisecond): 0} {
+		got, err := st.Summary(ctx, model.Filter{Since: since})
+		if err != nil || got.GrandTotal != want {
+			t.Errorf("since %v: %d, %v, want %d", since, got.GrandTotal, err, want)
+		}
+	}
 }
 
 // An event without a time belongs to no hour, whatever the zone; one an

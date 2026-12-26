@@ -59,7 +59,11 @@ var (
 	//      parent's turns do not tell their start.
 	BackfillModes = Backfill{"mode_file_backfills", "mode_backfill_version", "10"}
 
-	backfills = []Backfill{BackfillRelationships, BackfillProviders, BackfillPlans, BackfillModes}
+	// BackfillHistories takes back the history that versions before 1.3.0
+	// counted again in a file that goes on from another one.
+	BackfillHistories = Backfill{table: "history_backfills"}
+
+	backfills = []Backfill{BackfillRelationships, BackfillProviders, BackfillPlans, BackfillModes, BackfillHistories}
 )
 
 // reset forgets which files were read when that was by other rules.

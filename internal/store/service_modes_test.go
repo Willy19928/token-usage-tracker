@@ -18,22 +18,23 @@ func TestServiceModeAggregatesFiltersAndPricing(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	for _, mode := range []string{"default", "priority", ""} {
+	for _, mode := range []string{"default", "priority", "ultrafast", ""} {
 		e := model.UsageEvent{ID: mode + "id", SessionID: "mixed", TurnID: mode, Model: "gpt-6-astra", Timestamp: time.Now(), Usage: model.TokenUsage{Input: 100, Output: 20, Total: 120}, Provenance: model.ProvenanceSessionJSONL, ServiceMode: model.ModeFromTier(mode, "jsonl_turn_context")}
 		if _, err := st.InsertEvent(ctx, e, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, tt := range []struct {
-		mode                          string
-		total, regular, fast, unknown int64
-	}{{"", 360, 240, 120, 120}, {"regular", 240, 240, 0, 120}, {"fast", 120, 0, 120, 0}, {"unknown", 120, 120, 0, 120}} {
+		mode                                     string
+		total, regular, fast, ultrafast, unknown int64
+	}{{"", 480, 240, 240, 120, 120}, {"regular", 240, 240, 0, 0, 120}, {"fast", 240, 0, 240, 120, 0},
+		{"fast_only", 120, 0, 120, 0, 0}, {"ultrafast", 120, 0, 120, 120, 0}, {"unknown", 120, 120, 0, 0, 120}} {
 		f := model.Filter{Mode: tt.mode}
 		s, err := st.Summary(ctx, f)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if s.Usage.Total != tt.total || s.Modes.Regular.Total != tt.regular || s.Modes.Fast.Total != tt.fast || s.Modes.Unknown.Total != tt.unknown {
+		if s.Usage.Total != tt.total || s.Modes.Regular.Total != tt.regular || s.Modes.Fast.Total != tt.fast || s.Modes.Ultrafast.Total != tt.ultrafast || s.Modes.Unknown.Total != tt.unknown {
 			t.Fatalf("%s: %+v", tt.mode, s)
 		}
 		points, err := st.Timeseries(ctx, f, "hour")

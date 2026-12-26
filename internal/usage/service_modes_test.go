@@ -26,7 +26,7 @@ func TestDiagnosticModeParser(t *testing.T) {
 	}{
 		{`Some(Some("priority"))`, model.ModeFast, true}, {`Some(Some("fast"))`, model.ModeFast, true},
 		{`Some(Some("default"))`, model.ModeStandard, true}, {`Some(None)`, model.ModeStandard, true},
-		{`None`, "", false}, {`Some(Some("ultrafast"))`, model.ModeUnknown, true},
+		{`None`, "", false}, {`Some(Some("ultrafast"))`, model.ModeUltrafast, true}, {`Some(Some("slow"))`, model.ModeUnknown, true},
 	} {
 		t.Run(tt.tier, func(t *testing.T) {
 			turn, m, ok := parseDiagnosticMode(diagnosticFixture("turn", tt.tier))

@@ -9,7 +9,7 @@
 - **只存計數**：Claude Code 與 Antigravity 帳本只保存模型、時間、Token 分類、雜湊後的對話與來源識別，以及來源行號。Codex 統計另外保存 Codex 自己記錄的對話標題與專案路徑。三者都不保存回覆、思考內容或工具輸出。
 - **不猜測**：缺少穩定身份、格式不符或計數互相矛盾的紀錄不匯入，並在頁面上提示。
 - **時間區間**：自訂區間包含開始時刻、不包含結束時刻，以頁尾顯示的計量時區解釋。
-- **Token 分類**：在網頁與匯出中，Cached Input 與 Cache Write 是 Input 的子集，Reasoning 是 Output 的子集，Total 不會重複加總。
+- **Token 分類**：在網頁與匯出中，Cached Input 與 Cache Write 是 Input 的子集，Reasoning 是 Output 的子集，Total 不會重複加總。快取命中率是 Cached Input ÷ Input，取到小數第二位、不進位。
 
 ## 中轉站模型名稱與計費方式
 
@@ -21,7 +21,7 @@
 2. 從完整名稱開始，依序去掉開頭到下一個 `-`、`_` 或 `.` 為止的文字，取第一個（也就是最長的）認得的內建模型名稱。
 3. 名稱只是「以內建模型開頭」的不對應，例如 `gpt-6.1-sol-mini` 可能是另一個模型；`codex-auto-review` 的零價規則不會被對應。
 
-自動對應的模型按對應模型的價格計算：Claude Code 與 Antigravity 依每筆請求當天的日期費率，也套用快速模式、地區與長上下文規則；Codex 也套用 Fast 額度倍率。「定價設定」的「檢視自動對應價格」列出目前自動對應的模型、對應到的模型與今天適用的價格。
+自動對應的模型按對應模型的價格計算：Claude Code 與 Antigravity 依每筆請求當天的日期費率，也套用快速模式、地區與長上下文規則；Codex 也套用 Fast 與 Ultrafast 額度倍率。「定價設定」的「檢視自動對應價格」列出目前自動對應的模型、對應到的模型與今天適用的價格。
 
 手動設定一律優先：按「移除自動對應」後，可以改成對應到其他內建模型、填寫自訂單價或保持未定價；保持未定價會存成一筆設定，所以不會再被自動對應回去。手動設定旁的「恢復自動對應」會刪除這個模型的手動設定。
 
@@ -30,7 +30,7 @@
 篩選面板的「計費」可以只看訂閱或只看 API（中轉站、API 金鑰等按 Token 計費的服務）的用量：
 
 - **Codex**：每次回應的用量紀錄附有額度資訊，其中的 `plan_type` 是服務這次請求的 ChatGPT 方案。回合內的回應有方案（例如 `plus`、`team`）算訂閱；沒有方案、也沒有任何額度視窗與 credits 的算 API。沒有方案但帶有訂閱額度視窗的回應（例如訂閱帳號的自動審查）改用下面的備用規則；透過中轉站轉送、但回傳了方案的請求也算訂閱。沒有額度資訊的回合才改看對話記錄的 `model_provider` 與模型名稱：服務商不是 `openai`，或模型名稱像中轉站（含 `/`、`:`，或可以自動對應）算 API，其他算訂閱。`model_provider` 只在對話建立時記錄一次，之後換服務商不會更新，Codex 也會改寫它，所以只作為備用。原始檔已刪除的舊紀錄無法重讀，只能用備用規則。
-- **Claude Code**：對話紀錄沒有記錄連線的伺服器，也沒有記錄登入方式，只能看模型名稱：名稱像中轉站的算 API，其他算訂閱。直接使用官方模型名稱的中轉站，或用官方 API 金鑰的請求，會被算成訂閱。
+- **Claude Code**：對話紀錄沒有記錄連線的伺服器，也沒有記錄登入方式，只能看請求與回應裡的模型名稱：其中一個像中轉站，或是 Amazon Bedrock、Google Vertex AI 的寫法（例如 `us.anthropic.claude-opus-4-8-v1:0`、`claude-opus-4-5@20251101`）就算 API，其他算訂閱。直接使用官方模型名稱的中轉站，或用官方 API 金鑰的請求，會被算成訂閱。
 - **Antigravity**：一律算訂閱。
 
 篩選只影響顯示哪些用量，不讀取、也不顯示中轉站的餘額或額度。
@@ -47,7 +47,7 @@ Codex 會把較舊的對話壓縮成同名的 `.jsonl.zst` 並刪除原檔。程
 
 - 新格式紀錄以 `token_usage_record` 為準，依對話與 `response_id` 去重，並用 `turn_token_usage` 核對已入帳的增量；一般回應與壓縮請求都會計入。
 - 沒有獨立請求紀錄的舊格式以累計值差分計算；重送舊快照或從中途恢復時只計新增部分。
-- 一個 JSONL 的所屬對話由第一筆 `session_meta` 決定。Fork 檔案中複製進來的父對話歷史只作為基準，不算成子對話的新用量。
+- 一個 JSONL 的所屬對話由第一筆 `session_meta` 決定。Fork 檔案中複製進來的父對話歷史只作為基準，不算成子對話的新用量；檔案只註明接續哪個檔案（`history_base`）、沒有複製歷史時，內容全部是自己的用量。
 - 同一個對話可能分散在多個 JSONL：繼續對話、復原上一步、還原檢查點時，Codex 都會用同一個對話 id 寫新檔案。累計值以整個對話為範圍時，程式會記下已計入的每個累計狀態（`session_points`），每筆快照依序判斷：
   - 同一個請求（累計值和 `last_token_usage` 都相同）已經計入過：是恢復時帶回的舊狀態，不再計入。
   - 請求的起點（累計值減 `last_token_usage`）是已計入的狀態：是從那一點送出的新請求（例如復原後重新送出），計入 `last_token_usage`，屬於確定的數字。
@@ -66,7 +66,7 @@ Codex 會把較舊的對話壓縮成同名的 `.jsonl.zst` 並刪除原檔。程
 ### 計價
 
 - 使用內建的 OpenAI Standard 文字價格表（USD／每 100 萬 Token），Cached Input 與 Cache Write 從 Input 扣除後分別計價，Reasoning 已包含在 Output 中。
-- 明確標記為 Fast 的用量，費用按 Codex 額度倍率折算：GPT-6.1 Sol／Terra、GPT-6 Astra／Sol／Luna、GPT-5.6 系列與 GPT-5.5 為 2.5 倍，GPT-6.3 Astra、GPT-6.2 Astra／Sol 與 GPT-5.4 為 2 倍。沒有已確認倍率的模型會標為未定價。Token 數本身不乘倍率。
+- 明確標記為 Fast 的用量，費用按 Codex 額度倍率折算：GPT-6.1 Sol／Terra、GPT-6 Astra／Sol／Luna、GPT-5.6 系列與 GPT-5.5 為 2.5 倍，GPT-6.3 Astra、GPT-6.2 Astra／Sol 與 GPT-5.4 為 2 倍。標記為 Ultrafast 的用量，GPT-6.2 Astra／Sol 為 6 倍，GPT-6 Astra 與 GPT-6.1 Sol 為 8 倍；統計中的「Fast + Ultrafast」包含兩者。沒有已確認倍率的模型會標為未定價。Token 數本身不乘倍率。
 - `codex-auto-review` 預設以零元計算，Token 照常統計；可以在「定價設定」覆寫。
 - 可在「定價設定」把內部模型指定為某個內建模型的別名、填入自訂單價，或把會自動對應的模型保持未定價（`{ "unpriced": true }`）。內建模型不能覆寫；以前替尚未定價的模型填的自訂單價，在新版加入該模型的官方價格後會被略過，改用官方價格。設定存在 `config.json` 的 `pricing_overrides`：
 
@@ -95,7 +95,7 @@ Codex 會把較舊的對話壓縮成同名的 `.jsonl.zst` 並刪除原檔。程
 - 每個請求以「message ID＋request ID」識別；沒有 request ID 時改用「對話＋message ID」。同一請求的多個內容區塊、跨檔複製只計一次；同一請求出現多個版本時取各分類都不小於前者的完整值。
 - 子代理（sidechain）檔案中重播的父對話訊息不重複計算；已存在的這類舊紀錄會標記排除並保留稽核紀錄。
 - `advisor_message` 迭代以自己的模型另外記一筆，一般迭代不重複加總。最上層的 Token 計數全為 0、實際用量只記在一般迭代（`message`）時，改用這些迭代的加總。
-- 模型以當次選擇為準（有 `requestedModel` 時），版本寫法統一，例如 `claude-opus-5.5` 與 `claude-opus-5-5` 視為同一模型。
+- 模型以當次選擇為準（有 `requestedModel` 時），版本寫法統一，例如 `claude-opus-5.5` 與 `claude-opus-5-5` 視為同一模型；日期、長上下文標記 `[1m]` 與 Bedrock、Vertex AI 加上的文字都會去掉，並依 Anthropic 的費率計價。
 
 ### Token 分類
 
@@ -117,15 +117,17 @@ Codex 會把較舊的對話壓縮成同名的 `.jsonl.zst` 並刪除原檔。程
 | claude-opus-4-8 | 推出時起 | 5 | 25 | 0.50 | 6.25 | 10 |
 | claude-opus-4-7 | 推出時起 | 5 | 25 | 0.50 | 6.25 | 10 |
 | claude-opus-4-6 | 2026-02-05 | 5 | 25 | 0.50 | 6.25 | 10 |
+| claude-opus-4-5 | 推出時起 | 5 | 25 | 0.50 | 6.25 | 10 |
+| claude-opus-4-1、claude-opus-4 | 推出時起 | 15 | 75 | 1.50 | 18.75 | 30 |
 | claude-sonnet-5 | 推出時起 | 2 | 10 | 0.20 | 2.50 | 4 |
-| claude-sonnet-4-6 | 推出時起 | 3 | 15 | 0.30 | 3.75 | 6 |
+| claude-sonnet-4-6、claude-sonnet-4-5、claude-sonnet-4 | 推出時起 | 3 | 15 | 0.30 | 3.75 | 6 |
 | claude-haiku-4-5 | 推出時起 | 1 | 5 | 0.10 | 1.25 | 2 |
 | claude-opus-5-5 | 2026-09-22 | 4 | 20 | 0.20 | 5 | 8 |
 | claude-sonnet-5-5 | 2026-09-28 | 2 | 10 | 0.10 | 2.50 | 4 |
 | claude-haiku-5-5（單次輸入 ≤ 100,000） | 2026-10-07 | 0.10 | 0.50 | 0.01 | 0.125 | 0.20 |
 | claude-haiku-5-5（單次輸入 > 100,000） | 2026-10-07 | 0.50 | 2.50 | 0.05 | 0.625 | 1 |
 
-- 快速模式為 2 倍（Fable 5.2、Mythos 5.2、Opus 5.6、Opus 5.5、Opus 5、Opus 4.8），美國推論地區為 1.1 倍。
+- 快速模式為 2 倍（Fable 5.2、Mythos 5.2、Opus 5.6、Opus 5.5、Opus 5、Opus 4.8），美國推論地區為 1.1 倍；較早的模型沒有推論地區可選（`not_available`），不加價。
 - Claude Code 在本機產生、未呼叫 API 的訊息（模型標示為 `<synthetic>`）不列入統計。
 - 可在「定價設定」的 Claude Code 頁把模型對應到內建模型（依該模型的日期費率與倍率計算）、保持未定價，或填入自訂單價（含 1 小時快取寫入）並指定生效日、結束日（不含）與提示門檻。手動設定優先於內建費率與自動對應；手動單價不再套用快速模式與地區倍率；在填寫的日期以外，內建模型改用內建費率，其他模型保持未定價。設定存在 Claude 帳本的 `pricing-overrides`。
 - 生效日之前的用量、未知速度模式、未知推論地區，或缺少快取時效的紀錄，都標為未定價，不拿現在的價格回推。
@@ -156,7 +158,7 @@ Codex 會把較舊的對話壓縮成同名的 `.jsonl.zst` 並刪除原檔。程
 
 ### 模型歸屬
 
-步驟在資料庫記錄的選擇標籤優先，其次是資料庫記錄的服務模型 ID；兩者都沒有時，沿用同一對話目前的模型，也就是前一步的模型，或之後在 transcript「Model Selection」設定變更中選的模型。路由模型 `gemini-pro-default` 沒有指明模型，採用最近一次的選擇。名稱統一成小寫並去掉思考等級，例如「Gemini 3.1 Pro (High)」記為 `gemini-3.1-pro`；服務模型 ID 的 `-s`、`-trial` 後綴也會去掉，例如 `gemini-4-argon-s` 記為 `gemini-4-argon`。
+步驟在資料庫記錄的選擇標籤優先，其次是資料庫記錄的服務模型 ID；兩者都沒有時，沿用同一對話目前的模型，也就是前一步的模型，或之後在 transcript「Model Selection」設定變更中選的模型。路由模型 `gemini-pro-default` 沒有指明模型，採用最近一次的選擇。名稱統一成小寫並去掉思考等級，例如「Gemini 3.1 Pro (High)」記為 `gemini-3.1-pro`；服務模型 ID 的 `-s`、`-trial`、`-preview` 後綴也會去掉，例如 `gemini-4-argon-s` 記為 `gemini-4-argon`。
 
 「Orchestrator (Carbon)」、「Orchestrator (Argon)」與「Orchestrator (Neon)」不是單一模型：括號裡的模型負責規劃與審查，Gemini 4 Hydrogen 負責實作。每一步依資料庫記錄的模型身分歸屬，模型 ID 含 `orchestrator` 的步驟記為規劃模型（`gemini-4-carbon`、`gemini-4-argon` 或 `gemini-4-neon`），含 `worker` 的步驟記為 `gemini-4-hydrogen`，各自依該模型的費率計價。
 
@@ -180,7 +182,13 @@ Codex 會把較舊的對話壓縮成同名的 `.jsonl.zst` 並刪除原檔。程
 | gemini-4-neon | 2027-01-12 | 3 | 15 | 0.15 | 3.75 |
 | gemini-helium | 2026-12-18 | 1.50 | 7.50 | 0.075 | 未確認 |
 | gemini-helium | 2027-01-12 | 1.50 | 7.50 | 0.075 | 1.875 |
+| gemini-2.5-flash-lite | 2025-07-22 | 0.10 | 0.40 | 0.01 | 未確認 |
+| gemini-3-flash | 2025-12-17 | 0.50 | 3 | 0.05 | 未確認 |
+| gemini-3.1-flash-lite | 2026-03-03 | 0.25 | 1.50 | 0.025 | 未確認 |
 | gemini-3.5-flash-lite | 2026-07-21 | 0.30 | 2.50 | 0.03 | 未確認 |
+| gemini-3.6-flash | 2026-07-21 | 1.50 | 7.50 | 0.15 | 未確認 |
+| gemini-3.6-flash | 2026-08-13 | 0.75 | 3.75 | 0.075 | 未確認 |
+| gemini-3.6-flash | 2027-01-01 | 1.50 | 7.50 | 0.15 | 未確認 |
 | gemini-3.8-flash | 2026-09-02 | 0.75 | 3.75 | 0.075 | 未確認 |
 | gemini-3.8-flash | 2027-01-01 | 1.50 | 7.50 | 0.15 | 未確認 |
 | claude-opus-5-6 | 推出時起 | 4 | 20 | 0.20 | 5 |

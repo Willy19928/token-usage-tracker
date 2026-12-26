@@ -156,3 +156,58 @@ func TestSessionOriginsArePutTogether(t *testing.T) {
 		}
 	}
 }
+
+// What earlier versions recorded takes the current rules once: a project has
+// one spelling of its drive letter, and Ultrafast is known where its tier was
+// kept.
+func TestEarlierRecordsAreRepaired(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "usage.sqlite")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tier := range []string{"ultrafast", "", "slow"} {
+		event := model.UsageEvent{ID: "e" + tier, SessionID: "s", TurnID: "t" + tier, Timestamp: time.Now(), CodexHome: "home",
+			Usage: model.TokenUsage{Input: 10, Total: 10}, Provenance: model.ProvenanceSessionJSONL}
+		if _, err := st.InsertEvent(ctx, event, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.PutTurnModes(ctx, []TurnMode{{Home: "home", SessionID: "s", TurnID: "t" + tier, Mode: model.ModeFromTier(tier, "jsonl_turn_context")}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, statement := range append(eachTable(`UPDATE $ SET service_mode='unknown'`, "usage_events", "turn_service_modes"),
+		`UPDATE usage_events SET project_path='c:\work'`,
+		`INSERT INTO sessions(session_id,project_path) VALUES('s','d:/work'),('unix','/c:/work'),('share','\\server\work')`,
+		`DELETE FROM meta WHERE key IN ('project_drives','ultrafast_mode')`) {
+		if _, err := st.db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if st, err = Open(path); err != nil {
+			t.Fatal(err)
+		}
+		summary, err := st.Summary(ctx, model.Filter{Project: `c:\work`})
+		if err != nil || summary.Usage.Total != 30 || summary.Modes.Ultrafast.Total != 10 || summary.Modes.Fast.Total != 10 || summary.Modes.Unknown.Total != 20 {
+			t.Fatalf("summary %+v, %v", summary, err)
+		}
+		if values, err := st.Dimensions(ctx); err != nil || len(values.Projects) != 1 || values.Projects[0] != `C:\work` {
+			t.Fatalf("projects %q, %v", values.Projects, err)
+		}
+		for id, want := range map[string]string{"s": "D:/work", "unix": "/c:/work", "share": `\\server\work`} {
+			if got, err := st.Session(ctx, id); err != nil || got.ProjectPath != want {
+				t.Fatalf("session %s: %+v, %v", id, got, err)
+			}
+		}
+		var turns int
+		if err := st.db.QueryRow(`SELECT COUNT(*) FROM turn_service_modes WHERE service_mode='ultrafast'`).Scan(&turns); err != nil || turns != 1 {
+			t.Fatalf("%d turns, %v", turns, err)
+		}
+	}
+	defer st.Close()
+}

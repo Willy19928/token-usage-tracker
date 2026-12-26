@@ -1,6 +1,7 @@
 package usage
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -79,7 +80,7 @@ func (f *fileScan) tokenCount(ctx context.Context, payload eventPayload, at stri
 		return f.countedByRequests(ctx, f.snapshot(info, at, offset))
 	}
 	if opens {
-		if err := f.resumeRestartedCounter(ctx, info); err != nil {
+		if err := cmp.Or(f.openOnHistory(ctx, info), f.resumeRestartedCounter(ctx, info)); err != nil {
 			return err
 		}
 	}
@@ -163,6 +164,41 @@ func (f *fileScan) inheritTurnProgress(ctx context.Context) error {
 		cursor.InheritedBaseline = true
 	}
 	return nil
+}
+
+// openOnHistory starts the counter of a file that goes on from another one from
+// where that one's was: before the request its first token count reports or,
+// when the thread it was forked from counted that one already, as at a usage
+// limit, after it.
+func (f *fileScan) openOnHistory(ctx context.Context, info tokenInfo) error {
+	in, err := f.inspect(ctx)
+	if err != nil || !in.Owner.historyElsewhere() {
+		return err
+	}
+	base, err := f.historyBefore(ctx, in.ForkedFromID, info)
+	f.cursor.Cumulative, f.cursor.InheritedBaseline = base, !base.IsZero()
+	return err
+}
+
+// historyBefore is the state of the counter that the first token count of a
+// file going on from another one adds to, given the thread it was forked from.
+func (f *fileScan) historyBefore(ctx context.Context, parent string, info tokenInfo) (model.TokenUsage, error) {
+	total, last := info.Total.usage(), info.Last.usage()
+	base, request := requestOf(total, last)
+	if !request {
+		// Nothing tells that any of it is new.
+		return total, nil
+	}
+	if parent == "" {
+		return base, nil
+	}
+	if err := f.ensureSessionPoints(ctx, parent); err != nil {
+		return base, err
+	}
+	if known, err := f.store.SessionSnapshotKnown(ctx, parent, total, last); err != nil || !known {
+		return base, err
+	}
+	return total, nil
 }
 
 // resumeRestartedCounter starts the counter of a file from where the session's

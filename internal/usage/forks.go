@@ -131,6 +131,11 @@ func (in *rolloutInspection) read(env envelope, start, end int64) (settled bool)
 		if in.OwnerID == "" {
 			in.Owner, in.MetaAt = payload, env.Timestamp
 			in.OwnerID, in.ForkedFromID = payload.thread(), payload.ForkedFromID
+			if payload.historyElsewhere() {
+				// All that follows is its own.
+				in.ReplayOffset = end
+				return true
+			}
 			return in.ForkedFromID == ""
 		}
 		if thread := payload.thread(); thread != "" && thread != in.OwnerID &&

@@ -31,7 +31,7 @@ const validTime = (value) => {
   return Number.isFinite(time) && time > 0;
 };
 const limitPercentValue = (value) => Math.min(100, Math.max(0, Number(value) || 0));
-const limitPercent = (value) => `${i18n.formatNumber(limitPercentValue(value), { maximumFractionDigits: 1 })}%`;
+const limitPercent = (value) => `${i18n.formatNumber(belowFull(limitPercentValue(value)), { maximumFractionDigits: 1 })}%`;
 // Codex reports ChatGPT's internal plan ids; these are the names its own UI
 // shows. "team" is ChatGPT Business since its rename, while "business" is an
 // Enterprise plan. Claude and Antigravity already send display names.

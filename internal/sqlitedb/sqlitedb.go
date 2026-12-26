@@ -75,13 +75,10 @@ func uri(path, query string) string {
 		path = absolute
 	}
 	name := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: query}
-	if runtime.GOOS == "windows" {
-		if share, ok := strings.CutPrefix(name.Path, "//"); ok {
-			host, rest, _ := strings.Cut(share, "/")
-			name.Host, name.Path = host, "/"+rest
-		} else {
-			name.Path = "/" + name.Path
-		}
+	// SQLite takes no host but its own machine's: a UNC path keeps its server
+	// as part of the path, after an empty host.
+	if runtime.GOOS == "windows" && !strings.HasPrefix(name.Path, "//") {
+		name.Path = "/" + name.Path
 	}
 	return name.String()
 }

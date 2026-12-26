@@ -186,9 +186,9 @@ func (s *Store) Sessions(ctx context.Context, filter model.Filter) ([]SessionRow
 // session after, once per session.
 func sessionRowsSQL(where string) string {
 	totals := append(slices.Clone(tokenColumns), "event_count", "confidence", "last_usage")
-	for _, mode := range []string{model.ModeFast, model.ModeUnknown} {
+	for _, part := range modeParts {
 		for _, column := range tokenColumns {
-			totals = append(totals, mode+"_"+column)
+			totals = append(totals, part.name+"_"+column)
 		}
 	}
 	return `WITH totals(session_id,codex_home,title,project_path,model,source,agent_type,` + strings.Join(totals, ",") + `) AS (
@@ -252,7 +252,7 @@ const (
 )
 
 // walkPricing adds events up by a key and their model as far as that prices
-// them the same as one by one: fast events stay apart, since fractional
+// them the same as one by one: sped up events stay apart, since fractional
 // multipliers round per event, and so do those whose counts do not fit
 // together, which pricing reports.
 func (s *Store) walkPricing(ctx context.Context, key string, keyDest func(*model.UsageEvent) any, where string, args []any, fn func(model.UsageEvent) error) error {
@@ -265,7 +265,7 @@ func (s *Store) walkPricing(ctx context.Context, key string, keyDest func(*model
 	}, `SELECT `+key+`,e.model,e.service_mode,COALESCE(MIN(NULLIF(e.usage_at,0)),0),`+tokenSumSQL+`
 		FROM usage_events e WHERE `+where+`
 		GROUP BY `+key+`,e.model,e.service_mode,`+pricingClassSQL+`,
-			CASE WHEN e.service_mode='fast' OR NOT `+pricingValidSQL+` THEN e.id ELSE '' END`, args...)
+			CASE WHEN `+acceleratedSQL+` OR NOT `+pricingValidSQL+` THEN e.id ELSE '' END`, args...)
 }
 
 // WalkEvents traverses the canonical export view in one stable SQLite read
@@ -290,6 +290,15 @@ func (s *Store) WalkEvents(ctx context.Context, filter model.Filter, fn func(mod
 		FROM usage_events e WHERE `+where+` ORDER BY e.usage_at DESC,e.observed_at DESC,e.id DESC`, args...)
 }
 
+// nextSecond is the first whole second that is not before a time. Usage is kept
+// to the second, and what a time within one splits counts as before it.
+func nextSecond(t time.Time) int64 {
+	if t.Nanosecond() > 0 {
+		return t.Unix() + 1
+	}
+	return t.Unix()
+}
+
 // canonicalWhere filters usage_events aliased as e.
 func canonicalWhere(filter model.Filter) (string, []any) {
 	parts := []string{"e.provenance='session_jsonl'"}
@@ -306,21 +315,16 @@ func canonicalWhere(filter model.Filter) (string, []any) {
 	if filter.SinceDate != "" {
 		add("e.local_date>=?", filter.SinceDate)
 	} else if !filter.Since.IsZero() {
-		add("e.usage_at>=?", filter.Since.Unix())
+		add("e.usage_at>=?", nextSecond(filter.Since))
 	}
 	if filter.UntilDate != "" {
 		add("e.local_date<?", filter.UntilDate)
 	} else if !filter.Until.IsZero() {
-		// Times are kept to the second: one that began before until counts.
-		until := filter.Until.Unix()
-		if filter.Until.Nanosecond() > 0 {
-			until++
-		}
-		add("e.usage_at<?", until)
+		add("e.usage_at<?", nextSecond(filter.Until))
 	}
 	for _, field := range []struct{ column, value string }{
 		{"model", filter.Model}, {"source", filter.Source}, {"agent_type", filter.AgentType},
-		{"project_path", filter.Project}, {"session_id", filter.SessionID}, {"confidence", filter.Confidence},
+		{"project_path", fspath.Project(filter.Project)}, {"session_id", filter.SessionID}, {"confidence", filter.Confidence},
 	} {
 		if field.value != "" {
 			add("e."+field.column+"=?", field.value)
@@ -328,9 +332,13 @@ func canonicalWhere(filter model.Filter) (string, []any) {
 	}
 	switch filter.Mode {
 	case "regular":
-		add("e.service_mode<>'fast'")
+		add("NOT " + acceleratedSQL)
 	case "fast":
+		add(acceleratedSQL)
+	case "fast_only":
 		add("e.service_mode='fast'")
+	case "ultrafast":
+		add("e.service_mode='ultrafast'")
 	case "unknown":
 		add("e.service_mode='unknown'")
 	}

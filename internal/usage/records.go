@@ -158,9 +158,6 @@ func readSelectiveRecord(reader *bufio.Reader, maxRelevant int) (record []byte, 
 			continue
 		}
 		if errors.Is(err, io.EOF) {
-			if len(fragment) == 0 {
-				return nil, consumed, false, tooLarge, io.EOF
-			}
 			if !relevant {
 				return nil, consumed, false, false, io.EOF
 			}

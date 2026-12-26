@@ -1,5 +1,5 @@
-// Package fspath compares local paths and replaces files, the same way on
-// every platform.
+// Package fspath compares local paths and reads and replaces files, the same
+// way on every platform.
 package fspath
 
 import (
@@ -17,6 +17,16 @@ func StripExtended(path string) string {
 	}
 	if strings.HasPrefix(lower, `\\?\`) {
 		return path[len(`\\?\`):]
+	}
+	return path
+}
+
+// Project is the one spelling the folder of a project goes by. Programs name
+// the drive of the same Windows folder in upper or lower case.
+func Project(path string) string {
+	path = StripExtended(path)
+	if len(path) > 2 && path[1] == ':' && (path[2] == '\\' || path[2] == '/') {
+		return strings.ToUpper(path[:1]) + path[1:]
 	}
 	return path
 }

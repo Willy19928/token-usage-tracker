@@ -319,3 +319,35 @@ func TestAutoReviewDoesNotHideInvalidUsageOrMakeMainModelFree(t *testing.T) {
 		t.Fatalf("main model incorrectly free: %+v %v", main, err)
 	}
 }
+
+// Ultrafast counts at its own multiple, which only some models have, and stays
+// a part of what Fast mode costs.
+func TestUltrafastPricing(t *testing.T) {
+	for name, want := range map[string]string{
+		"gpt-6.2-astra": "48.000000000", "gpt-6.2-sol": "12.000000000", "gpt-6.1-sol": "16.000000000", "gpt-6-astra": "80.000000000",
+		"gpt-6.3-astra": "", "gpt-5.4": "",
+	} {
+		b := NewBuilder(nil, time.UTC)
+		for _, tier := range []string{"ultrafast", "fast"} {
+			if err := b.Add(model.UsageEvent{Model: name, ServiceMode: model.ModeFromTier(tier, "jsonl_turn_context"), Usage: model.TokenUsage{Input: 1_000_000, Total: 1_000_000}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := b.Report()
+		if want == "" {
+			if got.Summary.UltrafastModeUSD != "0.000000000" || got.Summary.UnpricedTokens != 1_000_000 || got.Summary.Reasons[0].Kind != "ultrafast_multiplier_missing" {
+				t.Errorf("%s: %+v", name, got.Summary)
+			}
+			continue
+		}
+		if got.Summary.UltrafastModeUSD != want || got.Summary.FastModeUSD != got.Summary.USD || got.Summary.USD <= want && len(got.Summary.USD) == len(want) ||
+			got.Summary.UnpricedTokens != 0 || got.Modes.Fast.Total != 2_000_000 || got.Modes.Ultrafast.Total != 1_000_000 {
+			t.Errorf("%s: %+v %+v", name, got.Summary, got.Modes)
+		}
+	}
+	// A free model stays free at any speed.
+	b := NewBuilder(nil, time.UTC)
+	if err := b.Add(model.UsageEvent{Model: autoReview, ServiceMode: model.ModeFromTier("ultrafast", "test"), Usage: model.TokenUsage{Input: 5, Total: 5}}); err != nil || b.Report().Summary.PricedTokens != 5 {
+		t.Fatalf("%+v, %v", b.Report().Summary, err)
+	}
+}

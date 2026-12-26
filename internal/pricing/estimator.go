@@ -30,13 +30,15 @@ type UnpricedReason struct {
 // Estimate is what usage would cost at public API prices, with Fast mode at
 // its credit multiplier.
 type Estimate struct {
-	USD            string           `json:"usd"`
-	RegularModeUSD string           `json:"regular_mode_usd"`
-	FastModeUSD    string           `json:"fast_mode_usd"`
-	PricedTokens   int64            `json:"priced_tokens"`
-	UnpricedTokens int64            `json:"unpriced_tokens"`
-	CoverageRatio  float64          `json:"coverage_ratio"`
-	Reasons        []UnpricedReason `json:"reasons,omitempty"`
+	USD            string `json:"usd"`
+	RegularModeUSD string `json:"regular_mode_usd"`
+	// FastModeUSD holds what Ultrafast costs too.
+	FastModeUSD      string           `json:"fast_mode_usd"`
+	UltrafastModeUSD string           `json:"ultrafast_mode_usd"`
+	PricedTokens     int64            `json:"priced_tokens"`
+	UnpricedTokens   int64            `json:"unpriced_tokens"`
+	CoverageRatio    float64          `json:"coverage_ratio"`
+	Reasons          []UnpricedReason `json:"reasons,omitempty"`
 }
 
 type ReportPoint struct {
@@ -232,8 +234,13 @@ func evaluate(event model.UsageEvent, overrides map[string]Override) (evaluated,
 		return out, nil
 	}
 	weight := multiple{1, 1}
-	if out.mode == model.ModeFast && !rate.free() {
-		weight = rate.Fast
+	if !rate.free() {
+		switch out.mode {
+		case model.ModeFast:
+			weight = rate.Fast
+		case model.ModeUltrafast:
+			weight = rate.Ultrafast
+		}
 	}
 	add := func(tokens, nanoPerToken int64) {
 		if err != nil || tokens == 0 {
@@ -258,7 +265,11 @@ func evaluate(event model.UsageEvent, overrides map[string]Override) (evaluated,
 		out.leaveOut(usage.CacheWriteInput, "cache_write_rate_missing", name, "官方模型頁未公開 Cache Write 單價")
 	}
 	if err == nil && weight == (multiple{}) && out.priced > 0 {
-		out.leaveOut(out.priced, "fast_multiplier_missing", name, "沒有已確認的 ChatGPT Codex Fast 額度倍率")
+		kind, detail := "fast_multiplier_missing", "沒有已確認的 ChatGPT Codex Fast 額度倍率"
+		if out.mode == model.ModeUltrafast {
+			kind, detail = "ultrafast_multiplier_missing", "沒有已確認的 ChatGPT Codex Ultrafast 額度倍率"
+		}
+		out.leaveOut(out.priced, kind, name, detail)
 		out.priced = 0
 	}
 	return out, err
@@ -289,14 +300,18 @@ type aggregate struct {
 	usage                 model.TokenUsage
 	modes                 model.ModeUsage
 	regularNano, fastNano int64
+	ultrafastNano         int64 // a part of fastNano
 	priced, unpriced      int64
 	reasons               map[UnpricedReason]int64 // tokens by reason
 }
 
 func (a *aggregate) add(e evaluated) error {
 	nano := &a.regularNano
-	if e.mode == model.ModeFast {
+	if model.Accelerated(e.mode) {
 		nano = &a.fastNano
+	}
+	if e.mode == model.ModeUltrafast {
+		a.ultrafastNano += e.nano
 	}
 	for _, sum := range []struct {
 		to    *int64
@@ -329,7 +344,8 @@ func (a *aggregate) add(e evaluated) error {
 
 func (a aggregate) estimate() Estimate {
 	out := Estimate{
-		USD: formatNanoUSD(a.regularNano + a.fastNano), RegularModeUSD: formatNanoUSD(a.regularNano), FastModeUSD: formatNanoUSD(a.fastNano),
+		USD: formatNanoUSD(a.regularNano + a.fastNano), RegularModeUSD: formatNanoUSD(a.regularNano),
+		FastModeUSD: formatNanoUSD(a.fastNano), UltrafastModeUSD: formatNanoUSD(a.ultrafastNano),
 		PricedTokens: a.priced, UnpricedTokens: a.unpriced,
 	}
 	if total := a.priced + a.unpriced; total > 0 {

@@ -25,6 +25,7 @@ func (f *fileScan) backfill(ctx context.Context) error {
 		{store.BackfillRelationships, f.backfillRelationship},
 		{store.BackfillProviders, f.backfillProvider},
 		{store.BackfillPlans, f.backfillPlans},
+		{store.BackfillHistories, f.backfillHistory},
 	} {
 		done, err := f.store.Backfilled(ctx, part.Backfill, f.path)
 		if err != nil {
@@ -59,6 +60,38 @@ func (f *fileScan) backfillProvider(ctx context.Context) (done bool, err error) 
 		return false, err
 	}
 	return true, f.store.PutModelProvider(ctx, f.cursor.SessionID, meta.ModelProvider)
+}
+
+// backfillHistory takes back what earlier versions counted of the history of a
+// file that goes on from another one: all of it, when its first token count
+// came without a request record.
+func (f *fileScan) backfillHistory(ctx context.Context) (done bool, err error) {
+	meta, found, err := f.ownSessionMeta(ctx)
+	if err != nil || !found || !meta.historyElsewhere() {
+		return found, err
+	}
+	records, err := OpenRecords(ctx, f.path, 0, f.cursor.Offset)
+	if err != nil {
+		return false, err
+	}
+	defer records.Close()
+	var state store.FileCursor // follows the live scan's turn
+	for records.Next() {
+		env, ok := records.envelope()
+		if !ok || !follow(&state, env, f.cursor.SessionID) {
+			continue
+		}
+		var p eventPayload
+		_ = json.Unmarshal(env.Payload, &p) // follow has read it
+		info, _, _ := countedInfo(p.Info)
+		base, err := f.historyBefore(ctx, meta.ForkedFromID, info)
+		if err != nil {
+			return false, err
+		}
+		id := scopedEventID(f.cursor.SessionID, &state, state.Cumulative)
+		return true, f.store.CutCopiedEvent(ctx, id, f.cursor.SessionID, state.Cumulative, state.Cumulative.Sub(base))
+	}
+	return true, records.Err
 }
 
 // ownSessionMeta reads the session metadata that owns the file, within the part

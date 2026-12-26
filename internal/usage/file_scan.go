@@ -48,7 +48,10 @@ type fileScan struct {
 	exists, unread bool
 	// refused is set when the file, as it is now, was found not to hold what
 	// was counted of it.
-	refused   bool
+	refused bool
+	// pending is set while the file, as it is now, does not show where its own
+	// records begin.
+	pending   bool
 	inspected *rolloutInspection
 
 	turnBaselines    map[string]bool // turns whose recorded usage the cursor is past
@@ -76,19 +79,15 @@ func (s *Scanner) scanFile(ctx context.Context, home scannedHome, path string, m
 		if f.info, err = StatRollout(path); err != nil {
 			return err
 		}
-		f.refused = s.refused[key] == versionOf(f.info)
+		f.refused, f.pending = s.refused[key] == versionOf(f.info), s.pending[key] == versionOf(f.info)
 		return f.scan(ctx)
 	})
-	if _, asked := isRebuildRequired(err); asked {
-		if s.refused == nil {
-			s.refused = map[string]fileVersion{}
-		}
-		s.refused[key] = versionOf(f.info)
-	}
+	_, asked := isRebuildRequired(err)
+	note(&s.refused, key, f.info, asked)
+	note(&s.pending, key, f.info, err == nil && f.pending)
 	if err != nil {
 		return fileScanResult{}, err
 	}
-	delete(s.refused, key)
 	// Kept only once the transaction that looked for the files commits.
 	s.pointsUnreadable = f.pointsUnreadable
 	return f.result, nil
@@ -96,6 +95,19 @@ func (s *Scanner) scanFile(ctx context.Context, home scannedHome, path string, m
 
 // fileVersion tells one state of a file from the next.
 type fileVersion struct{ size, modified int64 }
+
+// note keeps a file as it is now in files when that holds of it, and drops it
+// otherwise.
+func note(files *map[string]fileVersion, key string, info fs.FileInfo, holds bool) {
+	if !holds {
+		delete(*files, key)
+		return
+	}
+	if *files == nil {
+		*files = map[string]fileVersion{}
+	}
+	(*files)[key] = versionOf(info)
+}
 
 func versionOf(info fs.FileInfo) fileVersion {
 	return fileVersion{info.Size(), info.ModTime().UnixNano()}
@@ -121,7 +133,10 @@ func (f *fileScan) scan(ctx context.Context) (err error) {
 		}
 	}
 	if !f.exists || f.unread {
-		if pending, err := f.open(ctx); err != nil || pending {
+		if f.pending {
+			return nil
+		}
+		if f.pending, err = f.open(ctx); err != nil || f.pending {
 			return err
 		}
 	}
@@ -192,7 +207,7 @@ func (f *fileScan) open(ctx context.Context) (pending bool, err error) {
 		}
 		// A file read from the start records its turn plans as it goes, and
 		// its owner's metadata, read below for a fork, from its first line.
-		if err := f.store.MarkBackfilled(ctx, f.path, store.BackfillPlans, store.BackfillRelationships, store.BackfillProviders); err != nil {
+		if err := f.store.MarkBackfilled(ctx, f.path, store.BackfillPlans, store.BackfillRelationships, store.BackfillProviders, store.BackfillHistories); err != nil {
 			return false, err
 		}
 	}

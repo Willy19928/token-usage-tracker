@@ -585,7 +585,7 @@ const pageParts = `
 // when only a refresh fails.
 func TestPageViewsThatFailAreNotLoading(t *testing.T) {
 	runPage(t, pageSource(t, "VIEW_REQUESTS", "VIEW_BUSY", "leaveView", "showMessage", "keepShown", "setLoading", "clearOverviewSummary", "clearOverviewCost", "loadOverview",
-		"loadDaily", "loadDailySelection", "clearDayDetail", "loadBreakdown", "loadSessions", "loadSessionEstimates", "endSessionEstimates")+pageParts+`
+		"loadDaily", "loadDailySelection", "clearDayDetail", "loadBreakdown", "loadSessions", "loadSessionEstimates", "endSessionEstimates", "toldFailures", "loadFailed")+pageParts+`
 	const state = { shown: {}, filters: {}, overviewRange: "7d", detailRange: "7d", detailDimension: "model", sessionView: "list", treeOffset: 0, selectedDate: "2026-12-01", requestSerial };
 	const rangeBounds = () => ({ label: "" }), syncCustomRangeControls = () => {}, loadHourlyUsage = () => {}, i18n = { formatDate: () => "" }, monthBounds = () => ({ since: "2026-12-01" }), hourlyContextTimer = 0;
 	const syncDailyNavigator = () => {}, emptyUsage = () => ({}), usageTotal = () => 1, dateKey = () => "", addDays = () => "", dimensionLabel = (name) => name, TREE_PAGE = 50, invalidateDataCache = () => {};
@@ -609,6 +609,7 @@ func TestPageViewsThatFailAreNotLoading(t *testing.T) {
 			await answerAll(good);
 			check(view + " shown", [loading(), nodes[main].innerHTML], [[], "drawn"]);
 			said.length = 0;
+			toldFailures.clear();
 			load({ preserve: true });
 			await answerAll(offline);
 			check(view + " refreshed in vain", [loading(), nodes[main].innerHTML, said.length > 0], [[], "drawn", true]);
@@ -649,7 +650,7 @@ func TestPageViewsThatFailAreNotLoading(t *testing.T) {
 // choose a day in.
 func TestPageMonthIsOfTheSourceOnScreen(t *testing.T) {
 	runPage(t, pageSource(t, "pad2", "dateKey", "dateFromKey", "isDateKey", "monthStart", "monthBounds", "usageTotal", "emptyUsage", "inShownMonth", "showMessage", "keepShown",
-		"resetDataSelections", "filtersChanged", "switchProvider", "navigateDailyDate", "loadDaily")+pageParts+`
+		"resetDataSelections", "filtersChanged", "switchProvider", "navigateDailyDate", "loadDaily", "toldFailures", "loadFailed")+pageParts+`
 	const PROVIDER_KEY = "", writeStorage = () => {}, location = { href: "http://127.0.0.1/" }, history = { replaceState() {} }, i18n = { formatDate: () => "" };
 	const none = () => {}, renderProviderTabs = none, invalidateDataCache = none, leaveLimitsOverview = none, syncFilterForm = none, renderFilterChips = none, syncDailyNavigator = none,
 		chooseDailySelection = none, renderCalendar = none, loadDailySelection = none, clearDayDetail = none, todayKey = () => "2026-12-20";
@@ -730,5 +731,218 @@ func TestPageLimitsThatFailAreNotLoading(t *testing.T) {
 			check("and scheduled", scheduled.includes(5000), view === "limits");
 		}
 	})();
+	`)
+}
+
+// The answer about a day that is no longer selected is not shown, whether it
+// came or failed: another day, month, source or filter was chosen meanwhile.
+func TestPageLateDayIsNotShown(t *testing.T) {
+	runPage(t, pageSource(t, "pad2", "dateKey", "dateFromKey", "addDays", "monthStart", "monthBounds", "emptyUsage", "usageTotal", "showMessage", "keepShown",
+		"resetDataSelections", "loadDaily", "loadDailySelection", "toldFailures", "loadFailed")+pageParts+`
+	const i18n = { formatDate: () => "" }, none = () => {}, chooseDailySelection = none, syncDailyNavigator = none, renderCalendar = none, clearDayDetail = none;
+	const drawn = [], renderDayDetail = (point, report) => { if (report) drawn.push(point.date); };
+	const state = { shown: {}, filters: {}, requestSerial, monthCursor: dateFromKey("2026-12-01"), selectedDate: "2026-12-05" };
+	const day = { points: [{ date: "2026-12-05", usage: { total: 1 } }] };
+	const leave = {
+		"other filters": () => resetDataSelections(),
+		"another day by its date alone": () => { state.selectedDate = "2026-12-06"; },
+		"another month": () => { loadDaily(); asked.pop(); }
+	};
+	(async () => {
+		for (const [name, change] of Object.entries(leave)) {
+			for (const answer of [day, offline]) {
+				state.selectedDate = "2026-12-05";
+				state.pendingDataRefresh = false;
+				drawn.length = said.length = 0;
+				toldFailures.clear();
+				loadDailySelection("2026-12-05");
+				change();
+				await answerAll(answer);
+				check(name, [drawn, said, state.pendingDataRefresh, $("#dayModels").innerHTML], [[], [], false, ""]);
+			}
+		}
+		state.selectedDate = "2026-12-05";
+		loadDailySelection("2026-12-05");
+		await answerAll(day);
+		check("the day still selected", drawn, ["2026-12-05"]);
+	})();
+	`)
+}
+
+const pageClock = `
+	let now = new Date("2026-12-20T15:50:00Z"), statusPollRunning = false, statusPollTimer = 0;
+	const Clock = Date;
+	Date = class extends Clock { constructor(...values) { super(...(values.length ? values : [now])); } static now() { return now.getTime(); } };
+	const none = () => {}, polls = [], setTimer = setTimeout;
+	const VISIBLE_STATUS_POLL_MS = 1, HIDDEN_STATUS_POLL_MS = 2, scheduleStatusPoll = () => polls.push(1), syncRangeControls = none, invalidateDataCache = () => { dropped += 1; };
+	let dropped = 0;
+`
+
+// A page that stays open follows the clock of the ledger: what it shows is
+// asked for again every hour, and a day nobody picked moves on with today.
+func TestPageLeftOpenFollowsTheClock(t *testing.T) {
+	runPage(t, pageSource(t, "pad2", "dateKey", "dateFromKey", "isDateKey", "monthStart", "measuredMinute", "measuredDateKey", "todayKey", "currentMonth",
+		"measuredHour", "followClock", "pollStatus", "toldFailures")+pageClock+`
+	let measurementTimezone = "Asia/Taipei", changed = false, fails = false;
+	const document = { visibilityState: "visible" }, shown = [];
+	const loadStatus = async () => { if (fails) throw new Error("offline"); return changed; };
+	const loadCurrentView = async (options) => shown.push(options);
+	const state = { pendingDataRefresh: false, hour: measuredHour(), dayPicked: false, selectedDate: "2026-12-20", monthCursor: dateFromKey("2026-12-01"), dailyInitialSelection: false };
+	const poll = async () => { const before = shown.length; await pollStatus(); return shown.length - before; };
+	(async () => {
+		check("nothing new", [await poll(), dropped], [0, 0]);
+		now = new Clock("2026-12-20T16:00:05Z");
+		check("the next day", [await poll(), shown.at(-1), dropped, state.selectedDate, state.dailyInitialSelection], [1, { preserve: true }, 1, "", true]);
+		check("once", await poll(), 0);
+		state.dayPicked = true;
+		state.selectedDate = "2026-12-21";
+		now = new Clock("2026-12-31T16:00:00Z");
+		check("a day that was picked", [await poll(), state.selectedDate, dateKey(state.monthCursor)], [1, "2026-12-21", "2026-12-01"]);
+		state.dayPicked = false;
+		now = new Clock("2027-01-01T16:00:00Z");
+		check("the next month", [await poll(), dateKey(state.monthCursor)], [1, "2027-01-01"]);
+		document.visibilityState = "hidden";
+		changed = true;
+		check("not while it is hidden", await poll(), 0);
+		changed = false;
+		document.visibilityState = "visible";
+		check("once it is seen", [await poll(), await poll()], [1, 0]);
+		state.pendingDataRefresh = true;
+		fails = true;
+		check("without a service", await poll(), 0);
+		fails = false;
+		check("the service is back", [await poll(), await poll()], [1, 0]);
+		check("goes on asking", [polls.length, statusPollRunning], [11, false]);
+	})();
+	`)
+}
+
+// The newest day and hour are followed until another was picked.
+func TestPageHourlyFollowsTheNewestDay(t *testing.T) {
+	runPage(t, pageSource(t, "pad2", "dateKey", "dateFromKey", "addDays", "isDateKey", "measuredMinute", "measuredDateKey", "measuredDayStart", "latestCompleteHour",
+		"normalizeHourlyDate", "hourlyWindow", "navigateHourlyDate", "loadHourlyUsage")+pageParts+pageClock+`
+	let measurementTimezone = "Asia/Taipei", hourlyContextTimer = 0;
+	const syncHourlyNavigator = none, setLoading = none;
+	const state = { requestSerial, hourlyDate: "2026-12-20", hourlyPicked: false, hourlyLoaded: true };
+	const shows = () => { loadHourlyUsage({ preserve: true }); return state.hourlyDate; };
+	check("today", shows(), "2026-12-20");
+	now = new Clock("2026-12-20T16:30:00Z");
+	check("before the first hour is complete", shows(), "2026-12-20");
+	now = new Clock("2026-12-20T17:00:00Z");
+	check("the next day", shows(), "2026-12-21");
+	navigateHourlyDate("2026-12-19");
+	now = new Clock("2026-12-22T17:00:00Z");
+	check("a day that was picked", shows(), "2026-12-19");
+	`)
+}
+
+// What could not be read is asked for again, and told once.
+func TestPageFailuresAreRetried(t *testing.T) {
+	runPage(t, pageSource(t, "toldFailures", "loadFailed", "pollStatus")+pageClock+`
+	const said = [], toast = (text) => said.push(text), document = { visibilityState: "visible" }, followClock = none, loadStatus = async () => false;
+	const state = { pendingDataRefresh: false };
+	let fails = true, loads = 0;
+	const loadCurrentView = async () => { loads += 1; if (fails) loadFailed("offline"); };
+	(async () => {
+		await loadCurrentView();
+		await pollStatus();
+		await pollStatus();
+		check("asked for again", [loads, said], [3, ["offline"]]);
+		fails = false;
+		await pollStatus();
+		await pollStatus();
+		check("until it is there", [loads, state.pendingDataRefresh], [4, false]);
+		fails = true;
+		await loadCurrentView();
+		check("the next failure", said, ["offline", "offline"]);
+	})();
+	`)
+}
+
+// Another language shows the view once the status is read, which may have told
+// that the data changed.
+func TestPageLanguageReadsTheStatusFirst(t *testing.T) {
+	runPage(t, pageSource(t, "localeChanged")+`
+	const done = [], none = () => {}, syncSettingsForm = none, renderFilterOptions = none, renderFilterChips = none, showLimitsRangeError = none, toast = (text) => done.push(text);
+	let fails = false;
+	const loadStatus = async () => { await 0; await 0; done.push("status"); if (fails) throw new Error("offline"); };
+	const loadCurrentView = async (options) => done.push(options);
+	(async () => {
+		await localeChanged();
+		fails = true;
+		await localeChanged();
+		check("in order", done, ["status", { preserve: false }, "status", "offline", { preserve: false }]);
+	})();
+	`)
+}
+
+// Answers are kept up to a limit, the ones used last the longest.
+func TestPageKeepsTheAnswersUsedLast(t *testing.T) {
+	runPage(t, pageSource(t, "DATA_CACHE_TTL", "DATA_CACHE_SIZE", "responseCache", "inflightRequests", "cacheGeneration", "api")+`
+	let asked = 0;
+	const fetch = async (url) => { asked += 1; return { ok: true, status: 200, json: async () => url, text: async () => JSON.stringify(url), headers: { get: () => "application/json" } }; };
+	const path = (n) => "/api/v1/timeseries?n=" + n;
+	(async () => {
+		for (let n = 0; n < DATA_CACHE_SIZE; n++) await api(path(n));
+		await api(path(0));
+		check("kept", [asked, responseCache.size], [DATA_CACHE_SIZE, DATA_CACHE_SIZE]);
+		await api(path("new"));
+		await api(path(0));
+		check("used again", [asked, responseCache.size], [DATA_CACHE_SIZE + 1, DATA_CACHE_SIZE]);
+		await api(path(1));
+		check("the oldest is dropped", asked, DATA_CACHE_SIZE + 2);
+	})();
+	`)
+}
+
+// The cache hit rate is the part of the input that came from the cache, cut
+// off to two decimals.
+func TestPageCacheHitRate(t *testing.T) {
+	runPage(t, pageSource(t, "tokenMetrics")+`
+	const formatToken = (value) => "~" + (value || 0), fullToken = (value) => String(value || 0), t = (key, values) => key + (values ? " " + values.cached + "/" + values.input : "");
+	const rate = (input, cached_input) => { const { text, title } = tokenMetrics({ input, cached_input }).find(({ key }) => key === "CacheHitRate"); return [text, title]; };
+	check("a quarter", rate(120, 30), ["25.00%", "usage.cacheHitRatio 30/120"]);
+	check("cut off", rate(120, 20)[0], "16.66%");
+	check("almost all", rate(1000000, 999999)[0], "99.99%");
+	check("all", rate(7, 7)[0], "100.00%");
+	check("none", rate(120, 0)[0], "0.00%");
+	for (const values of [[0, 0], [undefined, undefined], [10, 11], [10, -1]]) check("unknown", rate(...values), ["—", "usage.cacheHitUnavailable"]);
+	check("order", tokenMetrics({ reasoning_output: 5 }, "R").map(({ key, label, text }) => key + " " + label + " " + text),
+		["Input Input ~0", "Cached Cached ~0", "CacheHitRate usage.cacheHitRate —", "CacheWrite Cache Write ~0", "Output Output ~0", "Reasoning R ~5"]);
+	`)
+}
+
+// Ultrafast is part of what was sped up, and named only where there is some.
+func TestPageNamesFastAndUltrafastApart(t *testing.T) {
+	runPage(t, pageSource(t, "emptyUsage", "usageTotal", "modesFor", "acceleratedText", "costModes")+`
+	const formatToken = String, formatUSD = (value) => "$" + value, t = (key) => key;
+	const usage = (total) => ({ total, input: total });
+	check("both", acceleratedText({ modes: { regular: usage(1), fast: usage(10), ultrafast: usage(4) } }), "Fast 6 / Ultrafast 4");
+	check("Fast alone", acceleratedText({ modes: { regular: usage(1), fast: usage(10) } }), "Fast 10");
+	check("neither", acceleratedText({ usage: usage(3) }), "Fast 0");
+	check("costs", costModes({ regular_mode_usd: "1", fast_mode_usd: "10", ultrafast_mode_usd: "4" }), "mode.regular $1 / Fast $6 / Ultrafast $4");
+	check("cost of Fast alone", costModes({ regular_mode_usd: "1", fast_mode_usd: "10" }), "mode.regular $1 / Fast $10");
+	`)
+}
+
+// A share below 100% is not shown as all of it.
+func TestPageAlmostAllIsNotAll(t *testing.T) {
+	runPage(t, pageSource(t, "belowFull", "formatPercent", "limitPercentValue", "limitPercent")+`
+	const i18n = { formatNumber: (value, { maximumFractionDigits }) => String(Number(value.toFixed(maximumFractionDigits))) };
+	check("shares", [0.9997, 0.5, 1, 0, undefined, null].map((value) => formatPercent(value)), ["99.9%", "50.0%", "100.0%", "0.0%", "0.0%", "0.0%"]);
+	check("limits", [99.97, 99.94, 100, 101, 42.25, undefined].map(limitPercent), ["99.9%", "99.9%", "100%", "100%", "42.3%", "0%"]);
+	`)
+}
+
+// The export holds what the view on screen lists.
+func TestPageExportsWhatWasSearchedFor(t *testing.T) {
+	runPage(t, pageSource(t, "filterQuery", "apiURL", "setExportLinks")+`
+	const nodes = {}, $ = (id) => nodes[id] ||= {}, currentBounds = () => ({ since: "2026-12-01" });
+	const state = { provider: "codex", view: "details", sessionSearch: "a b", filters: { model: "m" } };
+	setExportLinks();
+	check("a search", nodes["#exportCsv"].href, "/api/v1/export?model=m&since=2026-12-01&q=a+b&format=csv&provider=codex");
+	state.view = "overview";
+	setExportLinks();
+	check("another view", nodes["#exportJson"].href, "/api/v1/export?model=m&since=2026-12-01&format=json&provider=codex");
 	`)
 }

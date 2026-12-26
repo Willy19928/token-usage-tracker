@@ -61,26 +61,27 @@ func (p *Provider) Select(filter model.Filter, loc *time.Location) []Entry {
 		if (filter.Billing == "subscription" && e.API) || (filter.Billing == "api" && !e.API) {
 			continue
 		}
-		switch filter.Mode {
-		case "regular":
-			if e.Mode == model.ModeFast {
-				continue
-			}
-		case "fast":
-			if e.Mode != model.ModeFast {
-				continue
-			}
-		case "unknown":
-			if e.Mode != model.ModeUnknown {
-				continue
-			}
-		}
-		if sessions != nil && !sessions[e.Session] {
+		if !inMode(e.Mode, filter.Mode) || (sessions != nil && !sessions[e.Session]) {
 			continue
 		}
 		out = append(out, e)
 	}
 	return out
+}
+
+// inMode says whether a mode is one the filter keeps.
+func inMode(mode, filter string) bool {
+	switch filter {
+	case "":
+		return true
+	case "regular":
+		return !model.Accelerated(mode)
+	case "fast":
+		return model.Accelerated(mode)
+	case "fast_only":
+		return mode == model.ModeFast
+	}
+	return mode == filter
 }
 
 // Event converts an entry to the shared export/pricing event shape.

@@ -1,9 +1,11 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"tokenusage/internal/sqlitedb"
 )
@@ -175,7 +177,30 @@ var laterTables = []string{
 	)`,
 	`CREATE TABLE IF NOT EXISTS plan_backfills (path TEXT PRIMARY KEY)`,
 	`CREATE TABLE IF NOT EXISTS provider_backfills (path TEXT PRIMARY KEY)`,
+	`CREATE TABLE IF NOT EXISTS history_backfills (path TEXT PRIMARY KEY)`,
 	`CREATE TABLE IF NOT EXISTS usage_hours (hour INTEGER PRIMARY KEY, revision INTEGER NOT NULL)`,
+}
+
+// repairs bring what earlier versions recorded to the current rules, once each.
+// The meta key that marks one done names it.
+var repairs = []struct {
+	key        string
+	statements []string
+}{
+	// Until 1.2.5 a project went by each spelling of its drive letter.
+	{"project_drives", eachTable(`UPDATE $ SET project_path=upper(substr(project_path,1,1))||substr(project_path,2)
+		WHERE project_path GLOB '[a-z]:[\/]*'`, "usage_events", "sessions")},
+	// Until 1.2.5 the tier of Ultrafast was not known.
+	{"ultrafast_mode", eachTable(`UPDATE $ SET service_mode='ultrafast'
+		WHERE service_mode='unknown' AND lower(trim(service_tier))='ultrafast'`, "usage_events", "turn_service_modes")},
+}
+
+// eachTable writes a statement for every table, whose name $ stands for.
+func eachTable(statement string, tables ...string) (out []string) {
+	for _, table := range tables {
+		out = append(out, strings.ReplaceAll(statement, "$", table))
+	}
+	return out
 }
 
 // revisionTriggers move data_revision with every change the pages show;
@@ -272,6 +297,16 @@ func (s *Store) migrate(ctx context.Context) error {
 			`UPDATE sessions SET project_path=substr(project_path,5) WHERE project_path LIKE '\\?\%'`,
 		}); err != nil {
 			return err
+		}
+		for _, repair := range repairs {
+			if done, err := sqlitedb.Meta(ctx, tx, repair.key); err != nil {
+				return err
+			} else if done != "" {
+				continue
+			}
+			if err := cmp.Or(run(repair.statements), sqlitedb.SetMeta(ctx, tx, repair.key, "1")); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO meta VALUES('data_revision','1')`); err != nil {
 			return err

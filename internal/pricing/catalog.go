@@ -5,12 +5,12 @@ import (
 	"time"
 )
 
-// The days the prices and the Fast multipliers were last checked. The
+// The days the prices and the multipliers of Fast and Ultrafast were last checked. The
 // multipliers are those of
 // https://learn.chatgpt.com/docs/pricing?codex-pricing-speed=fast#speed-multipliers
 const (
-	CatalogAsOf   = "2026-12-12"
-	FastRulesAsOf = "2026-12-12"
+	CatalogAsOf   = "2026-12-27"
+	FastRulesAsOf = "2026-12-27"
 	Currency      = "USD"
 )
 
@@ -30,8 +30,10 @@ type CatalogEntry struct {
 	Source                       string `json:"source"`
 	// Alias is another public name of the model.
 	Alias string `json:"-"`
-	// Fast is what Fast mode counts for, where OpenAI has published it.
-	Fast multiple `json:"-"`
+	// Fast and Ultrafast are what these modes count for against the usage a
+	// plan includes, where OpenAI has published it.
+	Fast      multiple `json:"-"`
+	Ultrafast multiple `json:"-"`
 }
 
 var builtInCatalog = []CatalogEntry{
@@ -48,19 +50,19 @@ var builtInCatalog = []CatalogEntry{
 		Source: "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
 	},
 	{
-		Model: "gpt-6.2-astra", Fast: multiple{2, 1}, DisplayName: "GPT-6.2 Astra",
+		Model: "gpt-6.2-astra", Fast: multiple{2, 1}, Ultrafast: multiple{6, 1}, DisplayName: "GPT-6.2 Astra",
 		InputUSDPerMillion: "8.00", CachedInputUSDPerMillion: "0.40",
 		CacheWriteInputUSDPerMillion: "10.00", OutputUSDPerMillion: "40.00",
 		Source: "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
 	},
 	{
-		Model: "gpt-6.2-sol", Fast: multiple{2, 1}, DisplayName: "GPT-6.2 Sol",
+		Model: "gpt-6.2-sol", Fast: multiple{2, 1}, Ultrafast: multiple{6, 1}, DisplayName: "GPT-6.2 Sol",
 		InputUSDPerMillion: "2.00", CachedInputUSDPerMillion: "0.10",
 		CacheWriteInputUSDPerMillion: "2.50", OutputUSDPerMillion: "10.00",
 		Source: "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
 	},
 	{
-		Model: "gpt-6.1-sol", Fast: multiple{5, 2}, DisplayName: "GPT-6.1 Sol",
+		Model: "gpt-6.1-sol", Fast: multiple{5, 2}, Ultrafast: multiple{8, 1}, DisplayName: "GPT-6.1 Sol",
 		InputUSDPerMillion: "2.00", CachedInputUSDPerMillion: "0.10",
 		CacheWriteInputUSDPerMillion: "2.50", OutputUSDPerMillion: "10.00",
 		Source: "https://developers.openai.com/api/docs/models/gpt-6.1-sol",
@@ -72,7 +74,7 @@ var builtInCatalog = []CatalogEntry{
 		Source: "https://developers.openai.com/api/docs/models/gpt-6.1-terra",
 	},
 	{
-		Model: "gpt-6-astra", Fast: multiple{5, 2}, DisplayName: "GPT-6 Astra",
+		Model: "gpt-6-astra", Fast: multiple{5, 2}, Ultrafast: multiple{8, 1}, DisplayName: "GPT-6 Astra",
 		InputUSDPerMillion: "10.00", CachedInputUSDPerMillion: "1.00",
 		CacheWriteInputUSDPerMillion: "12.50", OutputUSDPerMillion: "50.00",
 		Source: "https://developers.openai.com/api/docs/models/gpt-6-astra",
@@ -118,6 +120,11 @@ var builtInCatalog = []CatalogEntry{
 		Source: "https://developers.openai.com/api/docs/models/gpt-5.4-mini",
 	},
 	{
+		Model: "gpt-5.4-nano", DisplayName: "GPT-5.4 nano",
+		InputUSDPerMillion: "0.20", CachedInputUSDPerMillion: "0.02", OutputUSDPerMillion: "1.25",
+		Source: "https://developers.openai.com/api/docs/models/gpt-5.4-nano",
+	},
+	{
 		Model: "gpt-5.4", Fast: multiple{2, 1}, DisplayName: "GPT-5.4",
 		InputUSDPerMillion: "2.50", CachedInputUSDPerMillion: "0.25", OutputUSDPerMillion: "15.00",
 		Source: "https://developers.openai.com/api/docs/models/gpt-5.4",
@@ -131,6 +138,37 @@ var builtInCatalog = []CatalogEntry{
 		Model: "gpt-5.2-codex", DisplayName: "GPT-5.2-Codex",
 		InputUSDPerMillion: "1.75", CachedInputUSDPerMillion: "0.175", OutputUSDPerMillion: "14.00",
 		Source: "https://developers.openai.com/api/docs/models/gpt-5.2-codex",
+	},
+	{
+		Model: "gpt-5.2", DisplayName: "GPT-5.2",
+		InputUSDPerMillion: "1.75", CachedInputUSDPerMillion: "0.175", OutputUSDPerMillion: "14.00",
+		Source: "https://developers.openai.com/api/docs/models/gpt-5.2",
+	},
+	{
+		Model: "gpt-5.1", DisplayName: "GPT-5.1",
+		InputUSDPerMillion: "1.25", CachedInputUSDPerMillion: "0.125", OutputUSDPerMillion: "10.00",
+		Source: "https://developers.openai.com/api/docs/models/gpt-5.1",
+	},
+	// Retired, at the prices they had.
+	{
+		Model: "gpt-5.1-codex-max", DisplayName: "GPT-5.1-Codex-Max",
+		InputUSDPerMillion: "1.25", CachedInputUSDPerMillion: "0.125", OutputUSDPerMillion: "10.00",
+		Source: "https://developers.openai.com/api/docs/models/gpt-5.1-codex-max",
+	},
+	{
+		Model: "gpt-5.1-codex", DisplayName: "GPT-5.1-Codex",
+		InputUSDPerMillion: "1.25", CachedInputUSDPerMillion: "0.125", OutputUSDPerMillion: "10.00",
+		Source: "https://developers.openai.com/api/docs/models/gpt-5.1-codex",
+	},
+	{
+		Model: "gpt-5.1-codex-mini", DisplayName: "GPT-5.1-Codex mini",
+		InputUSDPerMillion: "0.25", CachedInputUSDPerMillion: "0.025", OutputUSDPerMillion: "2.00",
+		Source: "https://developers.openai.com/api/docs/models/gpt-5.1-codex-mini",
+	},
+	{
+		Model: "gpt-5-codex", DisplayName: "GPT-5-Codex",
+		InputUSDPerMillion: "1.25", CachedInputUSDPerMillion: "0.125", OutputUSDPerMillion: "10.00",
+		Source: "https://developers.openai.com/api/docs/models/gpt-5-codex",
 	},
 }
 

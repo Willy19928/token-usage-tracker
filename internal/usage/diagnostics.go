@@ -3,7 +3,6 @@ package usage
 import (
 	"context"
 	"database/sql"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -185,8 +184,7 @@ func parseDiagnosticMode(body string) (string, model.ServiceMode, bool) {
 // scanDiagnosticModes reads what was added to a home's logs. Each bounded batch
 // commits only mode metadata; SQLite readers continue serving the dashboard.
 func (s *Scanner) scanDiagnosticModes(ctx context.Context, home string) {
-	paths, _ := filepath.Glob(filepath.Join(home, "logs_*.sqlite"))
-	for _, path := range paths {
+	for _, path := range store.CodexDatabases(home, "logs_") {
 		before, err := s.Store.DiagnosticCursor(ctx, path)
 		if err != nil {
 			continue

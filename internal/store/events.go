@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"tokenusage/internal/fspath"
 	"tokenusage/internal/model"
 	"tokenusage/internal/sqlitedb"
 )
@@ -39,7 +40,7 @@ func (s *Store) InsertEvent(ctx context.Context, event model.UsageEvent, originP
 		`+strings.Join(tokenColumns, ",")+`) VALUES(?`+strings.Repeat(",?", 27)+`)`,
 		row(event.ID, sqlitedb.Seconds(event.Timestamp), cmp.Or(event.LocalDate, date), cmp.Or(event.LocalHour, hour), start,
 			event.Segment, sqlitedb.Seconds(event.ObservedAt), event.MachineID, event.SessionID, event.TurnID, event.Model,
-			event.Source, defaultAgent(event.AgentType), event.ProjectPath, event.ThreadTitle, event.Provenance,
+			event.Source, defaultAgent(event.AgentType), fspath.Project(event.ProjectPath), event.ThreadTitle, event.Provenance,
 			event.Confidence, event.CodexHome, originPath, event.ServiceMode.ServiceMode, event.ServiceTier, event.ModeSource,
 			tokenValues(event.Usage.Compatible()))...)
 	if err != nil {
@@ -54,12 +55,18 @@ func (s *Store) EventExists(ctx context.Context, id string) (bool, error) {
 	return sqlitedb.Exists(ctx, s.reader(), `SELECT 1 FROM usage_events WHERE id=?`, id)
 }
 
-// DeleteCopiedEvent removes a session's legacy event that holds exactly a
-// counter that was only copied: another thread's, into the session's opening,
-// or the last turn's, into the next.
-func (s *Store) DeleteCopiedEvent(ctx context.Context, id, session string, usage model.TokenUsage) error {
-	_, err := s.writer().ExecContext(ctx, `DELETE FROM usage_events WHERE id=? AND id LIKE 'jsonl:%' AND session_id=?
-		AND `+strings.Join(tokenColumns, "=? AND ")+`=?`, row(id, session, tokenValues(usage.Compatible()))...)
+// CutCopiedEvent leaves of a session's legacy event that holds exactly a
+// counter only its own part, or removes it when it has none. The rest was only
+// copied: from another thread, into the session's opening, or from the last
+// turn, into the next.
+func (s *Store) CutCopiedEvent(ctx context.Context, id, session string, counter, own model.TokenUsage) error {
+	const which = ` WHERE id=? AND id LIKE 'jsonl:%' AND session_id=? AND `
+	event := row(id, session, tokenValues(counter.Compatible()))
+	query, args := `DELETE FROM usage_events`, event
+	if !own.IsZero() {
+		query, args = `UPDATE usage_events SET `+strings.Join(tokenColumns, "=?,")+`=?`, row(tokenValues(own), event)
+	}
+	_, err := s.writer().ExecContext(ctx, query+which+strings.Join(tokenColumns, "=? AND ")+`=?`, args...)
 	return err
 }
 

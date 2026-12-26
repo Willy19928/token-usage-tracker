@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -106,7 +107,7 @@ func parseFilter(query url.Values, loc *time.Location) (model.Filter, error) {
 		return filter, fmt.Errorf("until: 結束時間必須晚於開始時間")
 	}
 	filter.Mode = query.Get("mode")
-	if filter.Mode != "" && filter.Mode != "regular" && filter.Mode != "fast" && filter.Mode != "unknown" {
+	if !slices.Contains([]string{"", "regular", "fast", "fast_only", "ultrafast", "unknown"}, filter.Mode) {
 		return filter, fmt.Errorf("mode: 不支援的模式 %q", filter.Mode)
 	}
 	filter.Model = query.Get("model")

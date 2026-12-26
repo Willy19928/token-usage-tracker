@@ -31,6 +31,10 @@ var ErrAntigravitySignedOut = errors.New("antigravity is not signed in")
 // is older than the method.
 var errAntigravityUnsupported = errors.New("antigravity does not support this request")
 
+// errAntigravitySilent means the language server is there but tells nothing
+// for now.
+var errAntigravitySilent = errors.New("antigravity gave no answer")
+
 const (
 	antigravityStatusPath  = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
 	antigravitySummaryPath = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
@@ -204,26 +208,37 @@ func (c *AntigravityCollector) summary(ctx context.Context, hub antigravityHub, 
 	var read []antigravityReading
 	var copies []serverCopy
 	failed := errAntigravityUnsupported
-	asked, running := map[int]bool{}, map[string]bool{}
-	for _, candidate := range append([]antigravityHub{hub}, c.hubs()...) {
-		running[candidate.serverID()] = true
-		if asked[candidate.HTTPPort] {
-			continue
-		}
-		asked[candidate.HTTPPort] = true
-		if candidate.HTTPPort != hub.HTTPPort {
-			// Another server may be signed in to another account.
-			var status antigravityStatus
-			if err := c.query(ctx, candidate, antigravityStatusPath, &status); err != nil || status.UserStatus.Email != email {
+	// running are the servers of the account that are there. A discovery file
+	// can be of one that is gone, whose port another may have by now.
+	asked, running := map[int]bool{hub.HTTPPort: true}, map[string]bool{hub.serverID(): true}
+	for i, candidate := range append([]antigravityHub{hub}, c.hubs()...) {
+		if i > 0 {
+			if asked[candidate.HTTPPort] {
 				continue
 			}
+			var status antigravityStatus
+			switch err := c.query(ctx, candidate, antigravityStatusPath, &status); {
+			case errors.Is(err, errAntigravitySilent):
+				running[candidate.serverID()] = true
+				continue
+			case err != nil:
+				continue
+			}
+			asked[candidate.HTTPPort] = true
+			if status.UserStatus.Email != email {
+				continue
+			}
+			running[candidate.serverID()] = true
 		}
 		var summary antigravitySummary
 		switch err := c.query(ctx, candidate, antigravitySummaryPath, &summary); {
 		case errors.Is(err, errAntigravityUnsupported):
+			delete(running, candidate.serverID())
 			continue
 		case errors.Is(err, ErrAntigravityClosed):
-			// It has just told its status, so it runs.
+			if !errors.Is(err, errAntigravitySilent) {
+				delete(running, candidate.serverID())
+			}
 			failed = errors.New("antigravity quota summary: no answer")
 			continue
 		case err != nil:
@@ -233,8 +248,8 @@ func (c *AntigravityCollector) summary(ctx context.Context, hub antigravityHub, 
 		failed = errors.New("antigravity quota summary: no limits")
 		for _, group := range summary.Response.Groups {
 			for _, bucket := range group.Buckets {
-				// A disabled bucket may report no reset; it is still there.
-				if _, ok := antigravityWindows[bucket.Window]; !ok || bucket.BucketID == "" || (bucket.ResetTime == "" && !bucket.Disabled) {
+				// One that reports no reset for now is still there.
+				if antigravityWindows[bucket.Window] == 0 || bucket.BucketID == "" {
 					continue
 				}
 				if !slices.Contains(names, bucket.BucketID) {
@@ -274,6 +289,9 @@ func (c *AntigravityCollector) observeSummary(ctx context.Context, account Accou
 		key := r.bucket.BucketID
 		current[key] = true
 		if r.unread {
+			if err := c.Store.StillReported(ctx, Antigravity, account.ID, key, now); err != nil {
+				return err
+			}
 			continue
 		}
 		if err := c.Store.Observe(ctx, Observation{
@@ -352,13 +370,20 @@ func (c *AntigravityCollector) query(ctx context.Context, hub antigravityHub, pa
 	req.Header.Set("Connect-Protocol-Version", "1")
 	req.Header.Set("X-Codeium-Csrf-Token", hub.CSRFToken)
 	res, err := c.client().Do(req)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", ErrAntigravityClosed, errAntigravitySilent)
+	}
 	if err != nil {
 		return ErrAntigravityClosed
 	}
 	defer res.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
-	if res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusNotImplemented {
+	switch res.StatusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
 		return errAntigravityUnsupported
+	}
+	if res.StatusCode >= http.StatusInternalServerError {
+		return fmt.Errorf("%w: %s: HTTP %d", errAntigravitySilent, path[strings.LastIndex(path, "/")+1:], res.StatusCode)
 	}
 	if res.StatusCode != http.StatusOK || err != nil {
 		return fmt.Errorf("antigravity %s: HTTP %d", path[strings.LastIndex(path, "/")+1:], res.StatusCode)

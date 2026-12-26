@@ -2,6 +2,7 @@ package fspath
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -10,6 +11,16 @@ import (
 	"syscall"
 	"time"
 )
+
+// ReadJSON reads a JSON file that people or other programs write too: some
+// editors start it with a UTF-8 byte order mark, which is no JSON.
+func ReadJSON(path string, out any) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(bytes.TrimPrefix(data, []byte("\ufeff")), out)
+}
 
 // WriteFile replaces path with data in one step: a reader finds the old
 // content or the new, and an interruption leaves the old in place.

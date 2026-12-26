@@ -23,7 +23,7 @@
 
 | 來源 | 讀取的本機資料 | 記錄內容 |
 |---|---|---|
-| Codex | `CODEX_HOME`（預設 `~/.codex`）的 `sessions/`、`archived_sessions/` JSONL（含 Codex 壓縮後的 `.jsonl.zst`），以及 Codex 狀態資料庫的路徑與標題 | Token 分類、模型、來源、專案、Thread、Agent、Fast 模式 |
+| Codex | `CODEX_HOME`（預設 `~/.codex`）的 `sessions/`、`archived_sessions/` JSONL（含 Codex 壓縮後的 `.jsonl.zst`），以及 Codex 狀態資料庫的路徑與標題 | Token 分類、模型、來源、專案、Thread、Agent、Fast 與 Ultrafast 模式 |
 | Claude Code | `~/.claude/projects`、`~/.config/claude/projects` 下的 JSONL（含子代理與已同步到本機的 SSH 會話） | Token 分類、模型、5 分鐘／1 小時快取寫入、思考 Token、速度與推論地區 |
 | Antigravity | `~/.gemini/antigravity*/brain/*/.system_generated/logs/transcript.jsonl` 與對應的 `conversations/*.db` | Token 分類、模型、思考 Token、模型選擇紀錄 |
 
@@ -224,7 +224,7 @@ TokenUsage/
 
 金額是依各家公開 **Standard API 價格**換算的等價成本，**不是**你的訂閱扣款或實際帳單：
 
-- Codex 使用內建 OpenAI 價格表；明確標記為 Fast 的用量按 Codex 額度倍率折算。
+- Codex 使用內建 OpenAI 價格表；明確標記為 Fast 或 Ultrafast 的用量按 Codex 額度倍率折算。
 - Claude Code 依 Anthropic 官方日期費率，區分 5 分鐘與 1 小時快取寫入；快速模式與美國推論地區按官方倍率。
 - Antigravity 依各模型的日期費率，Gemini 3.1 Pro 長上下文使用較高費率。
 
