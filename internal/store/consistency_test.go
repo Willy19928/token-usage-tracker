@@ -27,6 +27,14 @@ func TestTimezonePersistsAndRepeatedHoursRemainDistinct(t *testing.T) {
 	if b.Location().String() != "America/New_York" {
 		t.Fatal("second process changed accounting timezone")
 	}
+	look, err := OpenReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer look.Close()
+	if status, err := look.Status(ctx); err != nil || status.AccountingTimezone != "America/New_York" || status.Machine != b.machine {
+		t.Fatalf("opened to look at: %+v, %v", status, err)
+	}
 	for _, value := range []string{"2026-11-01T05:30:00Z", "2026-11-01T06:30:00Z"} {
 		at, _ := time.Parse(time.RFC3339, value)
 		if _, err := b.InsertEvent(ctx, model.UsageEvent{ID: value, Timestamp: at, SessionID: "dst", Usage: model.TokenUsage{Input: 10, Total: 10}, Provenance: model.ProvenanceSessionJSONL}, ""); err != nil {

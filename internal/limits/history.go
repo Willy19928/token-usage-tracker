@@ -175,6 +175,9 @@ func mergeAccounts(ctx context.Context, tx *sql.Tx, account string, others []str
 		Codex, account, toleranceSeconds); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, endAtTheirReset(`w.provider=?2 AND w.account=?3`), toleranceSeconds, Codex, account); err != nil {
+		return err
+	}
 	return chartLastReadings(ctx, tx, Codex, account, 0)
 }
 

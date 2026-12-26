@@ -107,6 +107,9 @@ func TestAntigravityGeminiModelNames(t *testing.T) {
 		"gemini-4-hydrogen-tiered-xhigh": "gemini-4-hydrogen",
 		"gemini-4-hydrogen-tiered":       "gemini-4-hydrogen",
 		"gemini-4-neon-high":             "gemini-4-neon",
+		"gemini-4-neon-extra-low":        "gemini-4-neon",
+		"gemini-4-neon-extra":            "gemini-4-neon", // as versions before 1.2.4 saved it
+		"gemini-neon-tiered-thinking":    "gemini-4-neon",
 		"gemini-helium-tiered-xhigh":     "gemini-helium",
 		"gemini-3.8-flash-n":             "gemini-3.8-flash",
 		"gemini-pro-orchestrator-neon":   "gemini-4-neon",
@@ -126,6 +129,10 @@ func TestAntigravityGeminiModelNames(t *testing.T) {
 		"gemini-4-hydrogen-tiered-xhigh": "gemini-4-hydrogen",
 		"gemini-helium-tiered-xhigh":     "gemini-helium",
 		"gemini-4-neon-a":                "gemini-4-neon",
+		"gemini-4-neon-extra-low":        "gemini-4-neon",
+		"Gemini 4 Neon Extra High":       "gemini-4-neon",
+		"gemini-4-neon-thinking":         "gemini-4-neon",
+		"gemini-xenon-extra-low":         "gemini-xenon",
 	} {
 		if got := normalizeAGModel(label); got != want {
 			t.Errorf("normalizeAGModel(%q) = %q, want %q", label, got, want)

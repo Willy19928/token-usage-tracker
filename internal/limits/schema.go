@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS latest (
 	used_percent REAL NOT NULL DEFAULT 0,
 	resets_at INTEGER NOT NULL,
 	observed_at INTEGER NOT NULL,
+	reported_at INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY(provider, account, limit_key)
 );
 CREATE TABLE IF NOT EXISTS accounts (
@@ -147,7 +148,7 @@ func migrateColumns(ctx context.Context, tx *sql.Tx) error {
 	}
 	const number, text = `INTEGER NOT NULL DEFAULT 0`, `TEXT NOT NULL DEFAULT ''`
 	for _, column := range []struct{ table, name, definition string }{
-		{"windows", "reset_early", number},
+		{"windows", "reset_early", number}, {"latest", "reported_at", number},
 		{"file_cursors", "boundary", text}, {"file_cursors", "modified", number}, {"file_cursors", "flat", number},
 		{"file_cursors", "counter_input", number}, {"file_cursors", "counter_output", number}, {"file_cursors", "counter_told", number},
 		{"file_cursors", "copied_input", number}, {"file_cursors", "copied_output", number},
@@ -217,17 +218,20 @@ var repairs = []struct {
 		DELETE FROM windows WHERE id IN (SELECT id FROM ` + summaryStandIns + `)`, []any{Antigravity, toleranceSeconds}, nil},
 	// Until 1.2.3 a window still reported after its reset was read past it, by
 	// some versions for two minutes only, and 1.2.2 kept no reading of what it
-	// got to by then.
-	{"readings_end_at_their_reset", `INSERT INTO readings(` + readingColumns + `)
+	// got to by then. 1.2.3 ended a reading at the reset it told itself, which
+	// can be seconds after its window's, missed what a window split at an early
+	// reset had got to, and gave one still running a reading at its reset.
+	{"readings_end_at_their_windows_reset", `DELETE FROM readings WHERE observed_at=resets_at AND resets_at>unixepoch();
+		UPDATE windows AS w SET (last_seen,last_percent)=(SELECT r.observed_at,r.used_percent FROM readings AS r WHERE ` + ofWindow + ` ORDER BY r.observed_at DESC LIMIT 1)
+			WHERE ended_at=0 AND last_seen=resets_at AND resets_at>unixepoch() AND EXISTS (SELECT 1 FROM readings AS r WHERE ` + ofWindow + `);
+		INSERT INTO readings(` + readingColumns + `)
 			SELECT provider,account,limit_key,plan,label,window_minutes,used_percent,resets_at,resets_at FROM readings WHERE observed_at>resets_at` + joins["readings"] + `;
 		DELETE FROM readings WHERE observed_at>resets_at;
+		` + endAtTheirReset(`w.ended_at=0`) + `;
 		INSERT INTO readings(` + readingColumns + `)
-			SELECT provider,account,limit_key,plan,label,window_minutes,max_percent,resets_at,resets_at FROM windows AS w
-			WHERE ended_at=0 AND max_percent>(SELECT MAX(r.used_percent) FROM ` + windowReadings + `)` + joins["readings"] + `;
-		UPDATE windows AS w SET first_seen=MIN(first_seen,resets_at), last_seen=COALESCE((SELECT MAX(r.observed_at) FROM ` + windowReadings + `
-				AND r.observed_at>=w.resets_at),MIN(last_seen,resets_at)),
-			last_percent=COALESCE((SELECT r.used_percent FROM ` + windowReadings + ` AND r.observed_at>=w.resets_at ORDER BY r.observed_at DESC LIMIT 1),last_percent)
-			WHERE ended_at=0 AND (last_seen>resets_at OR EXISTS (SELECT 1 FROM ` + windowReadings + ` AND r.observed_at>w.last_seen))`,
+			SELECT provider,account,limit_key,plan,label,window_minutes,max_percent,resets_at,resets_at FROM windows AS w WHERE ` + lostPeak + joins["readings"] + `;
+		UPDATE windows AS w SET last_seen=w.resets_at, last_percent=r.used_percent FROM readings AS r
+			WHERE w.ended_at=0 AND w.last_seen<w.resets_at AND ` + ofWindow + ` AND r.observed_at=w.resets_at`,
 		[]any{toleranceSeconds}, nil},
 	// Until 1.2.2 only Claude's windows ended at an early reset that kept the
 	// reset time, and one of Antigravity's ran on through it.
@@ -235,10 +239,10 @@ var repairs = []struct {
 	{"antigravity_early_resets_split", "", nil, splitAtEarlyResets},
 }
 
-// windowReadings are the readings of the window w, as a table to select from
-// with its condition; ?1 is toleranceSeconds.
-const windowReadings = `readings AS r WHERE r.provider=w.provider AND r.account=w.account AND r.limit_key=w.limit_key
-	AND r.resets_at BETWEEN w.resets_at-?1 AND w.resets_at+?1`
+// lostPeak is the condition for a window w that is over to have got further
+// than any of its readings tells; ?1 is toleranceSeconds.
+const lostPeak = `ended_at=0 AND resets_at<=unixepoch()
+	AND max_percent>COALESCE((SELECT MAX(r.used_percent) FROM readings AS r WHERE ` + ofWindow + `),0)`
 
 // splitAtEarlyResets ends the Antigravity windows whose readings fell far with
 // the same reset time there, and gives what was read since a window of its own.

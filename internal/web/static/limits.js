@@ -251,7 +251,7 @@ function limitWindowState(window) {
     last,
     max,
     level: last >= 90 ? " critical" : last >= 70 ? " high" : "",
-    resetText: resetsAt ? t("limits.resetsAt", { time: limitTime(window.resets_at) }) : t("limits.resetUnknown"),
+    resetText: resetsAt ? t("limits.resetsAt", { time: limitTime(window.resets_at) }) : t("limits.notStarted"),
     countdown: !resetsAt ? "" : remaining > 0 ? t("limits.countdown", { time: limitDuration(remaining) }) : t("limits.resetDue"),
     // A tool may stop reporting a limit while another one binds (Antigravity's
     // weekly quota under its 5-hour one); show when this one was last read.
@@ -296,7 +296,7 @@ function limitModelCard(row) {
     return `<div class="limit-line${reading.level}">
         <div class="limit-line-head"><span>${escapeHTML(title)}</span><b>${escapeHTML(limitPercent(reading.last))}</b></div>
         ${limitMeter(`${row.name || t("limits.window.allModels")} · ${title}`, reading)}
-        <div class="limit-line-foot">${reading.countdown ? `<strong>${escapeHTML(reading.countdown)}</strong>` : ""}</div>
+        <div class="limit-line-foot"><strong>${escapeHTML(reading.countdown || reading.resetText)}</strong></div>
         ${limitTokensLine(window)}
         ${limitStaleLine(window, reading)}
       </div>`;
@@ -311,7 +311,8 @@ function limitModelCard(row) {
 // its reset reads 0% until the next reading.
 function renderLimitsCurrent(payload, active) {
   const container = $("#limitsCurrent");
-  $("#limitsCurrentMeta").textContent = active.length ? t("limits.currentMeta", { count: i18n.formatNumber(active.length) }) : "";
+  const running = active.filter((window) => window.active).length;
+  $("#limitsCurrentMeta").textContent = running ? t("limits.currentMeta", { count: i18n.formatNumber(running) }) : "";
   // A removed account picked in the filter says so and can be returned.
   const picked = state.limitsAccount === null ? null : (payload.accounts || []).find((account) => account.id === state.limitsAccount);
   if (picked?.hidden) {
@@ -711,10 +712,10 @@ function chooseLimitsRange(days) {
   markChosen($$("[data-limits-days]"), (button) => button.dataset.limitsDays === days, { aria: "aria-pressed", roving: false });
 }
 
-// A range asked for but not shown yet is dropped with the overview, and so is
-// the form it was asked with.
+// What was asked for and is not shown yet is dropped with the overview, and so
+// is the form a range was asked with.
 function leaveLimitsOverview() {
-  if (state.limitsRequested) ++state.requestSerial.limits;
+  ++state.requestSerial.limits;
   state.limitsRequested = null;
   $("#limitsRangeForm").hidden = true;
   showLimitsRangeError("");
@@ -730,7 +731,8 @@ async function loadLimitsOverview({ preserve = false } = {}) {
   const requested = state.limitsRequested;
   const range = requested || (state.limitsDays === "custom" ? state.limitsCustom : { days: state.limitsDays });
   $("#limitsRangeHint").textContent = t("range.hint", { zone: measurementTimezone });
-  if (!preserve) {
+  const keepVisible = preserve && state.limitsOverviewShown;
+  if (!keepVisible) {
     const loading = `<div class="empty-state">${escapeHTML(t("common.loading"))}</div>`;
     $("#limitsChart").innerHTML = loading;
     $("#limitsSummary").innerHTML = loading;
@@ -748,16 +750,18 @@ async function loadLimitsOverview({ preserve = false } = {}) {
     const payloads = Object.fromEntries(LIMIT_PROVIDERS.map((provider, index) => [provider, list[index]]));
     renderLimitsChart(data, payloads);
     renderLimitsSummary(payloads);
+    state.limitsOverviewShown = true;
   } catch (error) {
     if (serial !== state.requestSerial.limits) return;
     if (requested) {
       // The range before stays, on screen and chosen.
       state.limitsRequested = null;
       showLimitsRangeError(t("limits.loadError", { error: error.message }));
-      if (!preserve) loadLimitsOverview();
+      if (!keepVisible) loadLimitsOverview();
       return;
     }
-    if (preserve) return;
+    if (keepVisible) return;
+    state.limitsOverviewShown = false;
     $("#limitsChart").innerHTML = `<div class="empty-state">${escapeHTML(t("limits.loadError", { error: error.message }))}</div>`;
     $("#limitsSummary").innerHTML = "";
     toast(t("limits.loadError", { error: error.message }), true);
@@ -828,7 +832,11 @@ function setupLimits() {
     chooseLimitsRange(value);
     loadLimits();
   }));
-  $("#limitsRangeNow").addEventListener("click", () => { $("#limitsRangeEnd").value = measuredMinute(new Date()); });
+  $("#limitsRangeForm").addEventListener("input", () => showLimitsRangeError(""));
+  $("#limitsRangeNow").addEventListener("click", () => {
+    $("#limitsRangeEnd").value = measuredMinute(new Date());
+    showLimitsRangeError("");
+  });
   $("#limitsRangeForm").addEventListener("submit", (event) => {
     event.preventDefault();
     if (!$("#limitsRangeForm").reportValidity()) return;

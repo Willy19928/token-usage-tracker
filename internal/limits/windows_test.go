@@ -166,9 +166,11 @@ func TestReadingsAfterTheResetDoNotStretchTheWindow(t *testing.T) {
 // Opening the store once brings what earlier versions recorded after a
 // window's reset back to it, also after 1.2.2: that one left a reading of the
 // two minutes after the reset beyond the window's end, and lost the higher of
-// two or never charted it.
+// two or never charted it, also of a window that began at an early reset or has
+// no reading at all. What 1.2.3 charted ahead of time goes again.
 func TestOpenEndsReadingsAtTheReset(t *testing.T) {
 	ctx := context.Background()
+	ahead := time.Now().Add(24 * time.Hour).Unix()
 	dir := t.TempDir()
 	st, err := Open(dir)
 	if err != nil {
@@ -179,32 +181,47 @@ func TestOpenEndsReadingsAtTheReset(t *testing.T) {
 		`INSERT INTO windows(provider,account,limit_key,window_minutes,resets_at,first_seen,last_seen,max_percent,last_percent) VALUES
 			('antigravity','a','3p-5h',300,100000,90000,100300,60,60),('antigravity','a','3p-5h',300,200000,190000,200100,30,30),
 			('antigravity','a','3p-5h',300,300000,290000,300000,95,95),('antigravity','a','3p-5h',300,400000,390000,400000,66,66),
-			('antigravity','a','3p-5h',300,500000,490000,495000,70,60)`,
+			('antigravity','a','3p-5h',300,500000,490000,495000,70,60),('antigravity','a','3p-5h',300,600000,590000,590000,80,80)`,
+		fmt.Sprintf(`INSERT INTO windows(provider,account,limit_key,window_minutes,resets_at,first_seen,last_seen,max_percent,last_percent,started_at,ended_at,reset_early) VALUES
+			('antigravity','a','3p-weekly',10080,900000,500000,700000,90,90,0,700000,1),('antigravity','a','3p-weekly',10080,900000,710000,720000,60,50,700000,0,0),
+			('antigravity','a','3p-weekly',10080,%d,%d,%[1]d,75,75,0,0,0)`, ahead, ahead-7000),
+		fmt.Sprintf(`INSERT INTO readings(provider,account,limit_key,window_minutes,used_percent,resets_at,observed_at) VALUES
+			('antigravity','a','3p-weekly',10080,90,900000,500000),('antigravity','a','3p-weekly',10080,50,900000,710000),
+			('antigravity','a','3p-weekly',10080,55,%d,%d),('antigravity','a','3p-weekly',10080,75,%[1]d,%[1]d)`, ahead, ahead-7000),
 		`INSERT INTO readings(provider,account,limit_key,window_minutes,used_percent,resets_at,observed_at) VALUES
 			('antigravity','a','3p-5h',300,50,100000,90000),('antigravity','a','3p-5h',300,60,100000,100300),('antigravity','a','3p-5h',300,30,200000,190000),
 			('antigravity','a','3p-5h',300,50,300000,300000),('antigravity','a','3p-5h',300,65,400000,399000),('antigravity','a','3p-5h',300,66,400003,400050),
 			('antigravity','a','3p-5h',300,60,500000,490000)`,
-		`DELETE FROM meta WHERE key='readings_end_at_their_reset'`)
+		`DELETE FROM meta WHERE key='readings_end_at_their_windows_reset'`)
 	for range 2 {
 		st.Close()
 		if st, err = Open(dir); err != nil {
 			t.Fatal(err)
 		}
 		windows, err := st.Windows(ctx, Antigravity)
-		got := ""
+		got, weekly := "", ""
 		for _, w := range slices.Backward(windows) {
+			if w.WindowMinutes == 10080 {
+				weekly += fmt.Sprintf("%d-%d %v %v %d\n", w.FirstSeen.Unix()-ahead, w.LastSeen.Unix()-ahead, w.MaxPercent, w.LastPercent, w.GrewAt.Unix()-ahead)
+				continue
+			}
 			got += fmt.Sprintf("%d-%d %v %v %d\n", w.FirstSeen.Unix(), w.LastSeen.Unix(), w.MaxPercent, w.LastPercent, w.GrewAt.Unix())
 		}
 		if want := "90000-100000 60 60 100000\n190000-200000 30 30 190000\n290000-300000 95 95 300000\n" +
-			"390000-400003 66 66 400003\n490000-500000 70 70 500000\n"; err != nil || got != want {
+			"390000-400000 66 66 400000\n490000-500000 70 70 500000\n590000-600000 80 80 600000\n"; err != nil || got != want {
 			t.Fatalf("windows = %v\n%swant\n%s", err, got, want)
+		}
+		if want := fmt.Sprintf("%d-%d 90 90 %[1]d\n%[3]d-%d 60 60 %[4]d\n-7000--7000 75 55 -7000\n",
+			500000-ahead, 700000-ahead, 710000-ahead, 900000-ahead); weekly != want {
+			t.Fatalf("weekly windows =\n%swant\n%s", weekly, want)
 		}
 		readings, err := st.Readings(ctx, time.Unix(0, 0), time.Unix(1<<40, 0))
 		got = ""
 		for _, r := range readings {
-			got += fmt.Sprintf("%d=%v ", r.ObservedAt.Unix(), r.UsedPercent)
+			got += fmt.Sprintf("%d=%v ", r.ObservedAt.Unix()%ahead, r.UsedPercent)
 		}
-		if want := "90000=50 100000=60 190000=30 300000=95 399000=65 400003=66 490000=60 500000=70 "; err != nil || got != want {
+		if want := "90000=50 100000=60 190000=30 300000=95 399000=65 400000=66 490000=60 500000=90 500000=70 600000=80 " +
+			fmt.Sprintf("710000=50 900000=60 %d=55 ", ahead-7000); err != nil || got != want {
 			t.Fatalf("readings = %v\n%s\nwant\n%s", err, got, want)
 		}
 	}
@@ -283,7 +300,7 @@ func TestSplitWindowsKeepTheirPlan(t *testing.T) {
 		`INSERT INTO readings(provider,account,plan,limit_key,label,window_minutes,used_percent,resets_at,observed_at) VALUES
 			('antigravity','a','Pro','gemini-weekly','Old',10080,99,1000000,600000),('antigravity','a','Pro','gemini-weekly','Old',10080,5,1000000,650000),
 			('antigravity','a','Ultra','gemini-weekly','New',10080,40,1000000,700000),('antigravity','a','Ultra','gemini-weekly','New',10080,1,1000000,1000100)`,
-		`DELETE FROM meta WHERE key IN ('readings_end_at_their_reset','antigravity_early_resets_split')`)
+		`DELETE FROM meta WHERE key IN ('readings_end_at_their_windows_reset','antigravity_early_resets_split')`)
 	st.Close()
 	if st, err = Open(dir); err != nil {
 		t.Fatal(err)

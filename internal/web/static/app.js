@@ -128,6 +128,7 @@ const state = {
   limitsDays: 7,
   limitsCustom: null,
   limitsRequested: null,
+  limitsOverviewShown: false,
   limitsHiddenSeries: new Set(),
   limitsShowUnknown: false,
   limitsKind: "fiveHour",
@@ -548,11 +549,14 @@ async function loadFilterOptions({ force = false } = {}) {
     renderFilterOptions();
     return;
   }
+  const provider = state.provider;
   try {
-    state.filterOptions = await api(`/api/v1/dimensions?provider=${encodeURIComponent(state.provider)}`);
+    const options = await api(`/api/v1/dimensions?provider=${encodeURIComponent(provider)}`);
+    if (provider !== state.provider) return;
+    state.filterOptions = options;
     renderFilterOptions();
   } catch (error) {
-    toast(t("dynamic.filterLoadError", { error: error.message }), true);
+    if (provider === state.provider) toast(t("dynamic.filterLoadError", { error: error.message }), true);
   }
 }
 
@@ -1476,17 +1480,28 @@ async function loadCurrentView(options = {}) {
   return loadOverview(options);
 }
 
+// The answers each view waits for. They are dropped when it is left: it asks
+// again when it is shown again.
+const VIEW_REQUESTS = { overview: ["overview", "hourly", "hourlyContext"], daily: ["daily", "day"], details: ["breakdown", "sessions"] };
+
+function leaveView(view) {
+  if (view === "limits") {
+    clearTimeout(limitsRefreshTimer);
+    leaveLimitsOverview();
+    return;
+  }
+  if (view === "overview") clearTimeout(hourlyContextTimer);
+  for (const name of VIEW_REQUESTS[view]) ++state.requestSerial[name];
+}
+
 function switchView(next) {
   if (next === state.view) return;
+  leaveView(state.view);
   const currentPanel = $(`[data-view-panel="${state.view}"]`);
   const nextPanel = $(`[data-view-panel="${next}"]`);
   const preserve = Boolean(state.viewVisited[next]);
   state.view = next;
   document.documentElement.dataset.view = next;
-  if (next !== "limits") {
-    clearTimeout(limitsRefreshTimer);
-    leaveLimitsOverview();
-  }
   markChosen($$(".nav-tab"), (tab) => tab.dataset.view === next, { name: "active" });
   history.replaceState(null, "", `#${next}`);
   currentPanel.hidden = true;

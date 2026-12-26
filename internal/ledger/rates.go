@@ -165,8 +165,9 @@ func (m modelRules) auto(name string) (string, bool) {
 }
 
 // resolve returns the rate-card key that prices name and how it was chosen.
-// Saved rows win over built-in rates and automatic mapping; a model with
-// dated rates is priced only by them, and stays unpriced outside their dates.
+// Saved rows win over built-in rates and automatic mapping. A model with dated
+// rates is not mapped: outside their dates it has its built-in rates, if any,
+// and is unpriced otherwise.
 func (m modelRules) resolve(rows []DatedOverride, name string) (string, string) {
 	key := m.canonical(name)
 	custom := false

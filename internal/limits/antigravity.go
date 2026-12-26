@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -50,6 +51,9 @@ type AntigravityCollector struct {
 	GeminiHome string
 	Client     *http.Client
 	Now        func() time.Time
+
+	// What each running language server last said of each bucket.
+	said map[antigravityCopy]antigravityReading
 }
 
 type antigravityHub struct {
@@ -106,25 +110,65 @@ type antigravityBucket struct {
 	Disabled bool `json:"disabled"`
 }
 
-// fresher says bucket is a later reading of the same bucket than other: a
-// later window, or more of the same window used. Each running language server
-// keeps its own copy of the summary, and some lag behind the others. A
-// disabled bucket reads nothing, so any server that still reads the bucket
-// wins over it.
-func (bucket antigravityBucket) fresher(other antigravityBucket) bool {
-	if bucket.Disabled != other.Disabled {
-		return other.Disabled
+// antigravityCopy names one language server's copy of a bucket.
+type antigravityCopy struct {
+	port          int
+	token, bucket string
+}
+
+// antigravityReading is a bucket with the name of its model group and the time
+// its server first said this of it.
+type antigravityReading struct {
+	label  string
+	bucket antigravityBucket
+	since  time.Time
+}
+
+// laterWindow compares the resets of two readings of one bucket: 1 when r is
+// of a later window than other, -1 of an earlier one, 0 of the same.
+func (r antigravityReading) laterWindow(other antigravityReading) int {
+	// One without a reset time counts as the earliest.
+	resets, _ := time.Parse(time.RFC3339Nano, r.bucket.ResetTime)
+	previous, _ := time.Parse(time.RFC3339Nano, other.bucket.ResetTime)
+	if resets.Sub(previous).Abs() <= resetTolerance {
+		return 0
 	}
-	resets, err := time.Parse(time.RFC3339Nano, bucket.ResetTime)
-	if err != nil {
-		return false
+	return resets.Compare(previous)
+}
+
+// fresher says r is a later reading of the same bucket than other. Each
+// running language server keeps its own copy of the summary, and some lag
+// behind the others. The later window wins, and in one window the one with more
+// used, unless they lie as far apart as an early reset puts them: then the
+// server whose copy changed last knows of it. A disabled bucket reads nothing,
+// so any server that still reads the bucket wins over it.
+func (r antigravityReading) fresher(other antigravityReading) bool {
+	if r.bucket.Disabled != other.bucket.Disabled {
+		return other.bucket.Disabled
 	}
-	if previous, err := time.Parse(time.RFC3339Nano, other.ResetTime); err == nil {
-		if gap := resets.Sub(previous); gap > resetTolerance || gap < -resetTolerance {
-			return gap > 0
-		}
+	if order := r.laterWindow(other); order != 0 {
+		return order > 0
 	}
-	return antigravityUsed(bucket.RemainingFraction) > antigravityUsed(other.RemainingFraction)
+	used, before := antigravityUsed(r.bucket.RemainingFraction), antigravityUsed(other.bucket.RemainingFraction)
+	if order := r.since.Compare(other.since); order != 0 && fellFar(max(used, before), min(used, before)) {
+		return order > 0
+	}
+	return used > before
+}
+
+// told returns what a server says of a bucket with the time it first said so.
+func (c *AntigravityCollector) told(hub antigravityHub, r antigravityReading, now time.Time) antigravityReading {
+	place := antigravityCopy{hub.HTTPPort, hub.CSRFToken, r.bucket.BucketID}
+	r.since = now
+	if last, ok := c.said[place]; ok && last.bucket.Disabled == r.bucket.Disabled && last.laterWindow(r) == 0 &&
+		antigravityUsed(last.bucket.RemainingFraction) == antigravityUsed(r.bucket.RemainingFraction) {
+		r.since = last.since
+	}
+	if c.said == nil {
+		c.said = map[antigravityCopy]antigravityReading{}
+	}
+	c.said[place] = r
+	return r
 }
 
 // AntigravityHome is Antigravity's per-user folder.
@@ -168,7 +212,7 @@ func (c *AntigravityCollector) Collect(ctx context.Context) error {
 	// readings are the same limits under other names, so an account that has
 	// had a summary takes them only from a server that cannot give one: a
 	// summary that failed is asked for again next pass.
-	buckets, err := c.summary(ctx, hub, user.Email)
+	buckets, err := c.summary(ctx, hub, user.Email, now)
 	if err == nil {
 		return c.observeSummary(ctx, account, buckets, now)
 	}
@@ -206,22 +250,20 @@ func (c *AntigravityCollector) signedIn(ctx context.Context) (antigravityHub, an
 	return antigravityHub{}, antigravityStatus{}, result
 }
 
-// antigravityReading is a bucket with the name of its model group.
-type antigravityReading struct {
-	label  string
-	bucket antigravityBucket
-}
-
 // summary asks every running language server signed in to email for its quota
 // summary, starting with hub, and returns the buckets they name. Antigravity
 // regroups its models from time to time, so a bucket is whatever the summary
 // names now; the freshest server's reading wins. The error, when none names a
 // bucket, is errAntigravityUnsupported only when every server lacks the method.
-func (c *AntigravityCollector) summary(ctx context.Context, hub antigravityHub, email string) ([]antigravityReading, error) {
+func (c *AntigravityCollector) summary(ctx context.Context, hub antigravityHub, email string, now time.Time) ([]antigravityReading, error) {
 	var buckets []antigravityReading
 	failed := errAntigravityUnsupported
 	asked := map[int]bool{}
-	for _, candidate := range append([]antigravityHub{hub}, c.hubs()...) {
+	hubs := append([]antigravityHub{hub}, c.hubs()...)
+	maps.DeleteFunc(c.said, func(place antigravityCopy, _ antigravityReading) bool {
+		return !slices.ContainsFunc(hubs, func(h antigravityHub) bool { return h.HTTPPort == place.port && h.CSRFToken == place.token })
+	})
+	for _, candidate := range hubs {
 		if asked[candidate.HTTPPort] {
 			continue
 		}
@@ -252,10 +294,10 @@ func (c *AntigravityCollector) summary(ctx context.Context, hub antigravityHub, 
 				if _, ok := antigravityWindows[bucket.Window]; !ok || bucket.BucketID == "" || (bucket.ResetTime == "" && !bucket.Disabled) {
 					continue
 				}
-				r := antigravityReading{label: group.DisplayName, bucket: bucket}
+				r := c.told(candidate, antigravityReading{label: group.DisplayName, bucket: bucket}, now)
 				if i := slices.IndexFunc(buckets, func(b antigravityReading) bool { return b.bucket.BucketID == bucket.BucketID }); i < 0 {
 					buckets = append(buckets, r)
-				} else if bucket.fresher(buckets[i].bucket) {
+				} else if r.fresher(buckets[i]) {
 					buckets[i] = r
 				}
 			}

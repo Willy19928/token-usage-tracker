@@ -328,16 +328,22 @@ async function savePricing() {
   let overrides;
   try { overrides = ledger ? collectLedgerOverrides() : collectPricingOverrides(); } catch (error) { toast(error.message, true); return; }
   const button = $("#savePricing");
+  const tabs = $$("[data-pricing-provider]");
   button.disabled = true;
+  // Another source's rates would replace the ones being saved, which a failure
+  // leaves on screen to try again.
+  for (const tab of tabs) tab.disabled = true;
   try {
     await send(`/api/v1/pricing/overrides?provider=${provider}`, { overrides }, "PUT");
     invalidateDataCache();
     toast(t("pricing.saved"));
-    closeDialog($("#pricingDialog"));
+    // The dialog may have been closed and opened for another source.
+    if (state.pricingProvider === provider) closeDialog($("#pricingDialog"));
     await loadCurrentView();
   } catch (error) {
     toast(error.message, true);
   } finally {
+    for (const tab of tabs) tab.disabled = false;
     // Another source may be loading by now.
     button.disabled = !state.pricing;
   }

@@ -1,9 +1,11 @@
 package platform
 
 import (
+	"encoding/binary"
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf16"
 )
 
 func TestLauncherExecutableVBS(t *testing.T) {
@@ -19,6 +21,14 @@ func TestLauncherExecutableVBS(t *testing.T) {
 	settings := []string{`CODEX_HOME=D:\測試 "é"\codex`, "TOKEN_USAGE_TIMEZONE=Asia/Taipei"}
 	if got, environment, ok := parseVBSLauncher(vbsLauncher(executable, `C:\Users\測試 é`, settings)); !ok || got != executable || !slices.Equal(environment, settings) {
 		t.Fatalf("got %q %q %v, want %q %q", got, environment, ok, executable, settings)
+	}
+	// Versions 1.1.25 to 1.2.3 wrote UTF-16 with the path in the command.
+	earlier := []byte{0xFF, 0xFE}
+	for _, unit := range utf16.Encode([]rune(content)) {
+		earlier = binary.LittleEndian.AppendUint16(earlier, unit)
+	}
+	if again, environment, ok := parseVBSLauncher(earlier); !ok || again != got || environment != nil {
+		t.Fatalf("got %q %q %v, want %q", again, environment, ok, got)
 	}
 	if _, _, ok := parseVBSLauncher([]byte(`shell.Run "other.exe"`)); ok {
 		t.Fatal("parsed a launcher that does not start the service")

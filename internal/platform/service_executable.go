@@ -13,22 +13,28 @@ import (
 // executable, which is how a running service finds its own installation when
 // no install record exists yet.
 
+// vbsProgram is the variable the login script names the executable in.
+const vbsProgram = "TOKEN_USAGE_PROGRAM"
+
 var (
+	// Versions before 1.2.4 named the executable in the command itself.
 	vbsExecutable = regexp.MustCompile(`Chr\(34\) & "((?:[^"]|"")*)" & Chr\(34\) & " daemon"`)
 	vbsSetting    = regexp.MustCompile(`shell\.Environment\("Process"\)\("(\w+)"\) = "((?:[^"]|"")*)"`)
 )
 
 // vbsLauncher is the token-usage-start.vbs that runs executable for stateDir
 // with the given extra settings. It is UTF-16 because Windows reads any other
-// script in the system's own code page, which garbles a path outside it.
+// script in the system's own code page, which garbles a path outside it. The
+// command names the executable by a variable: Run replaces each %NAME% in a
+// command, and would in a path that holds one, but not in what it puts there.
 func vbsLauncher(executable, stateDir string, environment []string) []byte {
 	quoted := func(text string) string { return strings.ReplaceAll(text, `"`, `""`) }
 	script := `Set shell = CreateObject("WScript.Shell")` + "\r\n"
-	for _, setting := range append([]string{"TOKEN_USAGE_HOME=" + stateDir}, environment...) {
+	for _, setting := range append([]string{"TOKEN_USAGE_HOME=" + stateDir, vbsProgram + "=" + executable}, environment...) {
 		name, value, _ := strings.Cut(setting, "=")
 		script += `shell.Environment("Process")("` + name + `") = "` + quoted(value) + `"` + "\r\n"
 	}
-	script += `shell.Run Chr(34) & "` + quoted(executable) + `" & Chr(34) & " daemon", 0, False` + "\r\n"
+	script += `shell.Run """%` + vbsProgram + `%"" daemon", 0, False` + "\r\n"
 	out := []byte{0xFF, 0xFE}
 	for _, unit := range utf16.Encode([]rune(script)) {
 		out = binary.LittleEndian.AppendUint16(out, unit)
@@ -46,17 +52,23 @@ func parseVBSLauncher(data []byte) (executable string, environment []string, ok 
 		}
 		data = []byte(string(utf16.Decode(units)))
 	}
-	match := vbsExecutable.FindStringSubmatch(string(data))
-	if match == nil || match[1] == "" {
-		return "", nil, false
-	}
 	unquoted := func(text string) string { return strings.ReplaceAll(text, `""`, `"`) }
+	if match := vbsExecutable.FindStringSubmatch(string(data)); match != nil {
+		executable = unquoted(match[1])
+	}
 	for _, setting := range vbsSetting.FindAllStringSubmatch(string(data), -1) {
-		if setting[1] != "TOKEN_USAGE_HOME" {
-			environment = append(environment, setting[1]+"="+unquoted(setting[2]))
+		switch name, value := setting[1], unquoted(setting[2]); name {
+		case "TOKEN_USAGE_HOME":
+		case vbsProgram:
+			executable = value
+		default:
+			environment = append(environment, name+"="+value)
 		}
 	}
-	return unquoted(match[1]), environment, true
+	if executable == "" {
+		return "", nil, false
+	}
+	return executable, environment, true
 }
 
 // systemdUnit is the token-usage.service unit that runs executable for

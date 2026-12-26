@@ -131,7 +131,7 @@ func (s *Store) ShowAccount(ctx context.Context, provider, account string) error
 // those with no reading since their removal.
 func (s *Store) HiddenAccounts(ctx context.Context, provider string) (map[string]bool, error) {
 	accounts, err := sqlitedb.Column[string](ctx, s.db, `SELECT h.account FROM hidden_accounts AS h WHERE h.provider=?
-		AND h.hidden_at>=COALESCE((SELECT MAX(observed_at) FROM latest AS l WHERE l.provider=h.provider AND l.account=h.account),0)`, provider)
+		AND h.hidden_at>=COALESCE((SELECT MAX(`+lastReported+`) FROM latest AS l WHERE l.provider=h.provider AND l.account=h.account),0)`, provider)
 	out := map[string]bool{}
 	for _, account := range accounts {
 		out[account] = true

@@ -149,6 +149,13 @@ func OpenURL(rawURL string) error {
 	return exec.Command("xdg-open", rawURL).Start()
 }
 
+func directoryCommand(path string) (*exec.Cmd, error) {
+	if !HasGUI() {
+		return nil, fmt.Errorf("沒有桌面工作階段，請改為複製資料夾路徑")
+	}
+	return exec.Command("xdg-open", path), nil
+}
+
 // ServiceExecutable returns the executable the systemd user unit starts as
 // the background service for stateDir.
 func ServiceExecutable(stateDir string) (string, bool) {

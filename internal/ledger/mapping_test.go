@@ -204,3 +204,33 @@ func TestClaudePricingAddsUpNamesOfOneModel(t *testing.T) {
 		}
 	}
 }
+
+// Outside the dates of the user's own rates a model has its built-in ones; one
+// without any is unpriced there, also when its name maps to a built-in model.
+func TestRatesOutsideTheDatesOfCustomOnes(t *testing.T) {
+	until := "2026-12-01"
+	name, mapped := "claude-opus-5-5", "relay/claude-opus-5.5:thinking"
+	rows := []DatedOverride{
+		{Model: name, ValidFrom: "2026-11-01", ValidTo: &until, Input: 77},
+		{Model: mapped, ValidFrom: "2026-11-01", ValidTo: &until, Input: 78},
+	}
+	at := func(day int) time.Time { return time.Date(2026, 11, day, 12, 0, 0, 0, time.UTC) }
+	builtIn := claudeRules.rate(name, at(35), 0)
+	if builtIn == nil {
+		t.Fatal("no built-in rate")
+	}
+	for _, c := range []struct {
+		name   string
+		day    int
+		input  float64
+		reason string
+	}{
+		{name, 15, 77, ""}, {name, 35, builtIn.Input, ""},
+		{mapped, 15, 78, ""}, {mapped, 35, 0, "unverified_rate"},
+	} {
+		rate, manual, none := claudeRules.rateFor(rows, c.name, at(c.day), time.UTC, 0)
+		if none.ReasonKind != c.reason || (rate == nil) != (c.reason != "") || (manual != nil) != (c.day == 15) || (rate != nil && rate.Input != c.input) {
+			t.Errorf("%s on day %d: rate %+v, own %v, %+v", c.name, c.day, rate, manual != nil, none)
+		}
+	}
+}

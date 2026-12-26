@@ -70,17 +70,31 @@ func OpenReadOnly(path string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{db: db}
-	err = checkSchemaVersion(context.Background(), db)
-	var raw string
-	if err == nil {
-		raw, err = sqlitedb.Meta(context.Background(), db, "machine")
-	}
-	if err != nil {
+	if err := s.readSettled(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	_ = json.Unmarshal([]byte(raw), &s.machine)
 	return s, nil
+}
+
+// readSettled reads what was settled when the ledger was made: its time zone
+// and the computer it is of.
+func (s *Store) readSettled(ctx context.Context) error {
+	if err := checkSchemaVersion(ctx, s.db); err != nil {
+		return err
+	}
+	zone, err := sqlitedb.Meta(ctx, s.db, "accounting_timezone")
+	if err != nil {
+		return err
+	}
+	if zone != "" {
+		if err := s.countIn(zone); err != nil {
+			return err
+		}
+	}
+	machine, err := sqlitedb.Meta(ctx, s.db, "machine")
+	_ = json.Unmarshal([]byte(machine), &s.machine)
+	return err
 }
 
 // prepare brings the database to the current schema and opens the read pool.

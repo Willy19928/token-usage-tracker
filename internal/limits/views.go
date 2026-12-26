@@ -44,9 +44,10 @@ func (s *Store) Windows(ctx context.Context, provider string) ([]Window, error) 
 
 // Latest lists the most recent reading of each of a provider's limits, as
 // windows whose maximum is that reading. A limit that has not reset stays; one
-// past its reset stays at 0% while it was part of the account's most recent
-// reading, and goes once a newer reading no longer has it. Accounts removed
-// from the current view are left out until a reading newer than their removal.
+// past its reset, or read with no window running, stays at 0% while it was part
+// of the account's most recent reading, and goes once a newer reading no longer
+// has it. Accounts removed from the current view are left out until a reading
+// newer than their removal.
 // A limit that reset early and kept its reset time starts where the window
 // before it ended: the window length alone would reach back into usage the
 // reset already cleared. A window that ended because its limit left the
@@ -61,7 +62,7 @@ func (s *Store) Latest(ctx context.Context, provider string, now time.Time) ([]W
 		}
 		w.FirstSeen, w.MaxPercent = w.LastSeen, w.LastPercent
 		return err
-	}, `WITH newest AS (SELECT account, MAX(observed_at) AS at FROM latest WHERE provider=? GROUP BY account)
+	}, `WITH newest AS (SELECT account, MAX(`+lastReported+`) AS at FROM latest WHERE provider=? GROUP BY account)
 		SELECT l.provider,l.account,l.plan,l.limit_key,l.label,l.window_minutes,
 			COALESCE((SELECT w.resets_at FROM windows AS w WHERE w.provider=l.provider AND w.account=l.account AND w.limit_key=l.limit_key
 				AND w.resets_at BETWEEN l.resets_at-? AND l.resets_at+? AND w.ended_at=0 ORDER BY ABS(w.resets_at-l.resets_at) LIMIT 1),l.resets_at),
@@ -69,10 +70,14 @@ func (s *Store) Latest(ctx context.Context, provider string, now time.Time) ([]W
 			COALESCE((SELECT MAX(CASE WHEN w.reset_early THEN w.ended_at ELSE w.started_at END) FROM windows AS w WHERE w.provider=l.provider
 				AND w.account=l.account AND w.limit_key=l.limit_key AND w.resets_at BETWEEN l.resets_at-? AND l.resets_at+?),0)
 		FROM latest AS l JOIN newest AS n ON n.account=l.account
-		WHERE l.provider=? AND (l.resets_at>? OR l.observed_at>=n.at-?) AND NOT EXISTS (SELECT 1 FROM hidden_accounts AS h
+		WHERE l.provider=? AND (l.resets_at>? OR `+lastReported+`>=n.at-?) AND NOT EXISTS (SELECT 1 FROM hidden_accounts AS h
 			WHERE h.provider=l.provider AND h.account=l.account AND h.hidden_at>=n.at)
 		ORDER BY l.account, l.resets_at, l.limit_key`, provider, toleranceSeconds, toleranceSeconds, toleranceSeconds, toleranceSeconds, provider, now.Unix(), toleranceSeconds)
 }
+
+// lastReported is when a limit of latest was last reported, whatever that told.
+// reported_at is 0 for a row no reading was added to since 1.2.3.
+const lastReported = `MAX(observed_at,reported_at)`
 
 // Readings lists the readings observed from since through until, oldest first.
 func (s *Store) Readings(ctx context.Context, since, until time.Time) ([]Observation, error) {
@@ -122,15 +127,6 @@ func (w Window) OfModel() bool {
 // modelKey is the condition for column to be such a key.
 func modelKey(column string) string {
 	return `(` + column + ` LIKE '%` + strings.Join(modelKeyEnds, `' OR `+column+` LIKE '%`) + `')`
-}
-
-// runningReset is when the window of the latest reading of a limit resets, or
-// zero when it has by now or there is none.
-func (s *Store) runningReset(ctx context.Context, provider, account, key string, now time.Time) (time.Time, error) {
-	var resets time.Time
-	_, err := sqlitedb.Row(ctx, s.db, []any{sqlitedb.Unix(&resets)}, `SELECT resets_at FROM latest
-		WHERE provider=? AND account=? AND limit_key=? AND resets_at>?`, provider, account, key, now.Unix())
-	return resets, err
 }
 
 // ownsReset reports whether account has used a window of key that resets at

@@ -229,7 +229,10 @@ func (r *rolloutRead) counterAt(offset int64) tokenCounter {
 // where a cursor is; a fork's begin after the history it replays, which is
 // its parent's.
 func readRollout(ctx context.Context, path string, from fileCursor) (rolloutRead, error) {
-	opening := usage.ReadRolloutOpening(ctx, path)
+	opening, err := usage.ReadRolloutOpening(ctx, path)
+	if err != nil {
+		return rolloutRead{}, err
+	}
 	if !opening.Fork || from.offset > 0 {
 		return readRecords(ctx, path, opening, from, 0)
 	}

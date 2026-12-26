@@ -197,12 +197,12 @@ func TestPagePricingCards(t *testing.T) {
 // leaving it, and the form starts from the range on screen.
 func TestPageLeavingTheOverviewDropsTheRangeAskedFor(t *testing.T) {
 	runPage(t, pageSource(t, "markChosen", "openLimitsRange", "chooseLimitsRange", "leaveLimitsOverview", "showLimitsRangeError", "loadLimitsOverview")+`
-	const nodes = {}, $ = (id) => nodes[id] ||= { focus() {} }, $$ = () => [], t = (key) => key, escapeHTML = t, toast = t;
+	const nodes = {}, $ = (id) => nodes[id] ||= { focus() {} }, $$ = () => [], t = (key, values) => values?.error || key, escapeHTML = t, toast = t;
 	const state = { limitsDays: "7", limitsCustom: { since: "3", until: "4" }, limitsRequested: null, requestSerial: { limits: 0 } };
 	const measurementTimezone = "UTC", LIMIT_PROVIDERS = [], scheduleLimitsRefresh = () => {}, renderLimitsSummary = () => {}, measuredMinute = (date) => Math.round((Date.now() - date) / 86400_000);
 	const drawn = [], renderLimitsChart = (data) => drawn.push(data);
 	let answer;
-	const api = (url) => new Promise((resolve) => { answer = () => resolve(url.replace(/^.*\?/, "")); });
+	const api = (url) => new Promise((resolve, reject) => { answer = (error) => error ? reject(error) : resolve(url.replace(/^.*\?/, "")); });
 	const form = () => [nodes["#limitsRangeForm"].hidden, nodes["#limitsRangeStart"].value, nodes["#limitsRangeEnd"].value];
 	(async () => {
 		openLimitsRange();
@@ -218,11 +218,105 @@ func TestPageLeavingTheOverviewDropsTheRangeAskedFor(t *testing.T) {
 		leaveLimitsOverview();
 		answer();
 		await plain;
-		check("left while the range on screen was read again", drawn, ["days=7"]);
+		check("left while the range on screen was read again", drawn, []);
+		const back = loadLimitsOverview({ preserve: true });
+		check("shown again before anything was", nodes["#limitsChart"].innerHTML.includes("common.loading"), true);
+		answer(new Error("offline"));
+		await back;
+		check("a failure with nothing on screen", nodes["#limitsChart"].innerHTML.includes("offline"), true);
+		const again = loadLimitsOverview({ preserve: true });
+		answer();
+		await again;
+		nodes["#limitsChart"].innerHTML = "chart";
+		const refreshed = loadLimitsOverview({ preserve: true });
+		answer(new Error("offline"));
+		await refreshed;
+		check("a failure keeps what is on screen", [drawn, nodes["#limitsChart"].innerHTML], [["days=7"], "chart"]);
 		chooseLimitsRange("custom");
 		openLimitsRange();
 		check("the form over a custom range", form(), [false, "3", "4"]);
 	})();
+	`)
+}
+
+// A view that is left drops the answers it waits for, and asks again when it
+// is shown again. The others' are left alone.
+func TestPageLeavingAViewDropsItsAnswers(t *testing.T) {
+	runPage(t, pageSource(t, "VIEW_REQUESTS", "leaveView", "leaveLimitsOverview", "showLimitsRangeError", "switchView")+`
+	const nodes = {}, node = () => ({ hidden: true, classList: { add() {}, remove() {} } }), $ = (id) => nodes[id] ||= node(), $$ = () => [], markChosen = () => {};
+	const loaded = [], loadCurrentView = (options) => loaded.push([state.view, options.preserve]);
+	const document = { documentElement: { dataset: {} } }, history = { replaceState() {} }, requestAnimationFrame = () => {}, reducedMotion = () => true;
+	const limitsRefreshTimer = null, hourlyContextTimer = null;
+	const names = ["overview", "hourly", "hourlyContext", "daily", "day", "breakdown", "sessions", "limits"];
+	const state = { view: "overview", viewVisited: { overview: true }, limitsRequested: null, requestSerial: Object.fromEntries(names.map((name) => [name, 0])) };
+	const dropped = (next) => {
+		const before = { ...state.requestSerial };
+		switchView(next);
+		return names.filter((name) => state.requestSerial[name] !== before[name]);
+	};
+	check("overview", dropped("daily"), ["overview", "hourly", "hourlyContext"]);
+	check("daily", dropped("details"), ["daily", "day"]);
+	check("details", dropped("limits"), ["breakdown", "sessions"]);
+	check("the view on screen", dropped("limits"), []);
+	check("limits", dropped("overview"), ["limits"]);
+	check("asked again", loaded, [["daily", false], ["details", false], ["limits", false], ["overview", true]]);
+	`)
+}
+
+// The filters offer the models of the source on screen, not of the one that
+// was there when they were asked for.
+func TestPageFilterOptionsAreTheSourcesOwn(t *testing.T) {
+	runPage(t, pageSource(t, "loadFilterOptions")+`
+	const state = { provider: "codex", filterOptions: null }, answers = [], said = [];
+	let shown = 0;
+	const renderFilterOptions = () => { shown++; }, t = (key, values) => values.error, toast = (text) => said.push(text);
+	const api = (url) => new Promise((resolve, reject) => answers.push({ url, resolve, reject }));
+	(async () => {
+		const late = loadFilterOptions(), failed = loadFilterOptions();
+		state.provider = "claude";
+		const own = loadFilterOptions();
+		answers[2].resolve("claude's");
+		await own;
+		answers[0].resolve("codex's");
+		answers[1].reject(new Error("offline"));
+		await Promise.all([late, failed]);
+		check("the source's own", [state.filterOptions, shown, said, answers[2].url], ["claude's", 1, [], "/api/v1/dimensions?provider=claude"]);
+	})();
+	`)
+}
+
+// Changing the range of the limits takes away what was wrong with it.
+func TestPageLimitsRangeErrorGoesWithTheRange(t *testing.T) {
+	runPage(t, pageSource(t, "setupLimits", "showLimitsRangeError")+`
+	const nodes = {}, $ = (id) => nodes[id] ||= { on: {}, value: "", focus() {}, reportValidity: () => true, addEventListener(type, handler) { this.on[type] = handler; } }, $$ = () => [];
+	const t = (key) => key, measuredMinute = () => "9", loaded = [], loadLimits = () => loaded.push(state.limitsRequested), state = {};
+	setupLimits();
+	const error = () => [nodes["#limitsRangeError"].textContent, nodes["#limitsRangeError"].hidden];
+	const submit = (since, until) => {
+		$("#limitsRangeStart").value = since;
+		$("#limitsRangeEnd").value = until;
+		$("#limitsRangeForm").on.submit({ preventDefault() {} });
+	};
+	submit("5", "3");
+	check("out of order", error(), ["range.orderError", false]);
+	$("#limitsRangeForm").on.input();
+	check("typed", error(), ["", true]);
+	submit("5", "3");
+	$("#limitsRangeNow").on.click();
+	check("now", [error(), nodes["#limitsRangeEnd"].value, loaded], [["", true], "9", []]);
+	submit("5", "9");
+	check("asked for", [error(), loaded], [["", true], [{ since: "5", until: "9" }]]);
+	`)
+}
+
+// A limit that has not been used has no reset to count down to.
+func TestPageUnusedLimitHasNoReset(t *testing.T) {
+	runPage(t, pageSource(t, "limitPercentValue", "limitWindowState")+`
+	const validTime = (value) => Boolean(value), t = (key) => key, limitTime = t, limitDuration = t, now = new Date().toISOString();
+	const shown = (window) => { const s = limitWindowState({ last_seen: now, ...window }); return [s.last, s.resetText, s.countdown, s.stale]; };
+	check("unused", shown({ last_percent: 0, max_percent: 0 }), [0, "limits.notStarted", "", false]);
+	check("running", shown({ last_percent: 5, max_percent: 5, resets_at: new Date(Date.now() + 3600_000).toISOString() }), [5, "limits.resetsAt", "limits.countdown", false]);
+	check("over", shown({ last_percent: 5, max_percent: 5, resets_at: new Date(Date.now() - 1000).toISOString() }), [5, "limits.resetsAt", "limits.resetDue", false]);
 	`)
 }
 
@@ -282,6 +376,67 @@ func TestPageUpdatesBeforeTheFirstAnswer(t *testing.T) {
 		for (const id of ["checkUpdates", "saveUpdateDirectory", "resetUpdateDirectory", "openUpdateDirectory", "copyUpdateDirectory", "dismissUpdate", "installUpdate"]) await $("#" + id).on.click();
 		wait(() => check("asked and written", [posted.length, written], [5, []]), 20);
 	}, 20);
+	`)
+}
+
+// Only looking for a new version is shown as that.
+func TestPageUpdateStatusWhileAsked(t *testing.T) {
+	data, err := assets.ReadFile("static/updates.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runPage(t, `
+	const nodes = {};
+	const $ = (id) => nodes[id] ||= { on: {}, value: "", addEventListener(type, handler) { this.on[type] = handler; }, classList: { toggle() {} } };
+	const document = { hidden: true, addEventListener() {} }, window = document;
+	const status = { current_version: "1.0.0", latest_version: "1.0.0", auto_check: true, can_open_download_dir: true };
+	const answers = [], api = async () => ({ ...status }), send = () => new Promise((resolve) => answers.push(() => resolve({ ...status })));
+	const t = (key) => key, toast = () => {}, openDialog = () => {}, serverText = t, readStorage = () => "", writeStorage = () => {};
+	const wait = setTimeout;
+	globalThis.setTimeout = () => 0;
+	`+string(data)+`
+	wait(async () => {
+		const seen = [];
+		for (const ask of [() => $("#checkUpdates").on.click(), () => $("#openUpdateDirectory").on.click(), () => $("#resetUpdateDirectory").on.click(),
+			() => $("#autoCheckUpdates").on.change({ target: { checked: false } })]) {
+			const asked = ask();
+			seen.push([$("#updateStatus").textContent, Boolean($("#checkUpdates").disabled)]);
+			answers.pop()();
+			await asked;
+			await 0;
+			check("answered", [$("#updateStatus").textContent, Boolean($("#checkUpdates").disabled)], ["update.latestAlready", false]);
+		}
+		check("while asked", seen, [["update.checking", true], ["update.latestAlready", true], ["update.latestAlready", true], ["update.latestAlready", true]]);
+	}, 20);
+	`)
+}
+
+// Saving is about the source on screen: no other can be chosen meanwhile, and
+// a dialog opened anew for another one stays open.
+func TestPageSavingPricingKeepsTheSource(t *testing.T) {
+	runPage(t, pageSource(t, "savePricing")+`
+	const nodes = {}, $ = (id) => nodes[id] ||= { id }, tabs = [{}, {}], $$ = () => tabs, t = (key) => key, said = [], toast = (text) => said.push(text);
+	const collectPricingOverrides = () => ({}), collectLedgerOverrides = () => [], invalidateDataCache = () => {}, loadCurrentView = async () => {};
+	const closed = [], closeDialog = (dialog) => closed.push(dialog.id), state = { pricingProvider: "codex", pricing: {} };
+	let answer;
+	const send = () => new Promise((resolve, reject) => { answer = (error) => error ? reject(error) : resolve(); });
+	const disabled = () => tabs.map((tab) => tab.disabled);
+	(async () => {
+		let saving = savePricing();
+		check("while saving", disabled(), [true, true]);
+		answer(new Error("offline"));
+		await saving;
+		check("failed", [disabled(), closed, said], [[false, false], [], ["offline"]]);
+		saving = savePricing();
+		answer();
+		await saving;
+		check("saved", [disabled(), closed], [[false, false], ["#pricingDialog"]]);
+		saving = savePricing();
+		state.pricingProvider = "claude";
+		answer();
+		await saving;
+		check("opened for another source", closed.length, 1);
+	})();
 	`)
 }
 

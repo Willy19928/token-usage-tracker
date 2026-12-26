@@ -9,7 +9,7 @@ import (
 var (
 	agSelectionChange = regexp.MustCompile("(?i)changed setting `Model Selection` from .*? to ([^`\\n]+?)\\.(?:\\s+|$)")
 	agParenthetical   = regexp.MustCompile(`\([^)]*\)`)
-	agEffortWords     = regexp.MustCompile(`(?i)\b(thinking|xhigh|high|medium|low|fast)\b`)
+	agEffortWords     = regexp.MustCompile(`(?i)\b(thinking|xhigh|(?:extra[ -])?(?:high|low)|medium|fast)\b`)
 	agNonSlug         = regexp.MustCompile(`[^a-z0-9.]+`)
 	agEdgeDashes      = regexp.MustCompile(`^-+|-+$`)
 	agDashRuns        = regexp.MustCompile(`-{2,}`)
@@ -46,10 +46,10 @@ func normalizeAGModel(name string) string {
 // A step that names no choice reports the model ID it was served by, which
 // may add to the model's name a serving variant ("gemini-4-argon-s",
 // "gemini-4-neon-a"), a tier ("gemini-3.8-flash-tiered") or a thinking level
-// ("gemini-4-hydrogen-tiered-xhigh"). An Orchestrator planner reports its
+// ("gemini-4-hydrogen-tiered-xhigh", "gemini-4-neon-extra-low"). An Orchestrator planner reports its
 // role and model ("gemini-pro-orchestrator-neon").
 var (
-	agServingSuffix      = regexp.MustCompile(`-(?:s|trial|a|n|tiered|xhigh|high|medium|low)$`)
+	agServingSuffix      = regexp.MustCompile(`-(?:s|trial|a|n|tiered|thinking|xhigh|high|medium|low|extra)$`)
 	agOrchestratorServed = regexp.MustCompile(`^gemini-pro-orchestrator-([a-z]+)$`)
 	agGeminiGeneration   = regexp.MustCompile(`^gemini-(?:4-)?([a-z]+)$`)
 )

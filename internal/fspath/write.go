@@ -56,8 +56,10 @@ var heldWait = 5 * time.Second
 // WhileHeld runs action again while Windows refuses it a file that another
 // program holds: one that was just written is often looked through first, for a
 // moment.
-func WhileHeld(action func() error) error {
-	deadline := time.Now().Add(heldWait)
+func WhileHeld(action func() error) error { return whileHeld(heldWait, action) }
+
+func whileHeld(wait time.Duration, action func() error) error {
+	deadline := time.Now().Add(wait)
 	for {
 		err := action()
 		if !held(err) || time.Now().After(deadline) {
@@ -75,8 +77,18 @@ func held(err error) bool {
 }
 
 // OpenHeld opens a file for reading, one another program holds once it can.
-func OpenHeld(path string) (file *os.File, err error) {
-	err = WhileHeld(func() error {
+func OpenHeld(path string) (*os.File, error) { return openHeld(heldWait, path) }
+
+// briefWait is how long is waited for one of many files, which are looked at
+// again later anyway.
+const briefWait = 500 * time.Millisecond
+
+// OpenBriefly is OpenHeld for one of many files that are read again and again:
+// it does not wait long for each.
+func OpenBriefly(path string) (*os.File, error) { return openHeld(briefWait, path) }
+
+func openHeld(wait time.Duration, path string) (file *os.File, err error) {
+	err = whileHeld(wait, func() error {
 		file, err = os.Open(path)
 		return err
 	})

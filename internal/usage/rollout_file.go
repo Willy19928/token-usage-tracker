@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -20,21 +21,46 @@ import (
 // the decompressed content.
 const compressedRolloutSuffix = ".zst"
 
+// compressedRolloutSuffixes are the spellings of it a copy is found under,
+// where file names tell upper case from lower.
+var compressedRolloutSuffixes = []string{compressedRolloutSuffix, ".ZST"}
+
 // logicalRolloutPath maps a directory entry to the rollout path the scanner
 // tracks. A compressed copy is tracked under its .jsonl name unless the plain
 // file still exists, which then wins.
 func logicalRolloutPath(path string) (string, bool) {
-	lower := strings.ToLower(path)
-	switch {
-	case strings.HasSuffix(lower, ".jsonl"):
-		return path, true
-	case strings.HasSuffix(lower, ".jsonl"+compressedRolloutSuffix):
-		plain := path[:len(path)-len(compressedRolloutSuffix)]
-		if _, err := os.Stat(plain); errors.Is(err, os.ErrNotExist) {
-			return plain, true
+	plain, compressed := path, false
+	for _, suffix := range compressedRolloutSuffixes {
+		if name, ok := strings.CutSuffix(path, suffix); ok {
+			plain, compressed = name, true
+			break
 		}
 	}
-	return "", false
+	if !strings.EqualFold(filepath.Ext(plain), ".jsonl") {
+		return "", false
+	}
+	if compressed {
+		if _, err := os.Stat(plain); !errors.Is(err, os.ErrNotExist) {
+			return "", false
+		}
+	}
+	return plain, true
+}
+
+// compressedRollout finds the compressed copy of a rollout that missing, the
+// error of looking for it, says is not there itself. A copy that is there but
+// cannot be looked at is an error of its own: the rollout is not gone.
+func compressedRollout(path string, missing error) (string, os.FileInfo, error) {
+	for _, suffix := range compressedRolloutSuffixes {
+		info, err := os.Stat(path + suffix)
+		if err == nil && !info.IsDir() {
+			return path + suffix, info, nil
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", nil, err
+		}
+	}
+	return "", nil, missing
 }
 
 // rolloutInfo describes a compressed rollout by its decompressed size.
@@ -59,31 +85,38 @@ func StatRollout(path string) (os.FileInfo, error) {
 	if err == nil || !errors.Is(err, os.ErrNotExist) {
 		return info, err
 	}
-	compressed, zstErr := os.Stat(path + compressedRolloutSuffix)
-	if zstErr != nil || compressed.IsDir() {
+	copied, info, err := compressedRollout(path, err)
+	if err != nil {
 		return nil, err
 	}
-	size, sizeErr := compressedContentSize(path+compressedRolloutSuffix, compressed)
-	if sizeErr != nil {
-		return nil, sizeErr
+	size, err := compressedContentSize(copied, info)
+	if err != nil {
+		return nil, err
 	}
-	return rolloutInfo{FileInfo: compressed, size: size}, nil
+	return rolloutInfo{FileInfo: info, size: size}, nil
 }
 
 // openRollout opens a logical rollout path for reading its JSONL content.
 func openRollout(path string) (io.ReadCloser, error) {
-	file, err := os.Open(path)
-	if err == nil || !errors.Is(err, os.ErrNotExist) {
-		return file, err
+	file, err := fspath.OpenBriefly(path)
+	if err == nil {
+		return file, nil
 	}
-	compressed, zstErr := os.Open(path + compressedRolloutSuffix)
-	if zstErr != nil {
+	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	decoder, zstErr := zstd.NewReader(compressed, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
-	if zstErr != nil {
+	copied, _, err := compressedRollout(path, err)
+	if err != nil {
+		return nil, err
+	}
+	compressed, err := fspath.OpenBriefly(copied)
+	if err != nil {
+		return nil, err
+	}
+	decoder, err := zstd.NewReader(compressed, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
+	if err != nil {
 		compressed.Close()
-		return nil, zstErr
+		return nil, err
 	}
 	return &zstdRollout{decoder: decoder, file: compressed}, nil
 }
@@ -151,7 +184,7 @@ func compressedContentSize(path string, info os.FileInfo) (int64, error) {
 // between block headers, without decompressing. ok is false when a frame omits
 // its size or the layout is not understood.
 func frameContentSize(path string) (total int64, ok bool, err error) {
-	file, err := os.Open(path)
+	file, err := fspath.OpenBriefly(path)
 	if err != nil {
 		return 0, false, err
 	}
@@ -204,7 +237,7 @@ func frameContentSize(path string) (total int64, ok bool, err error) {
 }
 
 func decodedSize(path string) (int64, error) {
-	file, err := os.Open(path)
+	file, err := fspath.OpenBriefly(path)
 	if err != nil {
 		return 0, err
 	}

@@ -57,7 +57,12 @@ func DiscoverHome(ctx context.Context, home string) HomeDiscovery {
 		if sessions[i].RolloutPath == "" {
 			continue
 		}
-		path := resolveStateRollout(ctx, home, sessions[i], byName)
+		path, err := resolveStateRollout(ctx, home, sessions[i], byName)
+		if err != nil {
+			// It may be one that is there but cannot be read for now, which
+			// the scan of the file itself tells.
+			continue
+		}
 		if path == "" {
 			missing++
 			continue
@@ -91,57 +96,47 @@ func rolloutName(path string) string {
 	return strings.ToLower(parts[len(parts)-1])
 }
 
-func resolveStateRollout(ctx context.Context, home string, session model.SessionInfo, byName map[string][]string) string {
+// resolveStateRollout finds the rollout of a session the state database names,
+// or "" when there is none. The error is of one that may be it and cannot be
+// read.
+func resolveStateRollout(ctx context.Context, home string, session model.SessionInfo, byName map[string][]string) (string, error) {
 	path := fspath.StripExtended(session.RolloutPath)
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(home, path)
 	}
+	var unread error
 	if abs, err := canonicalPath(path); err == nil {
-		if info, err := StatRollout(abs); err == nil && !info.IsDir() {
-			return abs
+		info, err := StatRollout(abs)
+		if err == nil && !info.IsDir() {
+			return abs, nil
+		}
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			unread = err
 		}
 	}
 	// A matching filename alone must never attach another session's metadata.
 	// Only a unique candidate whose first session_meta owns this ID is safe.
 	if session.SessionID == "" {
-		return ""
+		return "", unread
 	}
 	var matched string
 	for _, candidate := range byName[rolloutName(session.RolloutPath)] {
-		if rolloutOwner(ctx, candidate) != session.SessionID {
+		opening, err := ReadRolloutOpening(ctx, candidate)
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				unread = err
+			}
+			continue
+		}
+		if opening.Owner != session.SessionID {
 			continue
 		}
 		if matched != "" && !fspath.Same(matched, candidate) {
-			return ""
+			return "", nil
 		}
 		matched = candidate
 	}
-	return matched
-}
-
-// rolloutOwner is the session whose rollout it is, or "" while the file does not
-// open with its complete metadata.
-func rolloutOwner(ctx context.Context, path string) string {
-	_, meta, _ := openingMeta(ctx, path)
-	return meta.thread()
-}
-
-// openingMeta reads the session_meta that opens a rollout, and its outer
-// timestamp. A session_meta further on can be a copied parent's.
-func openingMeta(ctx context.Context, path string) (at string, meta sessionMetaPayload, ok bool) {
-	records, err := OpenRecords(ctx, path, 0, maxRelevantRecord)
-	if err != nil {
-		return "", meta, false
-	}
-	defer records.Close()
-	if !records.Next() {
-		return "", meta, false
-	}
-	env, ok := records.envelope()
-	if !ok || env.Type != "session_meta" || json.Unmarshal(env.Payload, &meta) != nil {
-		return "", sessionMetaPayload{}, false
-	}
-	return env.Timestamp, meta, true
+	return matched, unread
 }
 
 // RolloutOpening is what the session_meta that opens a rollout says of it.
@@ -157,13 +152,23 @@ type RolloutOpening struct {
 }
 
 // ReadRolloutOpening reads how a rollout opens. What that does not say, as when
-// it is not a complete session_meta, is left empty.
-func ReadRolloutOpening(ctx context.Context, path string) (opening RolloutOpening) {
-	if at, meta, ok := openingMeta(ctx, path); ok {
-		opening.Owner, opening.Fork = meta.thread(), meta.ForkedFromID != ""
-		opening.At, _ = parseTimestamp(at)
+// it is not a complete session_meta, is left empty; one further on can be a
+// copied parent's.
+func ReadRolloutOpening(ctx context.Context, path string) (opening RolloutOpening, err error) {
+	records, err := OpenRecords(ctx, path, 0, maxRelevantRecord)
+	if err != nil {
+		return opening, err
 	}
-	return opening
+	defer records.Close()
+	if !records.Next() {
+		return opening, records.Err
+	}
+	var meta sessionMetaPayload
+	if env, ok := records.envelope(); ok && env.Type == "session_meta" && json.Unmarshal(env.Payload, &meta) == nil {
+		opening.Owner, opening.Fork = meta.thread(), meta.ForkedFromID != ""
+		opening.At, _ = parseTimestamp(env.Timestamp)
+	}
+	return opening, nil
 }
 
 // WalkRollouts lists the rollouts of a Codex home. A compressed one is named by

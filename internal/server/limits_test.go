@@ -484,6 +484,28 @@ func TestClaudeCurrentLimitStartsAtAnEarlyReset(t *testing.T) {
 			t.Fatalf("windows = %s", w.Body.String())
 		}
 	}
+
+	// Once Claude names no window at all, the limit is still there, unused:
+	// nothing counts toward it.
+	if err := st.ObserveUnused(ctx, limits.Observation{Provider: limits.Claude, Account: "a", Key: "seven_day", Label: "seven_day",
+		WindowMinutes: 10080, ObservedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	w = httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1:43189/api/v1/limits?provider=claude&current_only=1", nil))
+	var raw struct{ Current []map[string]any }
+	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil || len(raw.Current) != 1 {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	unused := raw.Current[0]
+	for _, name := range []string{"resets_at", "starts_at", "tokens", "estimate"} {
+		if value, ok := unused[name]; ok {
+			t.Errorf("an unused limit has %s %v", name, value)
+		}
+	}
+	if unused["active"] != false || unused["last_percent"] != 0.0 {
+		t.Errorf("unused = %v", unused)
+	}
 }
 
 // Antigravity is signed in to one account at a time: each account's window

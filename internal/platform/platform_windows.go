@@ -4,6 +4,7 @@ package platform
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -23,13 +24,17 @@ import (
 
 const showWindowHide = 0
 
-// unseenCommand is a console program that runs with a console of its own that
+// UnseenCommand is a console program that runs with a console of its own that
 // has no window, and so does what it starts in turn. Windows opens a window
 // for one started without a console to share, as in the background.
-func unseenCommand(name string, args ...string) *exec.Cmd {
-	command := exec.Command(name, args...)
+func UnseenCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	command := exec.CommandContext(ctx, name, args...)
 	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
 	return command
+}
+
+func unseenCommand(name string, args ...string) *exec.Cmd {
+	return UnseenCommand(context.Background(), name, args...)
 }
 
 // launcherPath is the script that starts the service at login.
@@ -94,15 +99,14 @@ func unsavedSettings() []string {
 	})
 }
 
-// system32 resolves a Windows system tool by absolute path, so a different
-// tool earlier on PATH (for example a Unix-style whoami) is never used.
-func system32(name string) string {
-	root := os.Getenv("SystemRoot")
-	if root == "" {
-		root = `C:\Windows`
-	}
-	return filepath.Join(root, "System32", name)
+// windowsTool resolves a tool of Windows by absolute path, so a different one
+// of its name earlier on PATH (for example a Unix-style whoami) is never used.
+func windowsTool(path ...string) string {
+	root := cmp.Or(os.Getenv("SystemRoot"), `C:\Windows`)
+	return filepath.Join(append([]string{root}, path...)...)
 }
+
+func system32(name string) string { return windowsTool("System32", name) }
 
 func LockDown(path string) error {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
@@ -340,8 +344,8 @@ func StartDetached(executable string, args ...string) error {
 }
 
 func HideConsole() {
-	kernel32 := syscall.NewLazyDLL("kernel32.dll")
-	user32 := syscall.NewLazyDLL("user32.dll")
+	kernel32 := windows.NewLazySystemDLL("kernel32.dll")
+	user32 := windows.NewLazySystemDLL("user32.dll")
 	getConsoleWindow := kernel32.NewProc("GetConsoleWindow")
 	showWindow := user32.NewProc("ShowWindow")
 	window, _, _ := getConsoleWindow.Call()
@@ -354,6 +358,10 @@ func HasGUI() bool { return true }
 
 func OpenURL(rawURL string) error {
 	return exec.Command(system32("rundll32.exe"), "url.dll,FileProtocolHandler", rawURL).Start()
+}
+
+func directoryCommand(path string) (*exec.Cmd, error) {
+	return exec.Command(windowsTool("explorer.exe"), path), nil
 }
 
 func RemoveInstalledExecutable(executable, stateDir string, purge bool) error {

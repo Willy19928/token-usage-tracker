@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -73,6 +74,10 @@ func TestReadingsTellTheSameInAnyOrder(t *testing.T) {
 		"at once beside the next":  {reading(T+60, 80, reset), reading(T+50, 10, next), reading(T+300, 12, next)},
 		"two late, and the next":   {reading(T+60, 80, reset), reading(T+400, 81, reset), reading(T+50, 10, next)},
 		"both over":                {reading(T+60, 80, reset), reading(2*T+60, 10, next), reading(2*T+400, 79, reset)},
+		"before, beside and after": {reading(T-10, 80, reset), reading(T-20, 10, reset.Add(500*time.Second)), reading(T+10, 85, reset)},
+		"resets seconds apart":     {reading(T-1000, 50, reset), reading(T+50, 66, reset.Add(3*time.Second)), reading(T+60, 70, reset)},
+		"a reset told lower":       {reading(T+50, 70, reset.Add(3*time.Second)), reading(T+1, 66, reset.Add(3*time.Second)), reading(T-1000, 70, reset)},
+		"alike, resets apart":      {reading(T+2, 60, reset.Add(3*time.Second)), reading(T+50, 60, reset.Add(2*time.Second)), reading(T+60, 60, reset)},
 	} {
 		want := ""
 		for _, order := range [][]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}} {
@@ -116,6 +121,56 @@ func TestReadingsTellTheSameInAnyOrder(t *testing.T) {
 	}
 	if latest, err := st.Latest(ctx, Codex, reset.Add(400*time.Second)); err != nil || len(latest) != 1 || latest[0].LastPercent != 10 {
 		t.Errorf("latest = %+v, %v; want the window running now", latest, err)
+	}
+}
+
+// A reading made after its window's reset never stands for the window running
+// since, and the limit counts as reported when it was made.
+func TestLatestReadingOfThreeIsTheSameInAnyOrder(t *testing.T) {
+	ctx := context.Background()
+	second := func(n int64) time.Time { return time.Unix(n, 0) }
+	list := []Observation{{UsedPercent: 80, ResetsAt: second(1000000), ObservedAt: second(999990)},
+		{UsedPercent: 10, ResetsAt: second(1000500), ObservedAt: second(999980)}, {UsedPercent: 85, ResetsAt: second(1000000), ObservedAt: second(1000010)}}
+	for _, order := range [][]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}, {1, 2}, {2, 1}} {
+		st := openTestStore(t)
+		for _, i := range order {
+			o := list[i]
+			o.Provider, o.Account, o.Key, o.WindowMinutes = Codex, "a", "codex:300", 300
+			if err := st.Observe(ctx, o); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var percent float64
+		var reported int64
+		if err := st.db.QueryRow(`SELECT used_percent,`+lastReported+` FROM latest`).Scan(&percent, &reported); err != nil {
+			t.Fatal(err)
+		}
+		want := 80.0
+		if len(order) == 2 {
+			want = 10
+		}
+		if percent != want || (order[0] == 2 || order[len(order)-1] == 2) && reported != 1000010 {
+			t.Errorf("in order %v: %v reported at %d; want %v at 1000010", order, percent, reported, want)
+		}
+	}
+}
+
+// A window keeps what was read of it no later than the earliest reset told of
+// it, the highest of what came after, in whatever order it is read.
+func TestReadingsEndAtTheEarliestResetOfTheirWindow(t *testing.T) {
+	ctx := context.Background()
+	for _, order := range [][]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}} {
+		st := openTestStore(t)
+		for _, i := range order {
+			r := [][3]int64{{50, 400000, 399000}, {66, 400003, 400050}, {70, 400000, 400060}}[i]
+			if err := st.Observe(ctx, Observation{Provider: Codex, Account: "a", Key: "w", WindowMinutes: 300, UsedPercent: float64(r[0]),
+				ResetsAt: time.Unix(r[1], 0), ObservedAt: time.Unix(r[2], 0)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got, want := everything(t, st), "a w 50.0 400000 399000\na w 70.0 400000 400000\n--\na w 400000 399000 400000 70.0 70.0 0\n"; !strings.HasPrefix(got, want) {
+			t.Errorf("in order %v:\n%swant\n%s", order, got, want)
+		}
 	}
 }
 
@@ -245,6 +300,27 @@ func TestCorrectedWindowTakesAReadingAfterItsReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got, want := everything(t, st), "a w 40.0 1000000 1000000\n--\na w 1000000 1000000 1000000 40.0 40.0 0\n--\n--\n--\n"; got != want {
+		t.Errorf("corrected to\n%swant\n%s", got, want)
+	}
+}
+
+// A mistaken reading is found where its window keeps it, at a reset seconds
+// before its own, and the window takes the earliest reset the real ones tell.
+func TestCorrectedWindowEndsAtTheEarliestReset(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	execAll(t, st, `INSERT INTO windows(provider,account,limit_key,window_minutes,resets_at,first_seen,last_seen,max_percent,last_percent)
+			VALUES('codex','a','w',300,1000000,990000,1000000,70,70)`,
+		`INSERT INTO readings(provider,account,limit_key,used_percent,resets_at,observed_at) VALUES('codex','a','w',20,1000001,990000),
+			('codex','a','w',30,1000001,999999),('codex','a','w',70,1000003,1000000)`)
+	real := func(percent float64, resets, at int64) Observation {
+		return Observation{Provider: Codex, Account: "a", Key: "w", UsedPercent: percent, ResetsAt: time.Unix(resets, 0), ObservedAt: time.Unix(at, 0)}
+	}
+	if err := st.correctLimit(ctx, Codex, "a", "w", []reading{{"w", 70, 1000003, 1000003}},
+		[]Observation{real(40, 1000003, 1000300), real(20, 999998, 990000)}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := everything(t, st), "a w 20.0 999998 990000\na w 40.0 1000003 999998\n--\na w 999998 990000 999998 40.0 40.0 0\n--\n--\n--\n"; got != want {
 		t.Errorf("corrected to\n%swant\n%s", got, want)
 	}
 }

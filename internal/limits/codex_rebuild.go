@@ -148,8 +148,9 @@ func (c *CodexCollector) rebuildFile(ctx context.Context, path string, log signI
 			return nil
 		}
 	}
-	opening, start := usage.ReadRolloutOpening(ctx, path), int64(0)
-	if opening.Fork {
+	start := int64(0)
+	opening, err := usage.ReadRolloutOpening(ctx, path)
+	if err == nil && opening.Fork {
 		if start, err = usage.ForkStart(ctx, path); err == nil && start <= 0 {
 			start = math.MaxInt64
 		}

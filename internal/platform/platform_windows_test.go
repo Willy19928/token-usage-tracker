@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+
+	"tokenusage/internal/fspath"
 )
 
 const (
@@ -27,19 +29,28 @@ const (
 func TestMain(m *testing.M) {
 	if os.Getenv(windowsLauncherEnvironment) == "1" {
 		started := filepath.Join(os.Getenv("TOKEN_USAGE_HOME"), "started")
-		if err := os.WriteFile(started, []byte(strings.Join(os.Args[1:], " ")+" "+os.Getenv("LIMITS_TRACKER_DATA")), 0o600); err != nil {
+		if err := writeReport(started, strings.Join(os.Args[1:], " ")+" "+os.Getenv("LIMITS_TRACKER_DATA")); err != nil {
 			os.Exit(1)
 		}
 		return
 	}
 	if report := os.Getenv(windowsConsoleEnvironment); report != "" {
 		window, _, _ := windows.NewLazySystemDLL("kernel32.dll").NewProc("GetConsoleWindow").Call()
-		if err := os.WriteFile(report, fmt.Appendf(nil, "console %t, window %t", OwnsConsole(), window != 0), 0o600); err != nil {
+		if err := writeReport(report, fmt.Sprintf("console %t, window %t", OwnsConsole(), window != 0)); err != nil {
 			os.Exit(1)
 		}
 		return
 	}
 	os.Exit(m.Run())
+}
+
+// writeReport leaves a report whole or not at all for the test that waits for
+// it.
+func writeReport(path, text string) error {
+	if err := os.WriteFile(path+".part", []byte(text), 0o600); err != nil {
+		return err
+	}
+	return fspath.WhileHeld(func() error { return os.Rename(path+".part", path) })
 }
 
 func TestWindowsProcessHelper(t *testing.T) {
@@ -49,11 +60,11 @@ func TestWindowsProcessHelper(t *testing.T) {
 	if report := os.Getenv(windowsStopEnvironment); report != "" {
 		stopped := make(chan struct{})
 		OnStopRequest(func() { close(stopped) })
-		if err := os.WriteFile(report, []byte("listening"), 0o600); err != nil {
+		if err := writeReport(report, "listening"); err != nil {
 			t.Fatal(err)
 		}
 		<-stopped
-		if err := os.WriteFile(report, []byte("saved"), 0o600); err != nil {
+		if err := writeReport(report, "saved"); err != nil {
 			t.Fatal(err)
 		}
 		return
@@ -144,10 +155,17 @@ func waitFor(t *testing.T, what string, done func() bool) {
 	t.Fatal(what)
 }
 
+// waitUntilEnded waits for a program that is not a child of this test to end:
+// only then can its file be removed, and the folder it is in.
+func waitUntilEnded(t *testing.T, program string) {
+	t.Helper()
+	waitFor(t, "the program started did not end", func() bool { return os.Remove(program) == nil })
+}
+
 // The login launcher of an earlier version is written anew, once, and starts
-// the program wherever it is installed.
+// the program wherever it is installed, also in a folder named like a variable.
 func TestLoginLauncherStartsAnyPath(t *testing.T) {
-	dir := foreignDir(t)
+	dir := filepath.Join(foreignDir(t), "100% %OS% & %")
 	stateDir, target := filepath.Join(dir, "state"), filepath.Join(dir, "token-usage.exe")
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -185,6 +203,34 @@ func TestLoginLauncherStartsAnyPath(t *testing.T) {
 		data, _ := os.ReadFile(filepath.Join(stateDir, "started"))
 		return string(data) == "daemon "+dir
 	})
+	waitUntilEnded(t, target)
+}
+
+// The entry under Installed apps is added only for the program that starts at
+// login for the folder, not for another copy that uses it.
+func TestStartsAtLogin(t *testing.T) {
+	stateDir := t.TempDir()
+	installed, other := filepath.Join(stateDir, "bin", "token-usage.exe"), filepath.Join(stateDir, "token-usage.exe")
+	command := `"C:\Windows\System32\wscript.exe" //B //Nologo "` + strings.ToUpper(launcherPath(stateDir)) + `"`
+	if startsAtLogin(command, installed, stateDir) {
+		t.Error("a folder without a launcher starts the program")
+	}
+	if err := os.WriteFile(launcherPath(stateDir), vbsLauncher(installed, stateDir, nil), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		command, executable string
+		want                bool
+	}{
+		{command, installed, true},
+		{command, strings.ToUpper(installed), true},
+		{command, other, false},
+		{`wscript.exe "` + launcherPath(filepath.Join(stateDir, "other")) + `"`, installed, false},
+	} {
+		if got := startsAtLogin(c.command, c.executable, stateDir); got != c.want {
+			t.Errorf("startsAtLogin(%s, %s) = %v", c.command, c.executable, got)
+		}
+	}
 }
 
 // The launcher carries the settings only this shell has; Windows gives the
@@ -222,6 +268,7 @@ func TestDetachedProgramsHaveAConsoleWithoutAWindow(t *testing.T) {
 	if got != "console true, window false" {
 		t.Fatal(got)
 	}
+	waitUntilEnded(t, target)
 }
 
 // A folder is private when nothing gives anyone else access to it.
@@ -393,10 +440,17 @@ func waitForWindowsProcessExit(t *testing.T, command *exec.Cmd) {
 	}
 }
 
-func TestSystem32FallsBackToWindowsFolder(t *testing.T) {
-	t.Setenv("SystemRoot", "")
-	if got, want := system32("whoami.exe"), `C:\Windows\System32\whoami.exe`; got != want {
-		t.Fatalf("system32 = %q, want %q", got, want)
+// The tools of Windows are named by their place in it, never looked up.
+func TestWindowsToolsAreNamedInFull(t *testing.T) {
+	for root, folder := range map[string]string{"": `C:\Windows`, `D:\Win`: `D:\Win`} {
+		t.Setenv("SystemRoot", root)
+		if got, want := system32("whoami.exe"), folder+`\System32\whoami.exe`; got != want {
+			t.Errorf("system32 = %q, want %q", got, want)
+		}
+		command, err := directoryCommand(`E:\updates`)
+		if want := folder + `\explorer.exe`; err != nil || command.Path != want || command.Args[1] != `E:\updates` {
+			t.Errorf("folder opened with %q %q, %v; want %q", command.Path, command.Args, err, want)
+		}
 	}
 }
 

@@ -3,12 +3,14 @@ package usage
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
 
+	"tokenusage/internal/fspath/heldtest"
 	"tokenusage/internal/store"
 )
 
@@ -89,6 +91,88 @@ func TestPlainRolloutWinsOverCompressedCopy(t *testing.T) {
 	}
 	if info, err := StatRollout(plain); err != nil || IsCompressedRollout(info) {
 		t.Fatalf("stat = %v, %v", info, err)
+	}
+}
+
+// A rollout whose compressed copy is there but cannot be read for now is not
+// gone: not to whoever looks for it, not to one that reads how it opens, and not
+// to the scan, which counts it as neither missing nor moved.
+func TestHeldCompressedRolloutIsNotGone(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	plain := filepath.Join(home, "sessions", "rollout-a.jsonl")
+	writeDiscoveryRollout(t, plain, "a")
+	content, err := os.ReadFile(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The state database names the folder it was in before.
+	writeDiscoveryState(t, home, "a", filepath.Join(home, "sessions", "2026", "rollout-a.jsonl"))
+	if err := os.Remove(plain); err != nil {
+		t.Fatal(err)
+	}
+	if opening, err := ReadRolloutOpening(ctx, plain); !errors.Is(err, os.ErrNotExist) || opening != (RolloutOpening{}) || !rolloutGone(plain) {
+		t.Fatalf("a missing rollout: %+v, %v", opening, err)
+	}
+	writeZstd(t, plain+".zst", string(content))
+	release := heldtest.Hold(t, plain+".zst")
+	for name, look := range map[string]func() error{
+		"stat":    func() error { _, err := StatRollout(plain); return err },
+		"open":    func() error { _, err := openRollout(plain); return err },
+		"opening": func() error { _, err := ReadRolloutOpening(ctx, plain); return err },
+	} {
+		if err := look(); err == nil || errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s: %v; want that it cannot be read", name, err)
+		}
+	}
+	if rolloutGone(plain) {
+		t.Error("the held rollout counts as gone")
+	}
+	if found := DiscoverHome(ctx, home); found.Warning != "" || len(found.Paths) != 1 {
+		t.Errorf("discovery = %+v", found)
+	}
+	release()
+	if opening, err := ReadRolloutOpening(ctx, plain); err != nil || opening.Owner != "a" {
+		t.Errorf("released: %+v, %v", opening, err)
+	}
+	if found := DiscoverHome(ctx, home); found.Warning != "" || found.Sessions[0].RolloutPath != plain {
+		t.Errorf("released: %+v", found)
+	}
+}
+
+// What keeps a copy from being looked at is told, too.
+func TestCompressedRolloutThatCannotBeLookedAtIsNotGone(t *testing.T) {
+	plain := filepath.Join(t.TempDir(), "rollout-a.jsonl")
+	if err := os.Symlink(plain+".zst", plain+".zst"); err != nil {
+		t.Skip("symbolic links are not allowed here")
+	}
+	if _, err := StatRollout(plain); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stat = %v", err)
+	}
+	if _, err := openRollout(plain); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Errorf("open = %v", err)
+	}
+}
+
+// Whatever listing a folder takes for a rollout can be read, also where names
+// tell upper case from lower.
+func TestCompressedRolloutInUpperCase(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "sessions", "ROLLOUT-A.JSONL")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeZstd(t, path+".ZST", accountingMeta)
+	paths := WalkRollouts(home)
+	if len(paths) != 1 || paths[0] != path {
+		t.Fatalf("rollouts = %v", paths)
+	}
+	if info, err := StatRollout(path); err != nil || info.Size() != int64(len(accountingMeta)) {
+		t.Fatalf("stat = %v, %v", info, err)
+	}
+	if opening, err := ReadRolloutOpening(context.Background(), path); err != nil || opening.Owner != "scope-test" {
+		t.Fatalf("opening = %+v, %v", opening, err)
 	}
 }
 

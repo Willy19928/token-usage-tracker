@@ -3,6 +3,7 @@
 package platform
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -60,6 +61,11 @@ func waitExit(running func() (bool, error)) error {
 
 // OnStopRequest is for Windows: elsewhere the program is stopped by a signal.
 func OnStopRequest(stop func()) {}
+
+// UnseenCommand is for Windows, where a program can open a window of its own.
+func UnseenCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	return exec.CommandContext(ctx, name, args...)
+}
 
 // The Installed apps entry, message boxes and a console window of its own
 // exist only on Windows.

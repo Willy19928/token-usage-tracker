@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -250,7 +249,7 @@ func runUpdate(paths config.Paths, dir string, job updateJob) (string, error) {
 	defer cancel()
 	var output []byte
 	err := fspath.WhileHeld(func() (err error) {
-		output, err = exec.CommandContext(ctx, candidate, "--version").Output()
+		output, err = platform.UnseenCommand(ctx, candidate, "--version").Output()
 		return err
 	})
 	if err != nil || !strings.HasPrefix(string(output), "token-usage "+job.Version+" ") {

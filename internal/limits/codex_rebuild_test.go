@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"tokenusage/internal/fspath/heldtest"
 	"tokenusage/internal/sqlitedb"
 )
 
@@ -342,7 +343,8 @@ func TestCodexRebuildWaitsForAnUnreadableRollout(t *testing.T) {
 	fork := codexLine(at, "session_meta", `{"id":"fork","forked_from_id":"parent"}`) + codexLine(at, "session_meta", `{"id":"parent"}`) +
 		codexLine(at, "event_msg", `{"type":"task_started","turn_id":"a"}`) + rateLine(at, "plus", weekly(20, reset), nil)
 	own := rateLine(at, "plus", weekly(20, reset), nil)
-	for _, readable := range []bool{true, false} {
+	for _, c := range []struct{ held, readable bool }{{false, true}, {false, false}, {true, true}} {
+		readable := c.readable
 		r := newSwitchRig(t, start, false)
 		r.signIn("a", "plus", start)
 		r.write("rollout-b.jsonl", own)
@@ -361,7 +363,11 @@ func TestCodexRebuildWaitsForAnUnreadableRollout(t *testing.T) {
 		if err := os.Rename(plain, plain+".held"); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(plain+".zst", []byte("no frame"), 0o600); err != nil {
+		release := func() {}
+		if c.held {
+			r.compress("rollout-b.jsonl", own)
+			release = heldtest.Hold(t, plain+".zst")
+		} else if err := os.WriteFile(plain+".zst", []byte("no frame"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		for pass := 1; pass < maxReadingsRetries; pass++ {
@@ -372,7 +378,8 @@ func TestCodexRebuildWaitsForAnUnreadableRollout(t *testing.T) {
 				t.Fatalf("pass %d: readings = %s, used by %q, cursors %s", pass, got, usedBy(t, r.st, at), r.cursors())
 			}
 		}
-		if readable {
+		release()
+		if readable && !c.held {
 			if err := os.Remove(plain + ".zst"); err != nil {
 				t.Fatal(err)
 			}

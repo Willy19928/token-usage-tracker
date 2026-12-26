@@ -86,7 +86,7 @@ func syncLauncher(executable, stateDir string) error {
 
 // syncUninstallEntry keeps the entry's version current after an in-place
 // update, and adds the entry for installs made before it existed: those are
-// recognised by the login start that points at this service folder.
+// recognised by the login start of this program for this service folder.
 func syncUninstallEntry(executable, stateDir, version string) error {
 	executable, err := filepath.Abs(executable)
 	if err != nil {
@@ -111,10 +111,20 @@ func syncUninstallEntry(executable, stateDir, version string) error {
 	}
 	defer run.Close()
 	command, _, err := run.GetStringValue("TokenUsage")
-	if err != nil || !strings.Contains(strings.ToLower(command), strings.ToLower(launcherPath(stateDir))) {
+	if err != nil || !startsAtLogin(command, executable, stateDir) {
 		return nil
 	}
 	return RegisterUninstallEntry(executable, version)
+}
+
+// startsAtLogin reports whether command, run at login, starts executable
+// through the launcher in stateDir.
+func startsAtLogin(command, executable, stateDir string) bool {
+	if !strings.Contains(strings.ToLower(command), strings.ToLower(launcherPath(stateDir))) {
+		return false
+	}
+	started, ok := ServiceExecutable(stateDir)
+	return ok && fspath.Same(started, executable)
 }
 
 func removeUninstallEntry() error {

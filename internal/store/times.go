@@ -37,14 +37,22 @@ func (s *Store) initTimezone(ctx context.Context) error {
 				name = timezone.Detect()
 			}
 		}
-		if s.location, err = time.LoadLocation(name); err != nil {
-			return fmt.Errorf("invalid accounting timezone: %w", err)
+		if err := s.countIn(name); err != nil {
+			return err
 		}
 		if settled {
 			return nil
 		}
 		return sqlitedb.SetMeta(ctx, tx, "accounting_timezone", name)
 	})
+}
+
+// countIn sets the zone days and hours are counted in.
+func (s *Store) countIn(name string) (err error) {
+	if s.location, err = time.LoadLocation(name); err != nil {
+		return fmt.Errorf("invalid accounting timezone: %w", err)
+	}
+	return nil
 }
 
 // localTime is the day, the hour and the hour's start an event at t counts in;

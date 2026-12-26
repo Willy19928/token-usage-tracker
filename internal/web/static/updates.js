@@ -1,6 +1,6 @@
 (() => {
   let status = null;
-  let pending = false;
+  let pending = ""; // the action the service is asked for
   let timer;
   let initialVersion;
   let generation = 0;
@@ -28,7 +28,7 @@
     // Only relevant when there is something to install; next to "updated" or
     // "latest already" it would contradict the status line.
     $("#updatePortable").classList.toggle("hidden", status.can_install || !status.available);
-    const phase = status.checking || pending ? "checking" : busy() || ["rolled_back", "failed"].includes(status.phase) ? status.phase : status.available ? "available" : status.phase === "updated" ? "updated" : status.latest_version ? "latestAlready" : "unchecked";
+    const phase = status.checking || pending === "check" ? "checking" : busy() || ["rolled_back", "failed"].includes(status.phase) ? status.phase : status.available ? "available" : status.phase === "updated" ? "updated" : status.latest_version ? "latestAlready" : "unchecked";
     $("#updateStatus").textContent = t(`update.${phase}`, { version: status.latest_version });
     $("#updateError").textContent = serverText(status.error) || "";
     $("#updateError").classList.toggle("hidden", !status.error);
@@ -63,7 +63,7 @@
     const previousAutoCheck = status?.auto_check;
     if (status && endpoint === "preferences" && Object.hasOwn(body, "auto_check")) status.auto_check = body.auto_check;
     generation++;
-    pending = true;
+    pending = endpoint;
     render();
     try {
       status = await send(`/api/v1/updates/${endpoint}`, body);
@@ -74,7 +74,7 @@
       // that refuses starts nothing.
       if (status && endpoint === "install" && !error.status) status.phase = "installing";
       toast(error.message, true);
-    } finally { pending = false; render(); schedule(); }
+    } finally { pending = ""; render(); schedule(); }
   }
 
   ["#updateButton", "#reviewUpdate"].forEach((id) => $(id).addEventListener("click", () => { openDialog(dialog); refresh(); }));

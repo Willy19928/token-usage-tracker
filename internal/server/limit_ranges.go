@@ -20,8 +20,8 @@ type limitWindow struct {
 	Labels        []string  `json:"labels"`
 	WindowMinutes int       `json:"window_minutes"`
 	StartsAt      time.Time `json:"starts_at,omitzero"`
-	ResetsAt      time.Time `json:"resets_at"`
-	EndedAt       time.Time `json:"ended_at,omitzero"` // an early reset ended it before ResetsAt
+	ResetsAt      time.Time `json:"resets_at,omitzero"` // none while no window runs
+	EndedAt       time.Time `json:"ended_at,omitzero"`  // an early reset ended it before ResetsAt
 	FirstSeen     time.Time `json:"first_seen"`
 	LastSeen      time.Time `json:"last_seen"`
 	MaxPercent    float64   `json:"max_percent"`
@@ -77,12 +77,12 @@ func minTime(a, b time.Time) time.Time {
 }
 
 // windowStart is when a window began: at an early reset, else a full window
-// before its reset. It is zero for a window of unknown length.
+// before its reset. It is zero for a window of unknown length or reset.
 func windowStart(w limits.Window) time.Time {
 	switch {
 	case !w.StartedAt.IsZero():
 		return w.StartedAt
-	case w.WindowMinutes > 0:
+	case w.WindowMinutes > 0 && !w.ResetsAt.IsZero():
 		return w.ResetsAt.Add(-time.Duration(w.WindowMinutes) * time.Minute)
 	}
 	return time.Time{}

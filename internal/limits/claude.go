@@ -181,13 +181,15 @@ func (c *ClaudeCollector) Collect(ctx context.Context) error {
 		o := meter.Observation
 		current[o.Key] = true
 		o.Provider, o.Account, o.Plan, o.ObservedAt = Claude, c.account.ID, c.account.Plan, now
-		if meter.unused {
-			// What ran until now was reset, whether that was due or not.
-			if o.ResetsAt, err = c.Store.runningReset(ctx, Claude, o.Account, o.Key, now); err != nil {
-				return err
-			}
+		switch {
+		case meter.unused:
+			err = c.Store.ObserveUnused(ctx, o)
+		case o.ResetsAt.IsZero():
+			err = c.Store.StillReported(ctx, Claude, o.Account, o.Key, now)
+		default:
+			err = c.Store.Observe(ctx, o)
 		}
-		if err := c.Store.Observe(ctx, o); err != nil {
+		if err != nil {
 			return err
 		}
 	}

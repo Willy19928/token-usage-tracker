@@ -110,6 +110,10 @@ func UninstallService(executable, stateDir string) error {
 func HasGUI() bool                { return os.Getenv("SSH_CONNECTION") == "" }
 func OpenURL(rawURL string) error { return exec.Command("/usr/bin/open", rawURL).Start() }
 
+func directoryCommand(path string) (*exec.Cmd, error) {
+	return exec.Command("/usr/bin/open", path), nil
+}
+
 func stopDarwinProcess(pid int, executable string) error {
 	if pid <= 0 || pid == os.Getpid() {
 		return nil

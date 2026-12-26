@@ -641,7 +641,7 @@ func TestClaudeCollectorReadsServerLimitRows(t *testing.T) {
 		}
 	}
 	latest, _ = st.Latest(context.Background(), Claude, now)
-	if len(latest) != 2 || latest[0].Key != "five_hour" || latest[0].LastPercent != 0 {
+	if len(latest) != 2 || latest[0].Key != "five_hour" || latest[0].LastPercent != 0 || !latest[0].ResetsAt.IsZero() {
 		t.Fatalf("latest after an early reset = %+v", latest)
 	}
 	windows, err := st.Windows(context.Background(), Claude)
@@ -1215,7 +1215,8 @@ func TestAntigravityDisabledBucketDoesNotHideAReading(t *testing.T) {
 		{BucketID: "3p-5h", Window: "5h", Disabled: true, ResetTime: "2026-11-08T14:00:00Z"},
 		{BucketID: "3p-5h", Window: "5h", Disabled: true, ResetTime: "2026-11-15T00:00:00Z"},
 	} {
-		if !reading.fresher(disabled) || disabled.fresher(reading) {
+		reads, off := antigravityReading{bucket: reading}, antigravityReading{bucket: disabled}
+		if !reads.fresher(off) || off.fresher(reads) {
 			t.Errorf("disabled %+v won over a reading", disabled)
 		}
 	}
