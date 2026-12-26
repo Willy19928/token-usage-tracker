@@ -108,6 +108,10 @@ func TestAntigravityGeminiModelNames(t *testing.T) {
 		"gemini-4-hydrogen-tiered":       "gemini-4-hydrogen",
 		"gemini-4-neon-high":             "gemini-4-neon",
 		"gemini-4-neon-extra-low":        "gemini-4-neon",
+		"gemini-4-neon-control":          "gemini-4-neon",
+		"gemini-neon-control":            "gemini-4-neon",
+		"gemini-4-neon-extra-high":       "gemini-4-neon",
+		"gemini-xenon-control":           "gemini-xenon-control",
 		"gemini-4-neon-extra":            "gemini-4-neon", // as versions before 1.2.4 saved it
 		"gemini-neon-tiered-thinking":    "gemini-4-neon",
 		"gemini-helium-tiered-xhigh":     "gemini-helium",

@@ -45,11 +45,12 @@ func normalizeAGModel(name string) string {
 
 // A step that names no choice reports the model ID it was served by, which
 // may add to the model's name a serving variant ("gemini-4-argon-s",
-// "gemini-4-neon-a"), a tier ("gemini-3.8-flash-tiered") or a thinking level
-// ("gemini-4-hydrogen-tiered-xhigh", "gemini-4-neon-extra-low"). An Orchestrator planner reports its
-// role and model ("gemini-pro-orchestrator-neon").
+// "gemini-4-neon-control"), a tier ("gemini-3.8-flash-tiered") or a thinking
+// level ("gemini-4-hydrogen-tiered-xhigh", "gemini-4-neon-extra-low"). An
+// Orchestrator planner reports its role and model
+// ("gemini-pro-orchestrator-neon").
 var (
-	agServingSuffix      = regexp.MustCompile(`-(?:s|trial|a|n|tiered|thinking|xhigh|high|medium|low|extra)$`)
+	agServingSuffix      = regexp.MustCompile(`-(?:s|trial|control|a|n|tiered|thinking|xhigh|high|medium|low|extra)$`)
 	agOrchestratorServed = regexp.MustCompile(`^gemini-pro-orchestrator-([a-z]+)$`)
 	agGeminiGeneration   = regexp.MustCompile(`^gemini-(?:4-)?([a-z]+)$`)
 )

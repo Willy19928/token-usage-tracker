@@ -279,16 +279,20 @@ func TestPrivateLooksAtEveryKindOfEntry(t *testing.T) {
 	}
 	own := "(A;OICI;FA;;;" + user.User.Sid.String() + ")"
 	const object = "bf967aba-0de6-11d0-a285-00aa003049e2"
-	for access, want := range map[string]bool{
-		"D:P" + own:                                             true,
-		"D:P(D;OICI;FW;;;AN)" + own:                             true,
-		"D:P(OD;OICI;FW;" + object + ";;AN)" + own:              true,
-		"D:P(XD;OICI;FW;;;AN;(Member_of {SID(WD)}))" + own:      true,
-		"D:P" + own + "(A;OICI;FA;;;WD)":                        false,
-		"D:P" + own + "(OA;OICI;FA;" + object + ";;WD)":         false,
-		"D:P" + own + "(XA;OICI;FA;;;WD;(Member_of {SID(WD)}))": false,
-		"D:NO_ACCESS_CONTROL":                                   false,
-	} {
+	private := []string{
+		"D:P" + own,
+		"D:P(D;OICI;FW;;;AN)" + own,
+		"D:P(OD;OICI;FW;" + object + ";;AN)" + own,
+		"D:P(XD;OICI;FW;;;AN;(Member_of {SID(WD)}))" + own,
+	}
+	open := []string{
+		"D:P" + own + "(A;OICI;FA;;;WD)",
+		"D:P" + own + "(OA;OICI;FA;" + object + ";;WD)",
+		"D:P" + own + "(XA;OICI;FA;;;WD;(Member_of {SID(WD)}))",
+		"D:NO_ACCESS_CONTROL",
+	}
+	for i, access := range append(private, open...) {
+		want := i < len(private)
 		descriptor, err := windows.SecurityDescriptorFromString(access)
 		if err != nil {
 			t.Fatalf("%s: %v", access, err)

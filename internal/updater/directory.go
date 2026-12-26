@@ -13,9 +13,10 @@ import (
 
 // defaultDownloadDirectory keeps update downloads out of the folders people
 // use. A download there is removed once the installer has been staged; only a
-// folder the user chose keeps its copy.
+// folder the user chose keeps its copy. On Linux the service has a temporary
+// folder of its own, which nothing else can open.
 func defaultDownloadDirectory(stateDir string) string {
-	if dir := os.TempDir(); filepath.IsAbs(dir) {
+	if dir := os.TempDir(); runtime.GOOS != "linux" && filepath.IsAbs(dir) {
 		return filepath.Join(dir, "token-usage-updates")
 	}
 	return filepath.Join(stateDir, "downloads")

@@ -9,7 +9,10 @@
   const dialog = $("#updateDialog");
 
   function render() {
-    if (!status) return;
+    if (!status) {
+      for (const id of ["#autoCheckUpdates", "#checkUpdates", "#updateDownloadDir", "#saveUpdateDirectory", "#resetUpdateDirectory", "#openUpdateDirectory"]) $(id).disabled = Boolean(pending);
+      return;
+    }
     $("#updateCurrent").textContent = `v${status.current_version}`;
     $("#updateLatest").textContent = status.latest_version ? `v${status.latest_version}` : "—";
     $("#autoCheckUpdates").checked = status.auto_check;
@@ -45,7 +48,7 @@
 
   async function refresh() {
     if (pending) return schedule();
-    const requestGeneration = generation;
+    const requestGeneration = ++generation;
     try {
       const next = await api("/api/v1/updates");
       if (requestGeneration !== generation || pending) return;
@@ -54,11 +57,13 @@
       if (initialVersion !== status.current_version && status.phase === "updated") { location.reload(); return; }
       render();
     } catch {
+      if (requestGeneration !== generation || pending) return;
       $("#updateStatus").textContent = t(busy() ? "update.reconnecting" : "update.unavailable");
     } finally { schedule(); }
   }
 
   async function action(endpoint, body) {
+    if (pending) return;
     // status is null until the service has answered once.
     const previousAutoCheck = status?.auto_check;
     if (status && endpoint === "preferences" && Object.hasOwn(body, "auto_check")) status.auto_check = body.auto_check;

@@ -5,6 +5,7 @@ async function openPricingDialog() {
 }
 
 async function loadPricing(provider) {
+  const serial = ++state.requestSerial.pricing;
   state.pricingProvider = provider;
   markChosen($$("[data-pricing-provider]"), (tab) => tab.dataset.pricingProvider === provider, { roving: false });
   const ledger = provider !== "codex";
@@ -19,14 +20,16 @@ async function loadPricing(provider) {
   // Saving before the source's own rates are here would replace them with none.
   $("#savePricing").disabled = $("#addOverride").disabled = true;
   try {
+    // Rates still being saved are not told before they are.
+    await state.pricingSave;
     const payload = await api(`/api/v1/pricing?provider=${provider}`);
-    if (state.pricingProvider !== provider) return;
+    if (serial !== state.requestSerial.pricing) return;
     state.pricing = payload;
     if (ledger) renderLedgerPricing(payload);
     else renderPricing(payload);
     $("#savePricing").disabled = $("#addOverride").disabled = false;
   } catch (error) {
-    if (state.pricingProvider !== provider) return;
+    if (serial !== state.requestSerial.pricing) return;
     $("#pricingOverrideList").innerHTML = `<div class="empty-state">${escapeHTML(error.message)}</div>`;
   }
 }
@@ -333,20 +336,23 @@ async function savePricing() {
   // Another source's rates would replace the ones being saved, which a failure
   // leaves on screen to try again.
   for (const tab of tabs) tab.disabled = true;
+  // The dialog may be closed and opened anew meanwhile, for any source. Then it
+  // stays open, and what it loads tells when it can be saved.
+  const opening = state.requestSerial.pricing;
+  const saving = send(`/api/v1/pricing/overrides?provider=${provider}`, { overrides }, "PUT").then(invalidateDataCache);
+  state.pricingSave = saving.catch(() => {});
   try {
-    await send(`/api/v1/pricing/overrides?provider=${provider}`, { overrides }, "PUT");
-    invalidateDataCache();
-    toast(t("pricing.saved"));
-    // The dialog may have been closed and opened for another source.
-    if (state.pricingProvider === provider) closeDialog($("#pricingDialog"));
-    await loadCurrentView();
+    await saving;
   } catch (error) {
+    if (opening === state.requestSerial.pricing) button.disabled = false;
     toast(error.message, true);
+    return;
   } finally {
     for (const tab of tabs) tab.disabled = false;
-    // Another source may be loading by now.
-    button.disabled = !state.pricing;
   }
+  toast(t("pricing.saved"));
+  if (opening === state.requestSerial.pricing) closeDialog($("#pricingDialog"));
+  await loadCurrentView();
 }
 
 function setupPricing() {

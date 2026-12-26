@@ -138,6 +138,12 @@ func mergeAccounts(ctx context.Context, tx *sql.Tx, account string, others []str
 				WHERE provider=? AND account=?`+join, account, Codex, id); err != nil {
 				return err
 			}
+			if table == "latest" {
+				if _, err := tx.ExecContext(ctx, `UPDATE latest AS l SET reported_at=MAX(l.reported_at,o.reported_at) FROM latest AS o
+					WHERE l.provider=?1 AND l.account=?2 AND o.provider=?1 AND o.account=?3 AND o.limit_key=l.limit_key`, Codex, account, id); err != nil {
+					return err
+				}
+			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE provider=? AND account=?`, Codex, id); err != nil {
 				return err
 			}
@@ -150,35 +156,79 @@ func mergeAccounts(ctx context.Context, tx *sql.Tx, account string, others []str
 		}
 	}
 	// The adopted window may already exist under the known account too, more
-	// than once: the first copy takes in all the others.
-	// What a window says now is what the copy read last says.
-	if _, err := tx.ExecContext(ctx, `WITH copies AS (SELECT k.id AS keep, x.*
-			FROM windows AS k JOIN windows AS x ON x.provider=k.provider AND x.account=k.account AND x.limit_key=k.limit_key
-			AND x.started_at=k.started_at AND x.id>=k.id AND ABS(x.resets_at-k.resets_at)<=?
-			WHERE k.provider=? AND k.account=?)
-		UPDATE windows AS w SET first_seen=d.first_seen, last_seen=d.last_seen, max_percent=d.max_percent,
-		resets_at=d.resets_at, window_minutes=d.window_minutes, last_percent=d.last_percent, ended_at=d.ended_at,
-		plan=COALESCE(d.plan, w.plan), label=COALESCE(d.label, w.label)
-		FROM (SELECT keep, MIN(first_seen) AS first_seen, MAX(last_seen) AS last_seen, MAX(max_percent) AS max_percent,
-			MIN(resets_at) AS resets_at, MAX(window_minutes) AS window_minutes,
-			(SELECT c.last_percent FROM copies AS c WHERE c.keep=g.keep ORDER BY c.last_seen DESC, c.last_percent DESC LIMIT 1) AS last_percent,
-			(SELECT c.ended_at FROM copies AS c WHERE c.keep=g.keep ORDER BY c.last_seen DESC, c.id LIMIT 1) AS ended_at,
-			(SELECT c.plan FROM copies AS c WHERE c.keep=g.keep AND c.plan<>'' ORDER BY c.last_seen DESC, c.id LIMIT 1) AS plan,
-			(SELECT c.label FROM copies AS c WHERE c.keep=g.keep AND c.label<>'' ORDER BY c.last_seen DESC, c.id LIMIT 1) AS label
-			FROM copies AS g GROUP BY keep HAVING COUNT(*)>1) AS d WHERE w.id=d.keep`, toleranceSeconds, Codex, account); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM windows WHERE provider=? AND account=? AND EXISTS (
-		SELECT 1 FROM windows AS keep WHERE keep.provider=windows.provider AND keep.account=windows.account
-		AND keep.limit_key=windows.limit_key AND keep.started_at=windows.started_at AND keep.id<windows.id
-		AND ABS(keep.resets_at-windows.resets_at)<=?)`,
-		Codex, account, toleranceSeconds); err != nil {
+	// than once.
+	if err := mergeCopies(ctx, tx, account); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, endAtTheirReset(`w.provider=?2 AND w.account=?3`), toleranceSeconds, Codex, account); err != nil {
 		return err
 	}
 	return chartLastReadings(ctx, tx, Codex, account, 0)
+}
+
+// windowCopy is one of the windows an account has of the same period.
+type windowCopy struct {
+	id, started, resets, first, last, ended int64
+	key, plan, label                        string
+	minutes                                 int
+	peak, percent                           float64
+}
+
+// mergeCopies makes one window of each period a Codex account has several of.
+// Resets drift, so the copies of one period are those whose resets lie close to
+// the one before, however far the first is from the last.
+func mergeCopies(ctx context.Context, tx *sql.Tx, account string) error {
+	windows, err := sqlitedb.Collect(ctx, tx, func(rows *sql.Rows, w *windowCopy) error {
+		return rows.Scan(&w.id, &w.key, &w.started, &w.resets, &w.first, &w.last, &w.ended, &w.plan, &w.label, &w.minutes, &w.peak, &w.percent)
+	}, `SELECT id,limit_key,started_at,resets_at,first_seen,last_seen,ended_at,plan,label,window_minutes,max_percent,last_percent FROM windows
+		WHERE provider=? AND account=? ORDER BY limit_key,started_at,resets_at,id`, Codex, account)
+	if err != nil {
+		return err
+	}
+	for len(windows) > 0 {
+		n := 1
+		for n < len(windows) && windows[n].key == windows[0].key && windows[n].started == windows[0].started && sameReset(windows[n].resets, windows[n-1].resets) {
+			n++
+		}
+		if n > 1 {
+			if err := mergeInto(ctx, tx, account, windows[:n]); err != nil {
+				return err
+			}
+		}
+		windows = windows[n:]
+	}
+	return nil
+}
+
+// mergeInto makes the first recorded of the copies, which are in the order of
+// their resets, take in the others.
+func mergeInto(ctx context.Context, tx *sql.Tx, account string, copies []windowCopy) error {
+	earliest, latest := copies[0].resets, copies[len(copies)-1].resets
+	// What a window says now is what the copy read last says.
+	slices.SortFunc(copies, func(a, b windowCopy) int {
+		return cmp.Or(cmp.Compare(b.last, a.last), cmp.Compare(b.percent, a.percent), cmp.Compare(a.id, b.id))
+	})
+	w := copies[0]
+	for _, c := range copies[1:] {
+		w.id, w.first, w.peak, w.minutes = min(w.id, c.id), min(w.first, c.first), max(w.peak, c.peak), max(w.minutes, c.minutes)
+		w.plan, w.label = cmp.Or(w.plan, c.plan), cmp.Or(w.label, c.label)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE windows SET resets_at=?,first_seen=?,last_seen=?,ended_at=?,plan=?,label=?,window_minutes=?,max_percent=?,last_percent=? WHERE id=?`,
+		earliest, w.first, w.last, w.ended, w.plan, w.label, w.minutes, w.peak, w.percent, w.id); err != nil {
+		return err
+	}
+	for _, c := range copies {
+		if c.id == w.id {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM windows WHERE id=?`, c.id); err != nil {
+			return err
+		}
+	}
+	// A reading too far from the reset they now share would be of none.
+	_, err := tx.ExecContext(ctx, `UPDATE readings SET resets_at=? WHERE provider=? AND account=? AND limit_key=? AND resets_at BETWEEN ? AND ?`,
+		earliest, Codex, account, w.key, earliest+toleranceSeconds+1, latest+toleranceSeconds)
+	return err
 }
 
 // HistoryAccounts lists the unknown accounts that still own windows.

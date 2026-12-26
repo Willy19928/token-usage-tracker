@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -158,7 +159,9 @@ func (s *Server) limitSeries(_ http.ResponseWriter, r *http.Request) (any, error
 			byLimit[limit] = item
 			series = append(series, item)
 		}
-		item.Plan, item.Label, item.WindowMinutes = reading.Plan, reading.Label, reading.WindowMinutes
+		// Not every reading names them all.
+		item.Plan, item.Label = cmp.Or(reading.Plan, item.Plan), cmp.Or(reading.Label, item.Label)
+		item.WindowMinutes = cmp.Or(reading.WindowMinutes, item.WindowMinutes)
 		item.Points = append(item.Points, limitPoint{Time: reading.ObservedAt, Percent: reading.UsedPercent, ResetsAt: reading.ResetsAt})
 	}
 	return map[string]any{"since": since, "until": until, "series": series}, nil

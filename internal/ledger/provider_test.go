@@ -2,15 +2,18 @@ package ledger
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"tokenusage/internal/sqlitedb"
 )
 
 // A scan that writes no record keeps the view and its revision for every
-// ledger; a record written by any means is loaded by the next scan, and an
+// ledger; a record another process imported is loaded by the next scan, and an
 // explicit reload always gives a new revision.
 func TestProviderScanReloadsOnlyWhenTheLedgerChanged(t *testing.T) {
 	ctx := context.Background()
@@ -34,6 +37,9 @@ func TestProviderScanReloadsOnlyWhenTheLedgerChanged(t *testing.T) {
 	if _, err := p.ledger.db.ExecContext(ctx, `INSERT INTO records(id,payload) VALUES(?,?)`, record.key(), payload); err != nil {
 		t.Fatal(err)
 	}
+	if err := putState(ctx, p.ledger.db, "scan", scanInfo{LastScan: "2026-12-19T00:00:00.000Z"}); err != nil {
+		t.Fatal(err)
+	}
 	if err := p.Scan(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -54,14 +60,14 @@ func TestProviderScanReloadsOnlyWhenTheLedgerChanged(t *testing.T) {
 func TestProviderDigestCoversCustomRates(t *testing.T) {
 	ctx := context.Background()
 	p := openClaudeFixture(t, claudeLine("a", "req_a", "2026-10-01T00:00:00Z", ""))
-	before, err := p.ledger.contentDigest(ctx)
+	before, err := p.ledger.overridesDigest(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := p.SetOverrides(ctx, []DatedOverride{{Model: "glm-4.6", Unpriced: true}}); err != nil {
 		t.Fatal(err)
 	}
-	after, err := p.ledger.contentDigest(ctx)
+	after, err := p.ledger.overridesDigest(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,5 +128,109 @@ func TestLedgerOfAReleasedVersionTakesNewRecords(t *testing.T) {
 	}
 	if left, err := sqlitedb.Column[string](ctx, p.ledger.db, `SELECT id FROM state ORDER BY id`); err != nil || !slices.Equal(left, []string{"scan", "source-fingerprints"}) {
 		t.Fatalf("state = %v, err %v", left, err)
+	}
+}
+
+// A scan that finds every source as the last one left it saves only when it
+// was made, and the view stays. One made by another process in between is seen
+// all the same, as are custom rates set there.
+func TestIdleScanSavesOnlyItsTime(t *testing.T) {
+	ctx := context.Background()
+	for name, open := range map[string]func(t *testing.T) (p, other *Provider, add func(n int)){
+		"claude": func(t *testing.T) (p, other *Provider, add func(int)) {
+			directory, home := t.TempDir(), t.TempDir()
+			add = func(n int) {
+				writeLines(t, filepath.Join(home, "projects", "p", fmt.Sprintf("s%d.jsonl", n)), claudeLine(fmt.Sprint("m", n), fmt.Sprint("r", n), fmt.Sprintf("2026-10-01T00:00:%02dZ", n), ""))
+			}
+			open := func() *Provider {
+				p, err := OpenClaude(directory, []string{home})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return p
+			}
+			return open(), open(), add
+		},
+		"antigravity": func(t *testing.T) (p, other *Provider, add func(int)) {
+			directory, home := t.TempDir(), t.TempDir()
+			add = func(n int) {
+				writeLines(t, agTranscriptPath(home, fmt.Sprint("conv-", n)), agPlannerLine(1, fmt.Sprintf("2026-12-01T00:00:%02dZ", n), 100, 10))
+			}
+			open := func() *Provider {
+				p, err := OpenAntigravity(directory, home)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return p
+			}
+			return open(), open(), add
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, other, add := open(t)
+			defer p.Close()
+			defer other.Close()
+			add(1)
+			scanOK(t, p)
+			first, revision := savedScan(t, p), p.Revision()
+			if _, err := p.ledger.db.Exec(`CREATE TABLE writes(id TEXT);
+				CREATE TRIGGER w1 AFTER INSERT ON state BEGIN INSERT INTO writes VALUES(NEW.id); END;
+				CREATE TRIGGER w2 AFTER UPDATE ON records BEGIN INSERT INTO writes VALUES('record'); END;
+				CREATE TRIGGER w3 AFTER INSERT ON records BEGIN INSERT INTO writes VALUES('record'); END`); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(5 * time.Millisecond)
+			scanOK(t, p)
+			idle := savedScan(t, p)
+			writes, err := sqlitedb.Column[string](ctx, p.ledger.db, `SELECT id FROM writes`)
+			if err != nil || !slices.Equal(writes, []string{"scan"}) {
+				t.Errorf("an idle scan wrote %v, %v", writes, err)
+			}
+			if idle.LastScan <= first.LastScan || idle.UnchangedSources != 1 || idle.FilesProcessed != 0 || p.Revision() != revision {
+				t.Errorf("idle scan = %+v after %+v, revision %d after %d", idle, first, p.Revision(), revision)
+			}
+			// What another process imported is not read again here, but shown.
+			add(2)
+			scanOK(t, other)
+			scanOK(t, p)
+			if scan := savedScan(t, p); scan.FilesProcessed != 0 || len(p.Entries()) != 2 || p.Revision() == revision {
+				t.Errorf("after another process: scan %+v, %d entries, revision %d after %d", scan, len(p.Entries()), p.Revision(), revision)
+			}
+			revision = p.Revision()
+			if err := other.SetOverrides(ctx, []DatedOverride{{Model: "glm-4.6", Unpriced: true}}); err != nil {
+				t.Fatal(err)
+			}
+			if scanOK(t, p); p.Revision() == revision {
+				t.Error("rates set by another process are not shown")
+			}
+			add(3)
+			if scanOK(t, p); len(p.Entries()) != 3 {
+				t.Errorf("%d entries, want 3", len(p.Entries()))
+			}
+		})
+	}
+}
+
+// A source that is gone no longer counts as known, and what was read of it
+// stays.
+func TestScanWithoutASourceItKnewKeepsItsRecords(t *testing.T) {
+	directory, home := t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "projects", "p", "s.jsonl")
+	writeLines(t, path, claudeLine("a", "req_a", "2026-10-01T00:00:00Z", ""))
+	p, err := OpenClaude(directory, []string{home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	scanOK(t, p)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		scanOK(t, p)
+		var known map[string]claudeFingerprint
+		if _, err := p.ledger.state(context.Background(), "source-fingerprints", &known); err != nil || len(known) != 0 || len(p.Entries()) != 1 {
+			t.Errorf("known %v, %v, %d entries", known, err, len(p.Entries()))
+		}
 	}
 }

@@ -187,14 +187,17 @@ func parseDiagnosticMode(body string) (string, model.ServiceMode, bool) {
 func (s *Scanner) scanDiagnosticModes(ctx context.Context, home string) {
 	paths, _ := filepath.Glob(filepath.Join(home, "logs_*.sqlite"))
 	for _, path := range paths {
-		progress, err := s.Store.DiagnosticCursor(ctx, path)
+		before, err := s.Store.DiagnosticCursor(ctx, path)
 		if err != nil {
 			continue
 		}
+		progress := before
 		if err = s.scanDiagnosticFile(ctx, home, path, &progress); err != nil {
 			progress.State = "unavailable"
 		}
-		_ = s.Store.PutDiagnosticCursor(ctx, progress)
+		if progress != before {
+			_ = s.Store.PutDiagnosticCursor(ctx, progress)
+		}
 	}
 }
 
@@ -225,9 +228,11 @@ func (s *Scanner) scanDiagnosticFile(ctx context.Context, home, path string, p *
 		p.LastID = first - 1
 	}
 	p.TargetID = last
-	p.State = "pending"
-	if err := s.Store.PutDiagnosticCursor(ctx, *p); err != nil {
-		return err
+	if p.LastID < last {
+		p.State = "pending"
+		if err := s.Store.PutDiagnosticCursor(ctx, *p); err != nil {
+			return err
+		}
 	}
 	for p.LastID < last {
 		if err := ctx.Err(); err != nil {

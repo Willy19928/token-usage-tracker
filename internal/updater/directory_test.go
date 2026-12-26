@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -307,5 +308,18 @@ func TestRemovalClearsReadOnlyFolders(t *testing.T) {
 		if _, err := os.Stat(dir); !os.IsNotExist(err) {
 			t.Fatal("read-only folder kept", dir, err)
 		}
+	}
+}
+
+// The service on Linux has a temporary folder of its own, so what is to be
+// opened from the page lies elsewhere there.
+func TestDefaultDownloadDirectoryCanBeOpened(t *testing.T) {
+	state := t.TempDir()
+	want := filepath.Join(state, "downloads")
+	if runtime.GOOS != "linux" {
+		want = filepath.Join(os.TempDir(), "token-usage-updates")
+	}
+	if got := defaultDownloadDirectory(state); got != want {
+		t.Errorf("default folder = %s, want %s", got, want)
 	}
 }

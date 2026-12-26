@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"path/filepath"
 	"strings"
 	"time"
@@ -76,8 +77,12 @@ func putRecord(ctx context.Context, tx *sql.Tx, id, payload string) error {
 // state reads one JSON document from the state table. found is false when the
 // key has never been written.
 func (l *ledgerDB) state(ctx context.Context, id string, out any) (found bool, err error) {
+	return state(ctx, l.db, id, out)
+}
+
+func state(ctx context.Context, db sqlitedb.Querier, id string, out any) (found bool, err error) {
 	var payload string
-	found, err = sqlitedb.Row(ctx, l.db, []any{&payload}, `SELECT payload FROM state WHERE id=?`, id)
+	found, err = sqlitedb.Row(ctx, db, []any{&payload}, `SELECT payload FROM state WHERE id=?`, id)
 	if err != nil || !found {
 		return false, err
 	}
@@ -109,12 +114,36 @@ type scanInfo struct {
 	LastScan string   `json:"lastScan"`
 }
 
-// finish saves a scan and the fingerprints its sources now have.
-func finish[F any](ctx context.Context, tx *sql.Tx, scan scanInfo, fingerprints map[string]F) error {
-	if err := putState(ctx, tx, "source-fingerprints", fingerprints); err != nil {
-		return err
-	}
-	return putState(ctx, tx, "scan", scan)
+// scanned tells when a scan was made and the one before it, and whether it
+// found nothing to save.
+type scanned struct {
+	at, before string
+	idle       bool
+}
+
+// saveScan saves a scan: what it read, by save, and the fingerprints its
+// sources now have. One that read nothing, of sources that are all as known,
+// leaves those alone.
+func saveScan[F comparable](ctx context.Context, db *ledgerDB, scan *scanInfo, known, fingerprints map[string]F, save func(tx *sql.Tx) error) (s scanned, err error) {
+	s.idle = scan.FilesProcessed == 0 && maps.Equal(fingerprints, known)
+	err = sqlitedb.Tx(ctx, db.db, func(tx *sql.Tx) error {
+		var last scanInfo
+		if _, err := state(ctx, tx, "scan", &last); err != nil {
+			return err
+		}
+		scan.LastScan = jsISOTime(time.Now())
+		s.at, s.before = scan.LastScan, last.LastScan
+		if !s.idle {
+			if err := save(tx); err != nil {
+				return err
+			}
+			if err := putState(ctx, tx, "source-fingerprints", fingerprints); err != nil {
+				return err
+			}
+		}
+		return putState(ctx, tx, "scan", scan)
+	})
+	return s, err
 }
 
 func jsonUnmarshal(payload string, out any) error { return json.Unmarshal([]byte(payload), out) }

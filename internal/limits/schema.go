@@ -3,6 +3,7 @@ package limits
 import (
 	"context"
 	"database/sql"
+	"strings"
 
 	"tokenusage/internal/sqlitedb"
 )
@@ -51,6 +52,15 @@ CREATE TABLE IF NOT EXISTS latest (
 	observed_at INTEGER NOT NULL,
 	reported_at INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY(provider, account, limit_key)
+);
+CREATE TABLE IF NOT EXISTS antigravity_copies (
+	account TEXT NOT NULL,
+	bucket TEXT NOT NULL,
+	server TEXT NOT NULL,
+	resets_at INTEGER NOT NULL,
+	used_percent REAL NOT NULL,
+	round INTEGER NOT NULL,
+	PRIMARY KEY(account, bucket, server)
 );
 CREATE TABLE IF NOT EXISTS accounts (
 	provider TEXT NOT NULL,
@@ -198,13 +208,7 @@ var repairs = []struct {
 		[]any{toleranceSeconds, toleranceSeconds}, nil},
 	// Until 1.2.2 a model's xhigh variant had a limit of its own next to the
 	// one its other variants share.
-	{"antigravity_xhigh_shared", `DELETE FROM windows AS x WHERE provider=?1 AND limit_key LIKE '%-xhigh:%' AND EXISTS (SELECT 1 FROM windows AS w
-			WHERE w.provider=x.provider AND w.account=x.account AND w.limit_key=replace(x.limit_key,'-xhigh:',':') AND ABS(w.resets_at-x.resets_at)<=?2);
-		UPDATE windows SET limit_key=replace(limit_key,'-xhigh:',':') WHERE provider=?1 AND limit_key LIKE '%-xhigh:%';
-		UPDATE OR IGNORE readings SET limit_key=replace(limit_key,'-xhigh:',':') WHERE provider=?1 AND limit_key LIKE '%-xhigh:%';
-		DELETE FROM readings WHERE provider=?1 AND limit_key LIKE '%-xhigh:%';
-		UPDATE OR IGNORE latest SET limit_key=replace(limit_key,'-xhigh:',':') WHERE provider=?1 AND limit_key LIKE '%-xhigh:%';
-		DELETE FROM latest WHERE provider=?1 AND limit_key LIKE '%-xhigh:%'`, []any{Antigravity, toleranceSeconds}, nil},
+	{"antigravity_xhigh_shared", sharedVariant("-xhigh:"), []any{Antigravity, toleranceSeconds}, nil},
 	// Until 1.2.2 a quota summary that failed had the quota per model recorded
 	// in its place: the same limits again, under other names. Those windows
 	// were first read while a summary's window ran; the ones reported before
@@ -220,27 +224,56 @@ var repairs = []struct {
 	// some versions for two minutes only, and 1.2.2 kept no reading of what it
 	// got to by then. 1.2.3 ended a reading at the reset it told itself, which
 	// can be seconds after its window's, missed what a window split at an early
-	// reset had got to, and gave one still running a reading at its reset.
-	{"readings_end_at_their_windows_reset", `DELETE FROM readings WHERE observed_at=resets_at AND resets_at>unixepoch();
-		UPDATE windows AS w SET (last_seen,last_percent)=(SELECT r.observed_at,r.used_percent FROM readings AS r WHERE ` + ofWindow + ` ORDER BY r.observed_at DESC LIMIT 1)
-			WHERE ended_at=0 AND last_seen=resets_at AND resets_at>unixepoch() AND EXISTS (SELECT 1 FROM readings AS r WHERE ` + ofWindow + `);
+	// reset had got to, and gave one still running a reading at its reset. 1.2.4
+	// took the last reading before an early reset for one of the window since,
+	// which could then be last seen before it was first, and left some of the
+	// readings at a reset to come.
+	{"readings_end_within_their_window", `DELETE FROM readings AS r WHERE observed_at>unixepoch() AND (observed_at=resets_at
+			OR EXISTS (SELECT 1 FROM windows AS w WHERE ` + ofWindow + ` AND w.resets_at=r.observed_at));
+		UPDATE windows AS w SET (last_seen,last_percent)=(SELECT observed_at,used_percent FROM (
+				SELECT r.observed_at,r.used_percent FROM readings AS r WHERE ` + ofWindow + `
+				UNION ALL SELECT MIN(w.first_seen,unixepoch()),MIN(w.last_percent,w.max_percent) WHERE NOT EXISTS (SELECT 1 FROM readings AS r WHERE ` + ofWindow + `))
+				ORDER BY observed_at DESC LIMIT 1)
+			WHERE ended_at=0 AND (last_seen<first_seen OR last_seen=resets_at AND resets_at>unixepoch());
 		INSERT INTO readings(` + readingColumns + `)
 			SELECT provider,account,limit_key,plan,label,window_minutes,used_percent,resets_at,resets_at FROM readings WHERE observed_at>resets_at` + joins["readings"] + `;
 		DELETE FROM readings WHERE observed_at>resets_at;
 		` + endAtTheirReset(`w.ended_at=0`) + `;
+		UPDATE windows AS w SET last_seen=w.resets_at, last_percent=r.used_percent ` + readAtReset + `;
 		INSERT INTO readings(` + readingColumns + `)
 			SELECT provider,account,limit_key,plan,label,window_minutes,max_percent,resets_at,resets_at FROM windows AS w WHERE ` + lostPeak + joins["readings"] + `;
-		UPDATE windows AS w SET last_seen=w.resets_at, last_percent=r.used_percent FROM readings AS r
-			WHERE w.ended_at=0 AND w.last_seen<w.resets_at AND ` + ofWindow + ` AND r.observed_at=w.resets_at`,
+		UPDATE windows AS w SET last_seen=w.resets_at ` + readAtReset,
 		[]any{toleranceSeconds}, nil},
 	// Until 1.2.2 only Claude's windows ended at an early reset that kept the
 	// reset time, and one of Antigravity's ran on through it.
 	{"windows_reset_early", `UPDATE windows SET reset_early=1 WHERE provider=? AND ended_at>0`, []any{Claude}, nil},
 	{"antigravity_early_resets_split", "", nil, splitAtEarlyResets},
+	// Until 1.2.4 a model's extra-high variant had a limit of its own too, and
+	// until 1.2.2 its extra-low one, both under the name before "high" and "low".
+	{"antigravity_extra_shared", sharedVariant("-extra:"), []any{Antigravity, toleranceSeconds}, nil},
 }
 
+// sharedVariant gives the Antigravity limits whose key has suffix, with the
+// colon after it, the key of the model without it, where that has no window of
+// the same period yet; ?1 is Antigravity and ?2 toleranceSeconds.
+func sharedVariant(suffix string) string {
+	return strings.ReplaceAll(`DELETE FROM windows AS x WHERE provider=?1 AND limit_key LIKE '%$:%' AND EXISTS (SELECT 1 FROM windows AS w
+			WHERE w.provider=x.provider AND w.account=x.account AND w.limit_key=replace(x.limit_key,'$:',':') AND ABS(w.resets_at-x.resets_at)<=?2);
+		UPDATE windows SET limit_key=replace(limit_key,'$:',':') WHERE provider=?1 AND limit_key LIKE '%$:%';
+		UPDATE OR IGNORE readings SET limit_key=replace(limit_key,'$:',':') WHERE provider=?1 AND limit_key LIKE '%$:%';
+		DELETE FROM readings WHERE provider=?1 AND limit_key LIKE '%$:%';
+		UPDATE OR IGNORE latest SET limit_key=replace(limit_key,'$:',':') WHERE provider=?1 AND limit_key LIKE '%$:%';
+		DELETE FROM latest WHERE provider=?1 AND limit_key LIKE '%$:%'`, "$:", suffix)
+}
+
+// readAtReset selects the windows w that a reading r at their reset is later
+// than their last; ?1 is toleranceSeconds.
+const readAtReset = `FROM readings AS r WHERE w.ended_at=0 AND w.last_seen<w.resets_at AND ` + ofWindow + ` AND r.observed_at=w.resets_at`
+
 // lostPeak is the condition for a window w that is over to have got further
-// than any of its readings tells; ?1 is toleranceSeconds.
+// than any of its readings tells; ?1 is toleranceSeconds. That may have been
+// after its last reading or, with use given back, before it, so what it was
+// last at stays.
 const lostPeak = `ended_at=0 AND resets_at<=unixepoch()
 	AND max_percent>COALESCE((SELECT MAX(r.used_percent) FROM readings AS r WHERE ` + ofWindow + `),0)`
 

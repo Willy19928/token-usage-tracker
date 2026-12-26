@@ -125,7 +125,7 @@ CREATE TABLE IF NOT EXISTS record_revisions(id TEXT NOT NULL,old_hash TEXT NOT N
 		Name: ProviderAntigravity, Label: "Antigravity", ledger: db, rules: antigravityRules,
 		notes: []string{"gemini_long_context", "routing_model"},
 	}
-	p.scan = func(ctx context.Context) error { return scanAntigravity(ctx, db, geminiHome) }
+	p.scan = func(ctx context.Context) (scanned, error) { return scanAntigravity(ctx, db, geminiHome) }
 	p.load = func(ctx context.Context) ([]Entry, error) { return loadAntigravity(ctx, db, p.location()) }
 	return p, nil
 }

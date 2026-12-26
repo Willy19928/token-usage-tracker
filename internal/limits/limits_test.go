@@ -17,6 +17,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"tokenusage/internal/sqlitedb"
 )
 
 func openTestStore(t *testing.T) *Store {
@@ -1205,23 +1207,6 @@ func TestRetiredLimitPastItsResetEndsOnItsOwn(t *testing.T) {
 	}
 }
 
-// A disabled bucket reads nothing: whichever server's copy comes first, a
-// server that still reads the bucket wins over it.
-func TestAntigravityDisabledBucketDoesNotHideAReading(t *testing.T) {
-	used := 0.6
-	reading := antigravityBucket{BucketID: "3p-5h", Window: "5h", RemainingFraction: &used, ResetTime: "2026-11-08T14:00:00Z"}
-	for _, disabled := range []antigravityBucket{
-		{BucketID: "3p-5h", Window: "5h", Disabled: true},
-		{BucketID: "3p-5h", Window: "5h", Disabled: true, ResetTime: "2026-11-08T14:00:00Z"},
-		{BucketID: "3p-5h", Window: "5h", Disabled: true, ResetTime: "2026-11-15T00:00:00Z"},
-	} {
-		reads, off := antigravityReading{bucket: reading}, antigravityReading{bucket: disabled}
-		if !reads.fresher(off) || off.fresher(reads) {
-			t.Errorf("disabled %+v won over a reading", disabled)
-		}
-	}
-}
-
 // A 401 that a refresh cannot cure ends the pass: the usage endpoint is not
 // asked without a login.
 func TestClaudeCollectorStopsWhenTheRefreshFails(t *testing.T) {
@@ -1441,6 +1426,57 @@ func TestAdoptedHistoryMergesEveryCopy(t *testing.T) {
 	w := windows[0]
 	if w.Account != "acct" || w.FirstSeen.Unix() != 50 || w.LastSeen.Unix() != 300 || w.MaxPercent != 9 || w.LastPercent != 7 {
 		t.Fatalf("window = %+v", w)
+	}
+}
+
+// Copies whose resets drift, each close to the one before, are one window's
+// however far the first is from the last, and all of what they and their
+// readings tell stays. When the limit was last reported does too.
+func TestAdoptedHistoryMergesWindowsWhoseResetsDrift(t *testing.T) {
+	ctx := context.Background()
+	reset := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC).Unix()
+	copies := []struct {
+		drift, last int64
+		percent     float64
+	}{{0, 700, 20}, {80, 800, 30}, {160, 950, 95}}
+	for _, order := range [][]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}} {
+		st := openTestStore(t)
+		history := HistoryPrefix + "plus:" + fmt.Sprint(reset)
+		for _, i := range order {
+			account, c := "acct", copies[i]
+			if i == 1 {
+				account = history
+			}
+			execAll(t, st, fmt.Sprintf(`INSERT INTO windows(provider,account,plan,limit_key,label,window_minutes,resets_at,first_seen,last_seen,max_percent,last_percent)
+					VALUES('codex','%s','plus','codex:300','codex',300,%d,%d,%d,%[5]v,%[5]v)`, account, reset+c.drift, reset-c.last, reset-1000+c.last, c.percent),
+				fmt.Sprintf(`INSERT INTO readings(provider,account,limit_key,window_minutes,used_percent,resets_at,observed_at) VALUES('codex','%s','codex:300',300,%v,%d,%d)`,
+					account, c.percent, reset+c.drift, reset-1000+c.last))
+		}
+		// Another window of the limit, and one of another limit, stay apart.
+		execAll(t, st, fmt.Sprintf(`INSERT INTO windows(provider,account,plan,limit_key,window_minutes,resets_at,first_seen,last_seen,max_percent,last_percent)
+				VALUES('codex','acct','plus','codex:300',300,%d,1,2,40,40),('codex','acct','plus','codex:10080',10080,%d,1,2,50,50)`, reset-18000, reset+80),
+			fmt.Sprintf(`INSERT INTO latest(provider,account,limit_key,window_minutes,used_percent,resets_at,observed_at,reported_at) VALUES
+				('codex','%s','codex:300',300,30,%d,%d,%d),('codex','acct','codex:300',300,95,%d,%d,%d)`,
+				history, reset+80, reset-200, reset-10, reset+160, reset-50, reset-50))
+		if err := st.adoptHistory(ctx, "acct", "plus", "codex:300", time.Unix(reset+80, 0)); err != nil {
+			t.Fatal(err)
+		}
+		windows, err := st.Windows(ctx, Codex)
+		if err != nil || len(windows) != 3 {
+			t.Fatalf("%v: windows = %+v %v", order, windows, err)
+		}
+		for _, w := range windows {
+			if w.Key == "codex:300" && w.MaxPercent != 40 && (w.ResetsAt.Unix() != reset || w.MaxPercent != 95 || w.LastPercent != 95 || w.FirstSeen.Unix() != reset-950 || w.LastSeen.Unix() != reset-50) {
+				t.Errorf("%v: window = %+v", order, w)
+			}
+		}
+		var readings, reported int64
+		if _, err := sqlitedb.Row(ctx, st.db, []any{&readings}, `SELECT COUNT(*) FROM windows AS w JOIN readings AS r ON `+ofWindow+` WHERE w.max_percent=95`, toleranceSeconds); err != nil || readings != 3 {
+			t.Errorf("%v: %d readings of the window, %v; want all 3", order, readings, err)
+		}
+		if _, err := sqlitedb.Row(ctx, st.db, []any{&reported}, `SELECT reported_at FROM latest WHERE account='acct' AND limit_key='codex:300'`); err != nil || reported != reset-10 {
+			t.Errorf("%v: reported %d, %v; want %d", order, reported, err, reset-10)
+		}
 	}
 }
 

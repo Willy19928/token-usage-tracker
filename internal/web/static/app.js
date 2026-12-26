@@ -99,7 +99,7 @@ function resetDisplayPreferences() {
 const state = {
   provider: "all",
   view: "overview",
-  viewVisited: { overview: true },
+  shown: {},
   overviewRange: "7d",
   customRange: null,
   customRangeLoading: false,
@@ -120,6 +120,7 @@ const state = {
   dailyInitialSelection: true,
   pricing: null,
   pricingProvider: "codex",
+  pricingSave: null,
   filterOptions: null,
   dataRevision: null,
   pendingDataRefresh: false,
@@ -135,7 +136,7 @@ const state = {
   limitsAccount: null,
   limitsHistoryLimit: {},
   limits: null,
-  requestSerial: { overview: 0, hourly: 0, hourlyContext: 0, daily: 0, day: 0, breakdown: 0, sessions: 0, limits: 0 }
+  requestSerial: { overview: 0, hourly: 0, hourlyContext: 0, daily: 0, day: 0, breakdown: 0, sessions: 0, limits: 0, filters: 0, pricing: 0 }
 };
 
 const responseCache = new Map();
@@ -550,13 +551,15 @@ async function loadFilterOptions({ force = false } = {}) {
     return;
   }
   const provider = state.provider;
+  const serial = ++state.requestSerial.filters;
+  const current = () => serial === state.requestSerial.filters && provider === state.provider;
   try {
     const options = await api(`/api/v1/dimensions?provider=${encodeURIComponent(provider)}`);
-    if (provider !== state.provider) return;
+    if (!current()) return;
     state.filterOptions = options;
     renderFilterOptions();
   } catch (error) {
-    if (provider === state.provider) toast(t("dynamic.filterLoadError", { error: error.message }), true);
+    if (current()) toast(t("dynamic.filterLoadError", { error: error.message }), true);
   }
 }
 
@@ -589,6 +592,9 @@ function syncFilterForm() {
 
 function resetDataSelections() {
   const date = state.filters.date || "";
+  // Nothing on any view is of what is selected now.
+  state.shown = {};
+  state.monthReport = null;
   state.hourlyPointDate = "";
   state.pulseDate = "";
   state.selectedDate = date;
@@ -625,8 +631,42 @@ function setLoading(element, label = null) {
   element.classList.add("loading");
 }
 
+function showMessage(selector, message) {
+  $(selector).innerHTML = `<div class="empty-state">${escapeHTML(message)}</div>`;
+}
+
+// Whether what a part of the page shows stays while it is asked for again: only
+// what has arrived does, not the text that it is loading.
+function keepShown(part, preserve) {
+  state.shown[part] = Boolean(preserve && state.shown[part]);
+  return state.shown[part];
+}
+
+function clearOverviewSummary() {
+  $("#overviewTotal").textContent = "—";
+  $("#overviewTotal").title = "";
+  $("#overviewTotal").classList.remove("loading");
+  for (const selector of ["#overviewExactTotal", "#overviewTokenModes", "#overviewTokenBreakdown"]) $(selector).textContent = "";
+}
+
+// Without a message of what went wrong, the estimate is still to come.
+function clearOverviewCost(message = "") {
+  $("#overviewCost").textContent = "—";
+  $("#overviewCost").classList.remove("loading");
+  $("#overviewCostModes").textContent = "";
+  $("#overviewCostNote").textContent = $("#overviewCostNote").title = "";
+  $("#overviewCoverage").textContent = message ? "—" : t("overview.estimating");
+  $("#overviewCoverageBar").style.width = "0%";
+  renderPulse([]);
+  renderOverviewModels([]);
+  if (!message) return;
+  showMessage("#pulseBelt", message);
+  showMessage("#overviewModels", message);
+}
+
 async function loadOverview({ preserve = false } = {}) {
   const serial = ++state.requestSerial.overview;
+  const keep = keepShown("overview", preserve);
   const bounds = rangeBounds(state.overviewRange);
   const custom = state.overviewRange === "custom" && !state.filters.date;
   state.customRangeLoading = custom;
@@ -635,44 +675,37 @@ async function loadOverview({ preserve = false } = {}) {
   $("#overviewSubtitle").textContent = state.filters.date
     ? i18n.formatDate(dateFromKey(state.filters.date), { year: "numeric", month: "long", day: "numeric" })
     : bounds.label;
-  if (!preserve) {
-    setLoading($("#overviewTotal"), custom ? "—" : null);
-    setLoading($("#overviewCost"), custom ? "—" : null);
+  if (!keep) {
     if (custom) {
-      $("#overviewExactTotal").textContent = "";
-      $("#overviewTokenModes").textContent = "";
-      $("#overviewTokenBreakdown").textContent = "";
-      $("#overviewCostModes").textContent = "";
-      $("#overviewCostNote").textContent = "";
-      $("#overviewCoverage").textContent = t("overview.estimating");
-      $("#overviewCoverageBar").style.width = "0%";
-      renderPulse([]);
-      renderOverviewModels([]);
+      clearOverviewSummary();
+      clearOverviewCost();
     }
+    setLoading($("#overviewTotal"));
+    setLoading($("#overviewCost"));
   }
-  loadHourlyUsage({ preserve: preserve || state.hourlyLoaded });
+  loadHourlyUsage({ preserve: state.hourlyLoaded });
   $("#view-overview").setAttribute("aria-busy", "true");
-  let firstError = null;
+  let failure = "";
+  const ask = async (url, render, clear) => {
+    try {
+      const answer = await api(url);
+      if (serial === state.requestSerial.overview) render(answer);
+    } catch (error) {
+      const message = t("dynamic.overviewError", { error: error.message });
+      failure ||= message;
+      if (!keep && serial === state.requestSerial.overview) clear(message);
+    }
+  };
   await Promise.all([
-    api(apiURL("/api/v1/summary", bounds)).then((summary) => {
-      if (serial !== state.requestSerial.overview) return;
-      renderOverviewSummary(summary);
-    }).catch((error) => { firstError ||= error; }),
-    api(apiURL("/api/v1/cost-estimate", { ...bounds, ...(custom ? { fill_days: "0" } : {}) })).then((cost) => {
-      if (serial !== state.requestSerial.overview) return;
-      renderOverviewCost(cost);
-    }).catch((error) => { firstError ||= error; })
+    ask(apiURL("/api/v1/summary", bounds), renderOverviewSummary, clearOverviewSummary),
+    ask(apiURL("/api/v1/cost-estimate", { ...bounds, ...(custom ? { fill_days: "0" } : {}) }), renderOverviewCost, clearOverviewCost)
   ]);
   if (serial !== state.requestSerial.overview) return;
   $("#view-overview").removeAttribute("aria-busy");
   state.customRangeLoading = false;
-  if (firstError) {
-    if (custom) {
-      state.customRangeError = t("dynamic.overviewError", { error: firstError.message });
-      $("#overviewTotal").classList.remove("loading");
-      $("#overviewCost").classList.remove("loading");
-    } else toast(t("dynamic.overviewError", { error: firstError.message }), true);
-  }
+  if (!failure) state.shown.overview = true;
+  else if (custom) state.customRangeError = failure;
+  else toast(failure, true);
   syncCustomRangeControls();
 }
 
@@ -1100,10 +1133,14 @@ function renderOverviewModels(models) {
 // date chosen in the filters.
 async function loadDaily({ preserve = false } = {}) {
   const serial = ++state.requestSerial.daily;
+  const keep = keepShown("daily", preserve);
   const bounds = monthBounds();
   $("#monthLabel").textContent = i18n.formatDate(state.monthCursor, { year: "numeric", month: "long" });
   syncDailyNavigator();
-  if (!preserve) $("#calendarGrid").innerHTML = `<div class="empty-state">${escapeHTML(t("dynamic.monthLoading"))}</div>`;
+  if (!keep) {
+    state.monthReport = null;
+    showMessage("#calendarGrid", t("dynamic.monthLoading"));
+  }
   $("#view-daily").setAttribute("aria-busy", "true");
   try {
     const report = await api(apiURL("/api/v1/cost-estimate", { ...bounds, date: "" }));
@@ -1125,12 +1162,20 @@ async function loadDaily({ preserve = false } = {}) {
     }
     state.dailyInitialSelection = false;
     state.monthReport = report;
+    state.shown.daily = true;
     chooseDailySelection(report.points || []);
     syncDailyNavigator();
     renderCalendar(report);
     if (state.selectedDate) loadDailySelection(state.selectedDate);
   } catch (error) {
-    if (serial === state.requestSerial.daily) toast(t("dynamic.dailyError", { error: error.message }), true);
+    if (serial !== state.requestSerial.daily) return;
+    const message = t("dynamic.dailyError", { error: error.message });
+    if (!keep) {
+      showMessage("#calendarGrid", message);
+      $("#monthSummary").textContent = "—";
+      clearDayDetail(message);
+    } else if (!state.shown.day) showMessage("#dayModels", message);
+    toast(message, true);
   } finally {
     if (serial === state.requestSerial.daily) $("#view-daily").removeAttribute("aria-busy");
   }
@@ -1247,15 +1292,28 @@ function selectCalendarDate(date) {
 
 async function loadDailySelection(date) {
   const serial = ++state.requestSerial.day;
+  state.shown.day = false;
   const point = state.monthReport?.points?.find((item) => item.date === date) || { date, usage: emptyUsage(), estimate: {} };
   renderDayDetail(point, null);
   try {
     const report = await api(apiURL("/api/v1/cost-estimate", { since: date, until: dateKey(addDays(date, 1)), date: "" }));
     if (serial !== state.requestSerial.day || date !== state.selectedDate) return;
     renderDayDetail(report.points?.find((item) => item.date === date) || point, report);
+    state.shown.day = true;
   } catch (error) {
-    if (serial === state.requestSerial.day) toast(t("dynamic.selectedError", { error: error.message }), true);
+    if (serial !== state.requestSerial.day) return;
+    const message = t("dynamic.selectedError", { error: error.message });
+    showMessage("#dayModels", message);
+    toast(message, true);
   }
+}
+
+function clearDayDetail(message) {
+  $("#selectedDateTitle").textContent = t("daily.selectDay");
+  for (const selector of ["#selectedDayStatus", "#dayTotal", "#dayCost", "#dayCoverage"]) $(selector).textContent = "—";
+  for (const selector of ["#dayModes", "#dayComposition", "#dayLedger", "#dayModelCount"]) $(selector).textContent = "";
+  $("#dayTotal").title = $("#dayCost").title = "";
+  showMessage("#dayModels", message);
 }
 
 // Without a report yet, the day's models are still loading.
@@ -1295,17 +1353,25 @@ function renderDayDetail(point, report) {
 
 async function loadBreakdown({ preserve = false } = {}) {
   const serial = ++state.requestSerial.breakdown;
+  const keep = keepShown("breakdown", preserve);
   const bounds = rangeBounds(state.detailRange);
   const dimension = state.detailDimension;
   $("#breakdownTitle").textContent = t("dynamic.breakdownBy", { dimension: dimensionLabel(dimension) });
-  if (!preserve) $("#detailBreakdown").innerHTML = `<div class="empty-state">${escapeHTML(t("dynamic.breakdownLoading", { dimension: dimensionLabel(dimension) }))}</div>`;
+  if (!keep) showMessage("#detailBreakdown", t("dynamic.breakdownLoading", { dimension: dimensionLabel(dimension) }));
   $("#breakdownPanel").setAttribute("aria-busy", "true");
   try {
     const breakdown = await api(apiURL("/api/v1/breakdown", { ...bounds, dimension, limit: 100 }));
     if (serial !== state.requestSerial.breakdown) return;
     renderBreakdown(breakdown.items || [], dimension);
+    state.shown.breakdown = true;
   } catch (error) {
-    if (serial === state.requestSerial.breakdown) toast(t("dynamic.breakdownError", { error: error.message }), true);
+    if (serial !== state.requestSerial.breakdown) return;
+    const message = t("dynamic.breakdownError", { error: error.message });
+    if (!keep) {
+      showMessage("#detailBreakdown", message);
+      $("#breakdownMeta").textContent = "—";
+    }
+    toast(message, true);
   } finally {
     if (serial === state.requestSerial.breakdown) $("#breakdownPanel").removeAttribute("aria-busy");
   }
@@ -1313,6 +1379,7 @@ async function loadBreakdown({ preserve = false } = {}) {
 
 async function loadSessions({ preserve = false } = {}) {
   const serial = ++state.requestSerial.sessions;
+  const keep = keepShown("sessions", preserve);
   const bounds = rangeBounds(state.detailRange);
   const query = { ...bounds, limit: 100, q: state.sessionSearch };
   const tree = state.sessionView === "tree";
@@ -1323,7 +1390,7 @@ async function loadSessions({ preserve = false } = {}) {
   }
   const rowsURL = tree ? apiURL("/api/v1/session-tree", { ...query, limit: TREE_PAGE, offset: state.treeOffset }) : apiURL("/api/v1/sessions", query);
   const estimatesURL = apiURL("/api/v1/session-estimates", query);
-  if (!preserve) $("#sessionRows").innerHTML = `<div class="empty-state">${escapeHTML(t("details.sessionsLoading"))}</div>`;
+  if (!keep) showMessage("#sessionRows", t("details.sessionsLoading"));
   $("#sessionsPanel").setAttribute("aria-busy", "true");
   try {
     const sessions = await api(rowsURL);
@@ -1331,13 +1398,18 @@ async function loadSessions({ preserve = false } = {}) {
     const items = sessions.items || [];
     state.treeItems = items;
     renderSessions(items, { estimatesPending: !tree && items.length > 0 });
+    state.shown.sessions = true;
     $("#treePagination").hidden = !tree;
     $("#treePrevious").disabled = state.treeOffset === 0;
     $("#treeNext").disabled = state.treeOffset + TREE_PAGE >= Number(sessions.root_count || 0);
     $("#treeCount").textContent = t("tree.roots", { count: sessions.root_count || 0 });
     if (!tree && items.length) loadSessionEstimates(estimatesURL, serial, sessions.data_revision);
   } catch (error) {
-    if (serial === state.requestSerial.sessions) toast(t("dynamic.sessionsError", { error: error.message }), true);
+    if (serial !== state.requestSerial.sessions) return;
+    const message = t("dynamic.sessionsError", { error: error.message });
+    if (keep) endSessionEstimates();
+    else showMessage("#sessionRows", message);
+    toast(message, true);
   } finally {
     if (serial === state.requestSerial.sessions) $("#sessionsPanel").removeAttribute("aria-busy");
   }
@@ -1355,7 +1427,7 @@ async function loadSessionEstimates(url, serial, revision) {
     showSessionEstimates(payload.items || []);
   } catch (error) {
     if (serial !== state.requestSerial.sessions) return;
-    showSessionEstimates([]);
+    endSessionEstimates();
     toast(t("dynamic.sessionEstimateError", { error: error.message }), true);
   }
 }
@@ -1411,6 +1483,11 @@ function renderSessionCost(cell, estimate) {
 function showSessionEstimates(items) {
   const estimates = new Map(items.map((item) => [item.session_id, item.estimate]));
   for (const row of $$("[data-session-id]", $("#sessionRows"))) renderSessionCost($(".session-cost", row), estimates.get(row.dataset.sessionId));
+}
+
+// The estimates sessions still wait for do not come any more.
+function endSessionEstimates() {
+  for (const cell of $$(".session-cost.pending", $("#sessionRows"))) renderSessionCost(cell);
 }
 
 function renderSessions(items, { estimatesPending = false } = {}) {
@@ -1484,14 +1561,27 @@ async function loadCurrentView(options = {}) {
 // again when it is shown again.
 const VIEW_REQUESTS = { overview: ["overview", "hourly", "hourlyContext"], daily: ["daily", "day"], details: ["breakdown", "sessions"] };
 
+// What tells that a view waits for them.
+const VIEW_BUSY = {
+  overview: ["#view-overview", "#trendHourlyPane", "#hourlyChart", ".hourly-summary", "#hourlyContext"],
+  daily: ["#view-daily"], details: ["#breakdownPanel", "#sessionsPanel"]
+};
+
 function leaveView(view) {
   if (view === "limits") {
     clearTimeout(limitsRefreshTimer);
     leaveLimitsOverview();
     return;
   }
-  if (view === "overview") clearTimeout(hourlyContextTimer);
   for (const name of VIEW_REQUESTS[view]) ++state.requestSerial[name];
+  for (const selector of VIEW_BUSY[view]) {
+    $(selector).removeAttribute("aria-busy");
+    $(selector).classList.remove("is-updating");
+  }
+  if (view !== "overview") return;
+  clearTimeout(hourlyContextTimer);
+  state.customRangeLoading = false;
+  syncCustomRangeControls();
 }
 
 function switchView(next) {
@@ -1499,7 +1589,6 @@ function switchView(next) {
   leaveView(state.view);
   const currentPanel = $(`[data-view-panel="${state.view}"]`);
   const nextPanel = $(`[data-view-panel="${next}"]`);
-  const preserve = Boolean(state.viewVisited[next]);
   state.view = next;
   document.documentElement.dataset.view = next;
   markChosen($$(".nav-tab"), (tab) => tab.dataset.view === next, { name: "active" });
@@ -1508,8 +1597,7 @@ function switchView(next) {
   currentPanel.classList.remove("active", "entering");
   nextPanel.hidden = false;
   nextPanel.classList.add("active", "entering");
-  state.viewVisited[next] = true;
-  loadCurrentView({ preserve });
+  loadCurrentView({ preserve: true });
   requestAnimationFrame(() => setTimeout(() => nextPanel.classList.remove("entering"), reducedMotion() ? 0 : 140));
 }
 
@@ -1618,7 +1706,6 @@ function switchProvider(next) {
   state.limitsAccount = null;
   state.limitsHistoryLimit = {};
   leaveLimitsOverview();
-  state.viewVisited = { [state.view]: true };
   filtersChanged();
 }
 
@@ -1849,7 +1936,6 @@ async function boot() {
     $(`[data-view-panel="${state.view}"]`).hidden = true;
     $(`[data-view-panel="${requestedView}"]`).hidden = false;
     state.view = requestedView;
-    state.viewVisited = { [requestedView]: true };
     markChosen($$(".nav-tab"), (tab) => tab.dataset.view === requestedView, { name: "active" });
   }
   document.documentElement.dataset.view = state.view;

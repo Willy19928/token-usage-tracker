@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -189,7 +190,8 @@ func WalkRollouts(home string) []string {
 		})
 	}
 	sortRollouts(out)
-	return out
+	// Two copies can go by one name.
+	return slices.Compact(out)
 }
 
 // sortRollouts orders rollout files by the creation time in their names

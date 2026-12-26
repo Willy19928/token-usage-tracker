@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -41,7 +40,7 @@ const (
 var antigravityWindows = map[string]int{"5h": 300, "weekly": 10080}
 
 // Effort and variant suffixes of one model share its quota.
-var antigravityVariant = regexp.MustCompile(`(-(xhigh|high|medium|low|extra-low|tiered|thinking))+$`)
+var antigravityVariant = regexp.MustCompile(`(-(xhigh|high|medium|low|extra-high|extra-low|tiered|thinking))+$`)
 var antigravityLabelVariant = regexp.MustCompile(`\s*\([^)]*\)$`)
 
 // AntigravityCollector asks a running Antigravity for its quotas through the
@@ -51,9 +50,6 @@ type AntigravityCollector struct {
 	GeminiHome string
 	Client     *http.Client
 	Now        func() time.Time
-
-	// What each running language server last said of each bucket.
-	said map[antigravityCopy]antigravityReading
 }
 
 type antigravityHub struct {
@@ -110,65 +106,13 @@ type antigravityBucket struct {
 	Disabled bool `json:"disabled"`
 }
 
-// antigravityCopy names one language server's copy of a bucket.
-type antigravityCopy struct {
-	port          int
-	token, bucket string
-}
-
-// antigravityReading is a bucket with the name of its model group and the time
-// its server first said this of it.
+// antigravityReading is a bucket with the name of its model group and its reset
+// time. unread is set when it tells nothing of the limit's use for now.
 type antigravityReading struct {
 	label  string
 	bucket antigravityBucket
-	since  time.Time
-}
-
-// laterWindow compares the resets of two readings of one bucket: 1 when r is
-// of a later window than other, -1 of an earlier one, 0 of the same.
-func (r antigravityReading) laterWindow(other antigravityReading) int {
-	// One without a reset time counts as the earliest.
-	resets, _ := time.Parse(time.RFC3339Nano, r.bucket.ResetTime)
-	previous, _ := time.Parse(time.RFC3339Nano, other.bucket.ResetTime)
-	if resets.Sub(previous).Abs() <= resetTolerance {
-		return 0
-	}
-	return resets.Compare(previous)
-}
-
-// fresher says r is a later reading of the same bucket than other. Each
-// running language server keeps its own copy of the summary, and some lag
-// behind the others. The later window wins, and in one window the one with more
-// used, unless they lie as far apart as an early reset puts them: then the
-// server whose copy changed last knows of it. A disabled bucket reads nothing,
-// so any server that still reads the bucket wins over it.
-func (r antigravityReading) fresher(other antigravityReading) bool {
-	if r.bucket.Disabled != other.bucket.Disabled {
-		return other.bucket.Disabled
-	}
-	if order := r.laterWindow(other); order != 0 {
-		return order > 0
-	}
-	used, before := antigravityUsed(r.bucket.RemainingFraction), antigravityUsed(other.bucket.RemainingFraction)
-	if order := r.since.Compare(other.since); order != 0 && fellFar(max(used, before), min(used, before)) {
-		return order > 0
-	}
-	return used > before
-}
-
-// told returns what a server says of a bucket with the time it first said so.
-func (c *AntigravityCollector) told(hub antigravityHub, r antigravityReading, now time.Time) antigravityReading {
-	place := antigravityCopy{hub.HTTPPort, hub.CSRFToken, r.bucket.BucketID}
-	r.since = now
-	if last, ok := c.said[place]; ok && last.bucket.Disabled == r.bucket.Disabled && last.laterWindow(r) == 0 &&
-		antigravityUsed(last.bucket.RemainingFraction) == antigravityUsed(r.bucket.RemainingFraction) {
-		r.since = last.since
-	}
-	if c.said == nil {
-		c.said = map[antigravityCopy]antigravityReading{}
-	}
-	c.said[place] = r
-	return r
+	resets time.Time
+	unread bool
 }
 
 // AntigravityHome is Antigravity's per-user folder.
@@ -212,7 +156,7 @@ func (c *AntigravityCollector) Collect(ctx context.Context) error {
 	// readings are the same limits under other names, so an account that has
 	// had a summary takes them only from a server that cannot give one: a
 	// summary that failed is asked for again next pass.
-	buckets, err := c.summary(ctx, hub, user.Email, now)
+	buckets, err := c.summary(ctx, hub, account.ID, now)
 	if err == nil {
 		return c.observeSummary(ctx, account, buckets, now)
 	}
@@ -253,17 +197,16 @@ func (c *AntigravityCollector) signedIn(ctx context.Context) (antigravityHub, an
 // summary asks every running language server signed in to email for its quota
 // summary, starting with hub, and returns the buckets they name. Antigravity
 // regroups its models from time to time, so a bucket is whatever the summary
-// names now; the freshest server's reading wins. The error, when none names a
-// bucket, is errAntigravityUnsupported only when every server lacks the method.
+// names now; the latest of the servers' readings wins. The error, when none names
+// a bucket, is errAntigravityUnsupported only when every server lacks the method.
 func (c *AntigravityCollector) summary(ctx context.Context, hub antigravityHub, email string, now time.Time) ([]antigravityReading, error) {
-	var buckets []antigravityReading
+	var names []string
+	var read []antigravityReading
+	var copies []serverCopy
 	failed := errAntigravityUnsupported
-	asked := map[int]bool{}
-	hubs := append([]antigravityHub{hub}, c.hubs()...)
-	maps.DeleteFunc(c.said, func(place antigravityCopy, _ antigravityReading) bool {
-		return !slices.ContainsFunc(hubs, func(h antigravityHub) bool { return h.HTTPPort == place.port && h.CSRFToken == place.token })
-	})
-	for _, candidate := range hubs {
+	asked, running := map[int]bool{}, map[string]bool{}
+	for _, candidate := range append([]antigravityHub{hub}, c.hubs()...) {
+		running[candidate.serverID()] = true
 		if asked[candidate.HTTPPort] {
 			continue
 		}
@@ -294,17 +237,33 @@ func (c *AntigravityCollector) summary(ctx context.Context, hub antigravityHub, 
 				if _, ok := antigravityWindows[bucket.Window]; !ok || bucket.BucketID == "" || (bucket.ResetTime == "" && !bucket.Disabled) {
 					continue
 				}
-				r := c.told(candidate, antigravityReading{label: group.DisplayName, bucket: bucket}, now)
-				if i := slices.IndexFunc(buckets, func(b antigravityReading) bool { return b.bucket.BucketID == bucket.BucketID }); i < 0 {
-					buckets = append(buckets, r)
-				} else if r.fresher(buckets[i]) {
-					buckets[i] = r
+				if !slices.Contains(names, bucket.BucketID) {
+					names = append(names, bucket.BucketID)
 				}
+				resets, err := time.Parse(time.RFC3339Nano, bucket.ResetTime)
+				if err != nil || bucket.Disabled {
+					continue
+				}
+				read = append(read, antigravityReading{label: group.DisplayName, bucket: bucket, resets: resets})
+				copies = append(copies, serverCopy{server: candidate.serverID(), bucket: bucket.BucketID,
+					resets: resets.Unix(), used: antigravityUsed(bucket.RemainingFraction)})
 			}
 		}
 	}
-	if len(buckets) == 0 {
+	if len(names) == 0 {
 		return nil, failed
+	}
+	latest, err := c.Store.followCopies(ctx, email, copies, running, now)
+	if err != nil {
+		return nil, err
+	}
+	buckets := make([]antigravityReading, len(names))
+	for i, name := range names {
+		if of, ok := latest[name]; ok {
+			buckets[i] = read[of]
+		} else {
+			buckets[i] = antigravityReading{bucket: antigravityBucket{BucketID: name}, unread: true}
+		}
 	}
 	return buckets, nil
 }
@@ -314,14 +273,13 @@ func (c *AntigravityCollector) observeSummary(ctx context.Context, account Accou
 	for _, r := range buckets {
 		key := r.bucket.BucketID
 		current[key] = true
-		resets, err := time.Parse(time.RFC3339Nano, r.bucket.ResetTime)
-		if err != nil || r.bucket.Disabled {
+		if r.unread {
 			continue
 		}
 		if err := c.Store.Observe(ctx, Observation{
 			Provider: Antigravity, Account: account.ID, Plan: account.Plan, Key: key,
 			Label: r.label, WindowMinutes: antigravityWindows[r.bucket.Window],
-			UsedPercent: antigravityUsed(r.bucket.RemainingFraction), ResetsAt: resets, ObservedAt: now,
+			UsedPercent: antigravityUsed(r.bucket.RemainingFraction), ResetsAt: r.resets, ObservedAt: now,
 		}); err != nil {
 			return err
 		}

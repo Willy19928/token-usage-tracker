@@ -203,6 +203,40 @@ func TestCodexReadingsFromCopiesAreRemovedOnce(t *testing.T) {
 	}
 }
 
+// A conversation left idle can be the last to tell of a limit, of a window that
+// is over. The current limit rebuilt is the one of the window that runs, whether
+// or not the one over is still recorded.
+func TestCodexRebuiltLatestIsOfTheRunningWindow(t *testing.T) {
+	ctx := context.Background()
+	start := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
+	at := func(seconds int) time.Time { return start.Add(time.Duration(seconds) * time.Second) }
+	over, runs := at(1000), start.Add(5*time.Hour)
+	for _, recorded := range []bool{true, false} {
+		r := newSwitchRig(t, start, false)
+		r.signIn("a", "plus", start)
+		r.collect(start)
+		r.write("rollout-a.jsonl", codexLine(at(2000), "session_meta", `{"id":"a"}`), rateLine(at(2000), "plus", fiveHour(10, runs), nil))
+		r.write("rollout-b.jsonl", codexLine(at(900), "session_meta", `{"id":"b"}`), rateLine(at(900), "plus", fiveHour(95, over), nil),
+			rateLine(at(2005), "plus", fiveHour(95, over), nil))
+		r.collect(at(2100))
+		if !recorded {
+			execAll(t, r.st, fmt.Sprintf(`DELETE FROM windows WHERE resets_at=%d`, over.Unix()), fmt.Sprintf(`DELETE FROM readings WHERE resets_at=%d`, over.Unix()))
+		}
+		want := everything(t, r.st)
+		for _, lost := range []string{`DELETE FROM latest`, `UPDATE latest SET used_percent=95`} {
+			execAll(t, r.st, lost, `DELETE FROM meta WHERE key='`+codexReadingsRebuilt+`'`)
+			r.collect(at(2200))
+			latest, err := r.st.Latest(ctx, Codex, at(2200))
+			if err != nil || len(latest) != 1 || !latest[0].ResetsAt.Equal(runs) {
+				t.Errorf("window over recorded %v, %s: latest = %+v, %v", recorded, lost, latest, err)
+			}
+			if got := everything(t, r.st); lost == `DELETE FROM latest` && got != want {
+				t.Errorf("window over recorded %v: rebuilt to\n%swant\n%s", recorded, got, want)
+			}
+		}
+	}
+}
+
 // A version before 1.1.24 read a rewritten rollout at its one time. Upgrading
 // moves its readings to their turns' times.
 func TestCodexReadingsOfARewrittenRolloutMoveOnce(t *testing.T) {

@@ -19,23 +19,12 @@ import (
 // original .jsonl path, so cursors, sessions and event origins stay attached to
 // the same logical file and reading simply continues at the saved offset in
 // the decompressed content.
-const compressedRolloutSuffix = ".zst"
-
-// compressedRolloutSuffixes are the spellings of it a copy is found under,
-// where file names tell upper case from lower.
-var compressedRolloutSuffixes = []string{compressedRolloutSuffix, ".ZST"}
 
 // logicalRolloutPath maps a directory entry to the rollout path the scanner
 // tracks. A compressed copy is tracked under its .jsonl name unless the plain
 // file still exists, which then wins.
 func logicalRolloutPath(path string) (string, bool) {
-	plain, compressed := path, false
-	for _, suffix := range compressedRolloutSuffixes {
-		if name, ok := strings.CutSuffix(path, suffix); ok {
-			plain, compressed = name, true
-			break
-		}
-	}
+	plain, compressed := fspath.CutCompressed(path)
 	if !strings.EqualFold(filepath.Ext(plain), ".jsonl") {
 		return "", false
 	}
@@ -51,7 +40,7 @@ func logicalRolloutPath(path string) (string, bool) {
 // error of looking for it, says is not there itself. A copy that is there but
 // cannot be looked at is an error of its own: the rollout is not gone.
 func compressedRollout(path string, missing error) (string, os.FileInfo, error) {
-	for _, suffix := range compressedRolloutSuffixes {
+	for _, suffix := range fspath.CompressedSuffixes {
 		info, err := os.Stat(path + suffix)
 		if err == nil && !info.IsDir() {
 			return path + suffix, info, nil
@@ -159,12 +148,16 @@ type compressedSizeKey struct {
 
 var compressedSizes sync.Map
 
-// compressedContentSize returns the decompressed size of a zstd file. Compressed
-// rollouts never change, so the result is cached per file version.
+// compressedContentSize returns the decompressed size of a zstd file, or an
+// error when it is not a whole one. Compressed rollouts never change, so the
+// result is cached per file version.
 func compressedContentSize(path string, info os.FileInfo) (int64, error) {
 	key := compressedSizeKey{fspath.Key(path), info.Size(), info.ModTime().UnixNano()}
 	if cached, ok := compressedSizes.Load(key); ok {
 		return cached.(int64), nil
+	}
+	if info.Size() == 0 {
+		return 0, incomplete(path, io.ErrUnexpectedEOF)
 	}
 	size, ok, err := frameContentSize(path)
 	if err != nil {
@@ -182,7 +175,7 @@ func compressedContentSize(path string, info os.FileInfo) (int64, error) {
 
 // frameContentSize sums the declared content size of every frame by hopping
 // between block headers, without decompressing. ok is false when a frame omits
-// its size or the layout is not understood.
+// its size, the layout is not understood or the file ends within a frame.
 func frameContentSize(path string) (total int64, ok bool, err error) {
 	file, err := fspath.OpenBriefly(path)
 	if err != nil {
@@ -195,7 +188,8 @@ func frameContentSize(path string) (total int64, ok bool, err error) {
 	}
 	end := info.Size()
 	head := make([]byte, zstd.HeaderMaxSize)
-	for offset := int64(0); offset < end; {
+	offset := int64(0)
+	for offset < end {
 		n, readErr := file.ReadAt(head, offset)
 		if n == 0 || (readErr != nil && !errors.Is(readErr, io.EOF)) {
 			return 0, false, nil
@@ -233,7 +227,7 @@ func frameContentSize(path string) (total int64, ok bool, err error) {
 			offset += 4
 		}
 	}
-	return total, true, nil
+	return total, offset == end, nil
 }
 
 func decodedSize(path string) (int64, error) {
@@ -249,7 +243,11 @@ func decodedSize(path string) (int64, error) {
 	defer decoder.Close()
 	size, err := io.Copy(io.Discard, decoder)
 	if err != nil {
-		return 0, fmt.Errorf("解壓縮 %s 失敗：%w", path, err)
+		return 0, incomplete(path, err)
 	}
 	return size, nil
+}
+
+func incomplete(path string, err error) error {
+	return fmt.Errorf("解壓縮 %s 失敗：%w", path, err)
 }

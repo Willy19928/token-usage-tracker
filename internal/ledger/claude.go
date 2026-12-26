@@ -96,7 +96,7 @@ CREATE TABLE IF NOT EXISTS revisions(id TEXT,old_payload TEXT,new_payload TEXT,a
 		Name: ProviderClaude, Label: "Claude Code", ledger: db, rules: claudeRules, separate1h: true,
 		notes: []string{"fast", "us_region", "haiku_long_context"},
 	}
-	p.scan = func(ctx context.Context) error { return scanClaude(ctx, db, roots) }
+	p.scan = func(ctx context.Context) (scanned, error) { return scanClaude(ctx, db, roots) }
 	p.load = func(ctx context.Context) ([]Entry, error) { return loadClaude(ctx, db, p.location()) }
 	return p, nil
 }

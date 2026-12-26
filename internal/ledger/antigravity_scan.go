@@ -11,7 +11,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"time"
 
 	"tokenusage/internal/fspath"
 	"tokenusage/internal/sqlitedb"
@@ -137,10 +136,10 @@ func parseAntigravityConversation(ctx context.Context, source agSource) (records
 
 // scanAntigravity imports the conversations that changed since they were last
 // read.
-func scanAntigravity(ctx context.Context, db *ledgerDB, geminiHome string) error {
+func scanAntigravity(ctx context.Context, db *ledgerDB, geminiHome string) (scanned, error) {
 	var known map[string]agFingerprint
 	if _, err := db.state(ctx, "source-fingerprints", &known); err != nil {
-		return err
+		return scanned{}, err
 	}
 	sources := listAntigravitySources(geminiHome)
 	scan := scanInfo{SourceFiles: len(sources)}
@@ -164,8 +163,7 @@ func scanAntigravity(ctx context.Context, db *ledgerDB, geminiHome string) error
 		scan.Observations += len(records)
 		read = append(read, records...)
 	}
-	return sqlitedb.Tx(ctx, db.db, func(tx *sql.Tx) error {
-		scan.LastScan = jsISOTime(time.Now())
+	return saveScan(ctx, db, &scan, known, fingerprints, func(tx *sql.Tx) error {
 		rows, err := records(ctx, tx)
 		if err != nil {
 			return err
@@ -179,7 +177,7 @@ func scanAntigravity(ctx context.Context, db *ledgerDB, geminiHome string) error
 				return err
 			}
 		}
-		return finish(ctx, tx, scan, fingerprints)
+		return nil
 	})
 }
 

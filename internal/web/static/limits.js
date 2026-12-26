@@ -361,7 +361,7 @@ function bindLimitHide(container, payload) {
     try {
       await send("/api/v1/limits/hidden", { provider: payload.provider, account, hidden });
       toast(t(hidden ? "limits.hiddenToast" : "limits.unhiddenToast", { account: label }));
-      await loadLimits({ preserve: true });
+      if (state.view === "limits") await loadLimits({ preserve: true });
     } catch (error) {
       button.disabled = false;
       toast(t("limits.hideError", { error: error.message }), true);
@@ -733,6 +733,7 @@ async function loadLimitsOverview({ preserve = false } = {}) {
   $("#limitsRangeHint").textContent = t("range.hint", { zone: measurementTimezone });
   const keepVisible = preserve && state.limitsOverviewShown;
   if (!keepVisible) {
+    state.limitsOverviewShown = false;
     const loading = `<div class="empty-state">${escapeHTML(t("common.loading"))}</div>`;
     $("#limitsChart").innerHTML = loading;
     $("#limitsSummary").innerHTML = loading;
@@ -761,7 +762,6 @@ async function loadLimitsOverview({ preserve = false } = {}) {
       return;
     }
     if (keepVisible) return;
-    state.limitsOverviewShown = false;
     $("#limitsChart").innerHTML = `<div class="empty-state">${escapeHTML(t("limits.loadError", { error: error.message }))}</div>`;
     $("#limitsSummary").innerHTML = "";
     toast(t("limits.loadError", { error: error.message }), true);
@@ -783,6 +783,7 @@ async function loadLimits({ preserve = false } = {}) {
   renderLimitsNote(provider);
   const keepVisible = preserve && state.limits?.provider === provider;
   if (!keepVisible) {
+    state.limits = null;
     const loading = `<div class="empty-state">${escapeHTML(t("common.loading"))}</div>`;
     $("#limitsStatus").innerHTML = loading;
     $("#limitsCurrent").innerHTML = loading;
@@ -815,6 +816,7 @@ async function setClaudeLimits(enabled, button) {
   try {
     await send("/api/v1/limits/claude", { enabled });
     toast(t(enabled ? "limits.claude.enabledToast" : "limits.claude.disabledToast"));
+    if (state.view !== "limits") return;
     await loadLimits({ preserve: true });
     // The first reading arrives shortly after enabling, so look again sooner than a minute.
     if (enabled) scheduleLimitsRefresh(5000);

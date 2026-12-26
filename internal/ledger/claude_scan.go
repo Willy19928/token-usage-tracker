@@ -9,10 +9,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	"tokenusage/internal/fspath"
-	"tokenusage/internal/sqlitedb"
 )
 
 // claudeFingerprint is what a transcript's records were last read from. A
@@ -150,25 +148,19 @@ func readClaudeHomes(homes []string, known map[string]claudeFingerprint) claudeR
 }
 
 // scanClaude imports the transcripts that changed since they were last read.
-func scanClaude(ctx context.Context, db *ledgerDB, homes []string) error {
+func scanClaude(ctx context.Context, db *ledgerDB, homes []string) (scanned, error) {
 	var known map[string]claudeFingerprint
 	if _, err := db.state(ctx, "source-fingerprints", &known); err != nil {
-		return err
+		return scanned{}, err
 	}
 	read := readClaudeHomes(homes, known)
-	return sqlitedb.Tx(ctx, db.db, func(tx *sql.Tx) error {
-		if err := read.save(ctx, tx); err != nil {
-			return err
-		}
-		return finish(ctx, tx, read.scan, read.fingerprints)
-	})
+	return saveScan(ctx, db, &read.scan, known, read.fingerprints, func(tx *sql.Tx) error { return read.save(ctx, tx) })
 }
 
 // save merges the records read with the saved ones. A request saved from a
 // transcript that was not read again is still backed by that transcript, so a
 // copy of it elsewhere is merged with the saved row as if both had been read.
 func (r *claudeRead) save(ctx context.Context, tx *sql.Tx) error {
-	r.scan.LastScan = jsISOTime(time.Now())
 	rows, err := records(ctx, tx)
 	if err != nil {
 		return err

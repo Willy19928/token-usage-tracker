@@ -56,6 +56,8 @@ func TestLogicalRollout(t *testing.T) {
 		`C:\home\rollout-a.jsonl.zst`:        `C:\home\rollout-a.jsonl`,
 		`\\?\C:\home\Rollout-A.JSONL.ZST`:    `C:\home\Rollout-A.JSONL`,
 		`\\?\UNC\server\rollout-a.jsonl.zst`: `\\server\rollout-a.jsonl`,
+		`/home/me/rollout-a.jsonl.ZST`:       `/home/me/rollout-a.jsonl`,
+		`/home/me/rollout-a.jsonl.Zst`:       `/home/me/rollout-a.jsonl.Zst`, // which the folders are not searched for either
 		`/home/me/notes.zst`:                 `/home/me/notes.zst`,
 	} {
 		if got := logicalRollout(path); got != want {

@@ -221,7 +221,7 @@ func claudeReading(key, label string, minutes int, percent *float64, resetsAt *s
 	m := claudeMeter{Observation: Observation{Key: key, Label: label, WindowMinutes: minutes}}
 	switch {
 	case percent == nil:
-	case resetsAt != nil:
+	case resetsAt != nil && strings.TrimSpace(*resetsAt) != "":
 		m.UsedPercent = *percent
 		m.ResetsAt, _ = time.Parse(time.RFC3339Nano, *resetsAt)
 	default:

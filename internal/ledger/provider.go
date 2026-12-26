@@ -68,7 +68,7 @@ type Provider struct {
 	// matched on. Set it before the first load; unset is the system's.
 	Location *time.Location
 	ledger   *ledgerDB
-	scan     func(ctx context.Context) error
+	scan     func(ctx context.Context) (scanned, error)
 	load     func(ctx context.Context) ([]Entry, error)
 	// rules names and prices the built-in models, notes are the pricing
 	// dialog's notes, and separate1h prices one-hour cache writes apart.
@@ -78,9 +78,11 @@ type Provider struct {
 
 	scanMu sync.Mutex
 	// loadMu orders reloads, so an older view never replaces a newer one;
-	// digest is what the current view was loaded from.
+	// digest is what the current view was loaded from, and scanned the scan
+	// it has everything of.
 	loadMu   sync.Mutex
-	digest   [sha256.Size]byte
+	digest   ledgerDigest
+	scanned  string
 	loaded   bool
 	mu       sync.RWMutex
 	entries  []Entry
@@ -111,21 +113,31 @@ func (p *Provider) Entries() []Entry {
 }
 
 // Reload rebuilds the in-memory view (including prices) from the ledger.
-func (p *Provider) Reload(ctx context.Context) error { return p.reload(ctx, true) }
+func (p *Provider) Reload(ctx context.Context) error { return p.reload(ctx, scanned{}, true) }
 
 // reload rebuilds the view when the ledger differs from what it was loaded
 // from, or always when forced. Only a rebuilt view changes the revision, so
-// clients keep their caches across scans that import nothing.
-func (p *Provider) reload(ctx context.Context, force bool) error {
+// clients keep their caches across scans that import nothing. last is the scan
+// just made, if any: an idle one that follows the last scan the view has
+// everything of needs no look at the records, unless another process scanned
+// in between.
+func (p *Provider) reload(ctx context.Context, last scanned, force bool) error {
 	p.loadMu.Lock()
 	defer p.loadMu.Unlock()
 	// The digest is taken first: a write landing during the load is seen as
 	// a change by the next scan.
-	digest, err := p.ledger.contentDigest(ctx)
-	if err != nil {
+	digest := ledgerDigest{records: p.digest.records}
+	var err error
+	if !p.loaded || !last.idle || last.before != p.scanned {
+		if digest.records, err = p.ledger.recordsDigest(ctx); err != nil {
+			return err
+		}
+	}
+	if digest.overrides, err = p.ledger.overridesDigest(ctx); err != nil {
 		return err
 	}
 	if !force && p.loaded && digest == p.digest {
+		p.scanned = cmp.Or(last.at, p.scanned)
 		return nil
 	}
 	entries, err := p.load(ctx)
@@ -135,7 +147,7 @@ func (p *Provider) reload(ctx context.Context, force bool) error {
 	p.mu.Lock()
 	p.entries = entries
 	p.mu.Unlock()
-	p.digest, p.loaded = digest, true
+	p.digest, p.scanned, p.loaded = digest, cmp.Or(last.at, p.scanned), true
 	p.revision.Add(1)
 	return nil
 }
@@ -149,8 +161,11 @@ func (p *Provider) Scan(ctx context.Context) error {
 	defer p.scanMu.Unlock()
 	p.busy.Store(true)
 	defer p.busy.Store(false)
-	err := p.scan(ctx)
-	if reloadErr := p.reload(ctx, false); err == nil {
+	last, err := p.scan(ctx)
+	if err != nil {
+		last = scanned{}
+	}
+	if reloadErr := p.reload(ctx, last, false); err == nil {
 		err = reloadErr
 	}
 	if err != nil {
@@ -161,9 +176,11 @@ func (p *Provider) Scan(ctx context.Context) error {
 	return err
 }
 
-// contentDigest fingerprints everything a load reads: the saved records in
-// the order they were recorded, and the custom rates.
-func (l *ledgerDB) contentDigest(ctx context.Context) ([sha256.Size]byte, error) {
+// ledgerDigest fingerprints everything a load reads.
+type ledgerDigest struct{ records, overrides [sha256.Size]byte }
+
+// recordsDigest is that of the saved records in the order they were recorded.
+func (l *ledgerDB) recordsDigest(ctx context.Context) ([sha256.Size]byte, error) {
 	var sum [sha256.Size]byte
 	h := sha256.New()
 	if err := sqlitedb.Each(ctx, l.db, func(rows *sql.Rows) error {
@@ -177,13 +194,15 @@ func (l *ledgerDB) contentDigest(ctx context.Context) ([sha256.Size]byte, error)
 	}, `SELECT id,payload FROM records ORDER BY rowid`); err != nil {
 		return sum, err
 	}
-	var overrides []byte
-	if _, err := sqlitedb.Row(ctx, l.db, []any{&overrides}, `SELECT payload FROM state WHERE id='pricing-overrides'`); err != nil {
-		return sum, err
-	}
-	writeField(h, overrides)
 	h.Sum(sum[:0])
 	return sum, nil
+}
+
+// overridesDigest is that of the custom rates.
+func (l *ledgerDB) overridesDigest(ctx context.Context) ([sha256.Size]byte, error) {
+	var overrides []byte
+	_, err := sqlitedb.Row(ctx, l.db, []any{&overrides}, `SELECT payload FROM state WHERE id='pricing-overrides'`)
+	return sha256.Sum256(overrides), err
 }
 
 // writeField adds a length-prefixed value, so adjacent values cannot run

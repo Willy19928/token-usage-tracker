@@ -21,6 +21,21 @@ func StripExtended(path string) string {
 	return path
 }
 
+// CompressedSuffixes are the spellings of what the name of a file that was
+// compressed gets, where file names tell upper case from lower.
+var CompressedSuffixes = [...]string{".zst", ".ZST"}
+
+// CutCompressed returns the name a file had before it was compressed, and
+// whether path is that of a compressed one.
+func CutCompressed(path string) (string, bool) {
+	for _, suffix := range CompressedSuffixes {
+		if name, ok := strings.CutSuffix(path, suffix); ok {
+			return name, true
+		}
+	}
+	return path, false
+}
+
 // Key is the spelling every form of one path shares: cleaned, without the
 // extended-length prefix and, on case-insensitive Windows, lowercased.
 func Key(path string) string {

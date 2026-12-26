@@ -310,6 +310,34 @@ func TestLimitSeriesCustomRange(t *testing.T) {
 	}
 }
 
+// Readings that name no plan, label or length leave the series its own.
+func TestLimitSeriesKeepsItsNames(t *testing.T) {
+	st, err := limits.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Now()
+	for i, o := range []limits.Observation{{Plan: "plus", Label: "codex", WindowMinutes: 300}, {}, {Plan: "pro"}, {}} {
+		o.Provider, o.Account, o.Key = limits.Codex, "a", "codex:300"
+		o.UsedPercent, o.ResetsAt, o.ObservedAt = float64(i+1), now.Add(time.Hour), now.Add(time.Duration(i-10)*time.Minute)
+		if err := st.Observe(context.Background(), o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := httptest.NewRecorder()
+	testServer(t, &Server{Limits: &limits.Manager{Store: st}}).Handler().ServeHTTP(w, httptest.NewRequest("GET", "http://127.0.0.1:43189/api/v1/limits/series?days=30", nil))
+	var series struct {
+		Series []limitSeries `json:"series"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &series); err != nil || len(series.Series) != 1 {
+		t.Fatalf("series = %d %s", w.Code, w.Body.String())
+	}
+	if got := series.Series[0]; got.Plan != "pro" || got.Label != "codex" || got.WindowMinutes != 300 || len(got.Points) != 4 {
+		t.Errorf("series = %+v", got)
+	}
+}
+
 func TestLimitModelMatcherCountsTheLimitsModels(t *testing.T) {
 	models := []string{"claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "gpt-oss-120b", "gemini-3.8-flash", "gemini-4-argon"}
 	at := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)

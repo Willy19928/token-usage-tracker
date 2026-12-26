@@ -216,3 +216,53 @@ func modesBackfilled(t *testing.T, st *store.Store, path string) bool {
 	}
 	return done
 }
+
+// A log nothing was added to is looked at without writing how far it was read.
+func TestIdleDiagnosticScanWritesNothing(t *testing.T) {
+	ctx, home := context.Background(), t.TempDir()
+	logs, err := sql.Open("sqlite", filepath.Join(home, "logs_2.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logs.Close()
+	path := filepath.Join(t.TempDir(), "usage.sqlite")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := logs.Exec(`CREATE TABLE logs(id INTEGER PRIMARY KEY,ts INTEGER,thread_id TEXT,target TEXT,feedback_log_body TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE writes(state TEXT);
+		CREATE TRIGGER w1 AFTER INSERT ON diagnostic_cursors BEGIN INSERT INTO writes VALUES(NEW.state); END;
+		CREATE TRIGGER w2 AFTER UPDATE ON diagnostic_cursors BEGIN INSERT INTO writes VALUES(NEW.state); END`); err != nil {
+		t.Fatal(err)
+	}
+	s := Scanner{Store: st}
+	for i, step := range []struct{ change, want string }{
+		{"", "complete"}, {"", ""},
+		{`INSERT INTO logs VALUES(1,100,'s','x','')`, "pending pending complete"}, {"", ""},
+		{`INSERT INTO logs VALUES(2,100,'s','x','')`, "pending pending complete"}, {"", ""},
+		{`ALTER TABLE logs RENAME TO moved`, "unavailable"}, {"", ""},
+		{`ALTER TABLE moved RENAME TO logs`, "complete"}, {"", ""},
+		{`DELETE FROM logs`, "complete"}, {"", ""},
+	} {
+		if _, err := logs.Exec(step.change); err != nil {
+			t.Fatal(err)
+		}
+		s.scanDiagnosticModes(ctx, home)
+		var got string
+		if err := db.QueryRow(`SELECT COALESCE(group_concat(state,' '),'') FROM writes`).Scan(&got); err != nil || got != step.want {
+			t.Errorf("step %d wrote %q, %v; want %q", i, got, err, step.want)
+		}
+		if _, err := db.Exec(`DELETE FROM writes`); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

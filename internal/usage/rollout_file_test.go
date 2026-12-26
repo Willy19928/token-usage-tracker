@@ -10,6 +10,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
+	"tokenusage/internal/fspath"
 	"tokenusage/internal/fspath/heldtest"
 	"tokenusage/internal/store"
 )
@@ -173,6 +174,77 @@ func TestCompressedRolloutInUpperCase(t *testing.T) {
 	}
 	if opening, err := ReadRolloutOpening(context.Background(), path); err != nil || opening.Owner != "scope-test" {
 		t.Fatalf("opening = %+v, %v", opening, err)
+	}
+}
+
+// Two compressed copies of one rollout are that rollout once.
+func TestTwoCompressedCopiesAreOneRollout(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "sessions", "rollout-a.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range fspath.CompressedSuffixes {
+		writeZstd(t, path+suffix, accountingMeta)
+	}
+	if paths := WalkRollouts(home); len(paths) != 1 || paths[0] != path {
+		t.Fatalf("rollouts = %v", paths)
+	}
+}
+
+// A compressed rollout that is cut short, wherever, has no size: it is told as
+// damaged rather than taken for the rollout read before.
+func TestCompressedRolloutCutShortIsAnError(t *testing.T) {
+	ctx := context.Background()
+	st, home, plain := accountingFixture(t)
+	content := accountingMeta
+	for i := int64(1); i <= 200; i++ {
+		content += accountingToken(100*i, 100)
+	}
+	if err := os.WriteFile(plain, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scanResponses(t, st, home)
+	accountingTotal(t, st, 20000)
+	if err := os.Remove(plain); err != nil {
+		t.Fatal(err)
+	}
+	writeZstd(t, plain+".zst", content)
+	whole, err := os.ReadFile(plain + ".zst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := StatRollout(plain); err != nil || info.Size() != int64(len(content)) {
+		t.Fatalf("whole: %v, %v", info, err)
+	}
+	for cut := range whole {
+		copied := filepath.Join(t.TempDir(), "rollout-b.jsonl")
+		if err := os.WriteFile(copied+".zst", whole[:cut], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if info, err := StatRollout(copied); err == nil {
+			t.Errorf("%d of %d bytes: size %d", cut, len(whole), info.Size())
+		}
+	}
+	if err := os.WriteFile(plain+".zst", whole[:len(whole)/2], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := (&Scanner{Store: st}).Scan(ctx, []string{home}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if warnings, err := st.Warnings(ctx, 10); err != nil || len(warnings) == 0 {
+		t.Errorf("a scan of half a file: %+v, warnings %+v, %v", summary, warnings, err)
+	}
+	accountingTotal(t, st, 20000)
+	// Written in full, it is as before.
+	if err := os.WriteFile(plain+".zst", whole, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scanResponses(t, st, home)
+	accountingTotal(t, st, 20000)
+	if warnings, err := st.Warnings(ctx, 10); err != nil || len(warnings) != 0 {
+		t.Errorf("written in full: warnings %+v, %v", warnings, err)
 	}
 }
 

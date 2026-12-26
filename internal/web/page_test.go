@@ -94,7 +94,7 @@ func TestPageLimitSegments(t *testing.T) {
 // filters does not narrow what is asked about them. The other filters do.
 func TestPageChosenDateLeavesOtherDaysAlone(t *testing.T) {
 	runPage(t, pageSource(t, "pad2", "dateKey", "dateFromKey", "addDays", "monthStart", "monthBounds", "emptyUsage", "usageTotal",
-		"filterQuery", "apiURL", "scheduleHourlyContext", "loadDaily", "loadDailySelection")+`
+		"filterQuery", "apiURL", "scheduleHourlyContext", "showMessage", "keepShown", "loadDaily", "loadDailySelection")+`
 	const asked = [];
 	const api = async (url) => { asked.push(url.replace(/^.*\?/, "")); return { points: [] }; };
 	const node = { setAttribute() {}, removeAttribute() {}, classList: { add() {} } };
@@ -102,7 +102,7 @@ func TestPageChosenDateLeavesOtherDaysAlone(t *testing.T) {
 	const renderHourlyContext = () => {}, renderDayDetail = () => {}, renderCalendar = () => {}, chooseDailySelection = () => {}, syncDailyNavigator = () => {};
 	let hourlyContextTimer;
 	const state = { provider: "codex", requestSerial: { hourlyContext: 0, daily: 0, day: 0 }, filters: { date: "2026-12-20", model: "m" },
-		hourlyPointDate: "", monthCursor: dateFromKey("2026-12-01"), selectedDate: "", dailyInitialSelection: true };
+		shown: {}, hourlyPointDate: "", monthCursor: dateFromKey("2026-12-01"), selectedDate: "", dailyInitialSelection: true };
 	const last = () => Object.fromEntries(new URLSearchParams(asked.at(-1)));
 	(async () => {
 		scheduleHourlyContext({ start: new Date("2026-12-19T03:00:00Z"), date: "x", usage: { input: 5, output: 1 } }, { immediate: true });
@@ -242,13 +242,15 @@ func TestPageLeavingTheOverviewDropsTheRangeAskedFor(t *testing.T) {
 // A view that is left drops the answers it waits for, and asks again when it
 // is shown again. The others' are left alone.
 func TestPageLeavingAViewDropsItsAnswers(t *testing.T) {
-	runPage(t, pageSource(t, "VIEW_REQUESTS", "leaveView", "leaveLimitsOverview", "showLimitsRangeError", "switchView")+`
-	const nodes = {}, node = () => ({ hidden: true, classList: { add() {}, remove() {} } }), $ = (id) => nodes[id] ||= node(), $$ = () => [], markChosen = () => {};
+	runPage(t, pageSource(t, "VIEW_REQUESTS", "VIEW_BUSY", "leaveView", "leaveLimitsOverview", "showLimitsRangeError", "switchView")+`
+	const nodes = {}, node = () => ({ hidden: true, busy: true, updating: true, removeAttribute() { this.busy = false; }, classList: { add() {}, remove(name) { if (name === "is-updating") this.owner.updating = false; } } });
+	const $ = (id) => { if (!nodes[id]) (nodes[id] = node()).classList.owner = nodes[id]; return nodes[id]; }, $$ = () => [], markChosen = () => {}, syncCustomRangeControls = () => {};
 	const loaded = [], loadCurrentView = (options) => loaded.push([state.view, options.preserve]);
 	const document = { documentElement: { dataset: {} } }, history = { replaceState() {} }, requestAnimationFrame = () => {}, reducedMotion = () => true;
 	const limitsRefreshTimer = null, hourlyContextTimer = null;
 	const names = ["overview", "hourly", "hourlyContext", "daily", "day", "breakdown", "sessions", "limits"];
-	const state = { view: "overview", viewVisited: { overview: true }, limitsRequested: null, requestSerial: Object.fromEntries(names.map((name) => [name, 0])) };
+	const state = { view: "overview", customRangeLoading: true, limitsRequested: null, requestSerial: Object.fromEntries(names.map((name) => [name, 0])) };
+	const waiting = () => Object.keys(nodes).filter((id) => /^[.#]/.test(id) && (nodes[id].busy || nodes[id].updating) && !id.startsWith("#limits"));
 	const dropped = (next) => {
 		const before = { ...state.requestSerial };
 		switchView(next);
@@ -259,7 +261,8 @@ func TestPageLeavingAViewDropsItsAnswers(t *testing.T) {
 	check("details", dropped("limits"), ["breakdown", "sessions"]);
 	check("the view on screen", dropped("limits"), []);
 	check("limits", dropped("overview"), ["limits"]);
-	check("asked again", loaded, [["daily", false], ["details", false], ["limits", false], ["overview", true]]);
+	check("asked again", loaded, [["daily", true], ["details", true], ["limits", true], ["overview", true]]);
+	check("nothing left waiting", [waiting(), state.customRangeLoading], [[], false]);
 	`)
 }
 
@@ -267,7 +270,7 @@ func TestPageLeavingAViewDropsItsAnswers(t *testing.T) {
 // was there when they were asked for.
 func TestPageFilterOptionsAreTheSourcesOwn(t *testing.T) {
 	runPage(t, pageSource(t, "loadFilterOptions")+`
-	const state = { provider: "codex", filterOptions: null }, answers = [], said = [];
+	const state = { provider: "codex", filterOptions: null, requestSerial: { filters: 0 } }, answers = [], said = [];
 	let shown = 0;
 	const renderFilterOptions = () => { shown++; }, t = (key, values) => values.error, toast = (text) => said.push(text);
 	const api = (url) => new Promise((resolve, reject) => answers.push({ url, resolve, reject }));
@@ -281,6 +284,16 @@ func TestPageFilterOptionsAreTheSourcesOwn(t *testing.T) {
 		answers[1].reject(new Error("offline"));
 		await Promise.all([late, failed]);
 		check("the source's own", [state.filterOptions, shown, said, answers[2].url], ["claude's", 1, [], "/api/v1/dimensions?provider=claude"]);
+		state.provider = "codex";
+		const early = loadFilterOptions({ force: true });
+		state.provider = "claude";
+		state.provider = "codex";
+		const newest = loadFilterOptions({ force: true });
+		answers[4].resolve("codex's, new");
+		await newest;
+		answers[3].resolve("codex's, old");
+		await early;
+		check("back to a source", [state.filterOptions, shown], ["codex's, new", 2]);
 	})();
 	`)
 }
@@ -373,9 +386,55 @@ func TestPageUpdatesBeforeTheFirstAnswer(t *testing.T) {
 	`+string(data)+`
 	wait(async () => {
 		$("#autoCheckUpdates").on.change({ target: { checked: true } });
-		for (const id of ["checkUpdates", "saveUpdateDirectory", "resetUpdateDirectory", "openUpdateDirectory", "copyUpdateDirectory", "dismissUpdate", "installUpdate"]) await $("#" + id).on.click();
-		wait(() => check("asked and written", [posted.length, written], [5, []]), 20);
+		const locked = () => ["autoCheckUpdates", "checkUpdates", "updateDownloadDir", "saveUpdateDirectory", "resetUpdateDirectory", "openUpdateDirectory"].map((id) => $("#" + id).disabled);
+		check("while asked", locked(), Array(6).fill(true));
+		$("#checkUpdates").on.click();
+		await new Promise((done) => wait(done, 5));
+		check("one at a time", [posted.length, locked()], [1, Array(6).fill(false)]);
+		for (const id of ["checkUpdates", "saveUpdateDirectory", "resetUpdateDirectory", "openUpdateDirectory", "copyUpdateDirectory", "dismissUpdate", "installUpdate"]) {
+			$("#" + id).on.click();
+			await new Promise((done) => wait(done, 5));
+		}
+		check("asked and written", [posted.length, written], [5, []]);
 	}, 20);
+	`)
+}
+
+// An answer that is late, or never comes, does not take the place of a later
+// one.
+func TestPageUpdatesShowTheLatestAnswer(t *testing.T) {
+	data, err := assets.ReadFile("static/updates.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runPage(t, `
+	const nodes = {}, answers = [];
+	const $ = (id) => nodes[id] ||= { on: {}, value: "", addEventListener(type, handler) { this.on[type] = handler; }, classList: { toggle() {} } };
+	const document = { hidden: true, addEventListener() {} }, window = document;
+	const api = () => new Promise((resolve, reject) => answers.push({ resolve, reject })), send = api;
+	const t = (key) => key, toast = () => {}, openDialog = () => {}, serverText = t, readStorage = () => "", writeStorage = () => {};
+	const wait = setTimeout, settled = () => new Promise((done) => wait(done, 5));
+	globalThis.setTimeout = () => 0;
+	`+string(data)+`
+	const status = (version) => ({ current_version: "1.0.0", latest_version: version, auto_check: true });
+	(async () => {
+		$("#updateButton").on.click();
+		$("#updateButton").on.click();
+		answers[2].resolve(status("1.0.2"));
+		await settled();
+		answers[0].reject(new Error("offline"));
+		answers[1].resolve(status("1.0.1"));
+		await settled();
+		check("asked three times", [$("#updateStatus").textContent, $("#updateLatest").textContent], ["update.latestAlready", "v1.0.2"]);
+		$("#updateButton").on.click();
+		$("#checkUpdates").on.click();
+		answers[3].reject(new Error("offline"));
+		await settled();
+		check("while another is asked", $("#updateStatus").textContent, "update.checking");
+		answers[4].resolve(status("1.0.3"));
+		await settled();
+		check("answered", [$("#updateStatus").textContent, $("#updateLatest").textContent], ["update.latestAlready", "v1.0.3"]);
+	})();
 	`)
 }
 
@@ -411,31 +470,41 @@ func TestPageUpdateStatusWhileAsked(t *testing.T) {
 	`)
 }
 
-// Saving is about the source on screen: no other can be chosen meanwhile, and
-// a dialog opened anew for another one stays open.
+// Saving is about the source on screen: no other can be chosen meanwhile. A
+// dialog opened anew in the meantime, for the same source too, stays open, and
+// shows the rates once they are saved without waiting for the page behind it.
 func TestPageSavingPricingKeepsTheSource(t *testing.T) {
-	runPage(t, pageSource(t, "savePricing")+`
-	const nodes = {}, $ = (id) => nodes[id] ||= { id }, tabs = [{}, {}], $$ = () => tabs, t = (key) => key, said = [], toast = (text) => said.push(text);
-	const collectPricingOverrides = () => ({}), collectLedgerOverrides = () => [], invalidateDataCache = () => {}, loadCurrentView = async () => {};
-	const closed = [], closeDialog = (dialog) => closed.push(dialog.id), state = { pricingProvider: "codex", pricing: {} };
+	runPage(t, pageSource(t, "savePricing", "loadPricing")+`
+	const nodes = {}, $ = (id) => nodes[id] ||= { id }, tabs = [{}, {}], $$ = () => tabs, t = (key) => key, escapeHTML = t, said = [], toast = (text) => said.push(text);
+	const collectPricingOverrides = () => ({}), collectLedgerOverrides = () => [], invalidateDataCache = () => asked.push("fresh"), markChosen = () => {}, renderPricing = () => {}, renderLedgerPricing = () => {};
+	const closed = [], closeDialog = (dialog) => closed.push(dialog.id), state = { pricingProvider: "codex", pricing: null, pricingSave: null, requestSerial: { pricing: 0 } };
+	const asked = [], api = async (url) => { asked.push(url.replace(/^.*=/, "")); return {}; };
+	const loadCurrentView = () => new Promise(() => {}), settled = () => new Promise((done) => setTimeout(done, 5));
 	let answer;
 	const send = () => new Promise((resolve, reject) => { answer = (error) => error ? reject(error) : resolve(); });
-	const disabled = () => tabs.map((tab) => tab.disabled);
+	const disabled = () => [...tabs, $("#savePricing")].map((button) => button.disabled);
 	(async () => {
-		let saving = savePricing();
-		check("while saving", disabled(), [true, true]);
+		await loadPricing("codex");
+		savePricing();
+		check("while saving", disabled(), [true, true, true]);
 		answer(new Error("offline"));
-		await saving;
-		check("failed", [disabled(), closed, said], [[false, false], [], ["offline"]]);
-		saving = savePricing();
+		await settled();
+		check("failed", [disabled(), closed, said], [[false, false, false], [], ["offline"]]);
+		savePricing();
 		answer();
-		await saving;
-		check("saved", [disabled(), closed], [[false, false], ["#pricingDialog"]]);
-		saving = savePricing();
-		state.pricingProvider = "claude";
-		answer();
-		await saving;
-		check("opened for another source", closed.length, 1);
+		await settled();
+		check("saved", [disabled(), closed], [[false, false, true], ["#pricingDialog"]]);
+		for (const source of ["codex", "claude"]) for (const fails of [false, true]) {
+			await loadPricing("codex");
+			savePricing();
+			asked.length = closed.length = 0;
+			loadPricing(source);
+			await settled();
+			check("opened anew for " + source, [disabled(), asked], [[true, true, true], []]);
+			answer(fails && new Error("offline"));
+			await settled();
+			check("then saved or not", [disabled(), closed, asked], [[false, false, false], [], fails ? [source] : ["fresh", source]]);
+		}
 	})();
 	`)
 }
@@ -444,7 +513,7 @@ func TestPageSavingPricingKeepsTheSource(t *testing.T) {
 // answer that is late or missing must not turn into an empty list.
 func TestPageSavesOnlyLoadedPricing(t *testing.T) {
 	runPage(t, pageSource(t, "loadPricing")+`
-	const nodes = {}, state = {};
+	const nodes = {}, state = { pricingSave: null, requestSerial: { pricing: 0 } }, settled = () => new Promise((done) => setTimeout(done, 5));
 	const $ = (id) => nodes[id] ||= {}, $$ = () => [], markChosen = () => {}, t = (key) => key, escapeHTML = t, renderPricing = () => {}, renderLedgerPricing = () => {};
 	const answers = [];
 	const api = () => new Promise((resolve, reject) => answers.push({ resolve, reject }));
@@ -453,6 +522,7 @@ func TestPageSavesOnlyLoadedPricing(t *testing.T) {
 		const first = loadPricing("codex");
 		check("loading", buttons(), [true, true]);
 		const second = loadPricing("claude");
+		await settled();
 		answers[0].reject(new Error("late"));
 		await first;
 		check("the answer for another source", [buttons(), nodes["#pricingOverrideList"].innerHTML.includes("late")], [[true, true], false]);
@@ -460,9 +530,19 @@ func TestPageSavesOnlyLoadedPricing(t *testing.T) {
 		await second;
 		check("loaded", buttons(), [false, false]);
 		const failed = loadPricing("codex");
+		await settled();
 		answers[2].reject(new Error("offline"));
 		await failed;
 		check("failed", buttons(), [true, true]);
+		const before = loadPricing("codex");
+		loadPricing("claude");
+		const again = loadPricing("codex");
+		await settled();
+		answers[5].resolve({ again: true });
+		await again;
+		answers[3].reject(new Error("late"));
+		await before;
+		check("back to a source", [buttons(), state.pricing, nodes["#pricingOverrideList"].innerHTML.includes("late")], [[false, false], { again: true }, false]);
 	})();
 	`)
 }
@@ -474,5 +554,181 @@ func TestPageKeyTarget(t *testing.T) {
 	check("chart", ["ArrowLeft", "ArrowRight", "Home", "End"].map((key) => press(key, 0)), [0, 1, 0, 3]);
 	check("tabs", [press("ArrowLeft", 0, { wrap: true }), press("ArrowRight", 3, { wrap: true })], [3, 0]);
 	check("another key", press("Enter", 1) === undefined, true);
+	`)
+}
+
+// A page of parts that remember what they show: nodes by selector, the
+// requests asked for with their answers, and what the parts are made with.
+const pageParts = `
+	const nodes = {}, said = [], asked = [], cells = [];
+	const node = (id) => ({ id, attributes: {}, classes: new Set(), style: {}, dataset: {}, textContent: "", innerHTML: "", value: "",
+		setAttribute(name, value) { this.attributes[name] = value; }, removeAttribute(name) { delete this.attributes[name]; } });
+	const $ = (id) => {
+		if (!nodes[id]) {
+			const made = nodes[id] = node(id);
+			made.classList = { add: (...names) => names.forEach((name) => made.classes.add(name)), remove: (...names) => names.forEach((name) => made.classes.delete(name)), toggle() {} };
+		}
+		return nodes[id];
+	};
+	const $$ = () => cells, t = (key, values) => values?.error ? key + " " + values.error : key, escapeHTML = t, toast = (text) => said.push(text);
+	const api = (url) => new Promise((resolve, reject) => asked.push({ url, resolve, reject }));
+	const apiURL = (path) => path, settled = () => new Promise((done) => setTimeout(done, 5));
+	const answerAll = async (answer) => { while (asked.length) { const { resolve, reject } = asked.shift(); if (answer instanceof Error) reject(answer); else resolve(answer); await settled(); } };
+	const offline = new Error("offline"), LOADING = /Loading|loading|estimating/;
+	const names = ["overview", "hourly", "hourlyContext", "daily", "day", "breakdown", "sessions", "limits"];
+	const requestSerial = Object.fromEntries(names.map((name) => [name, 0]));
+	const loading = () => Object.keys(nodes).filter((id) => LOADING.test(nodes[id].innerHTML + nodes[id].textContent) || nodes[id].classes.has("loading") || nodes[id].attributes["aria-busy"]);
+`
+
+// A view that could not be read says so, whether it was asked for the first
+// time or left while it was being read and shown again. What it shows stays
+// when only a refresh fails.
+func TestPageViewsThatFailAreNotLoading(t *testing.T) {
+	runPage(t, pageSource(t, "VIEW_REQUESTS", "VIEW_BUSY", "leaveView", "showMessage", "keepShown", "setLoading", "clearOverviewSummary", "clearOverviewCost", "loadOverview",
+		"loadDaily", "loadDailySelection", "clearDayDetail", "loadBreakdown", "loadSessions", "loadSessionEstimates", "endSessionEstimates")+pageParts+`
+	const state = { shown: {}, filters: {}, overviewRange: "7d", detailRange: "7d", detailDimension: "model", sessionView: "list", treeOffset: 0, selectedDate: "2026-12-01", requestSerial };
+	const rangeBounds = () => ({ label: "" }), syncCustomRangeControls = () => {}, loadHourlyUsage = () => {}, i18n = { formatDate: () => "" }, monthBounds = () => ({ since: "2026-12-01" }), hourlyContextTimer = 0;
+	const syncDailyNavigator = () => {}, emptyUsage = () => ({}), usageTotal = () => 1, dateKey = () => "", addDays = () => "", dimensionLabel = (name) => name, TREE_PAGE = 50, invalidateDataCache = () => {};
+	const renderPulse = () => { $("#pulseBelt").innerHTML = "drawn"; }, renderOverviewModels = () => { $("#overviewModels").innerHTML = "drawn"; };
+	const renderOverviewSummary = () => { $("#overviewTotal").textContent = "drawn"; $("#overviewTotal").classList.remove("loading"); };
+	const renderOverviewCost = () => { $("#overviewCost").textContent = "drawn"; $("#overviewCost").classList.remove("loading"); $("#overviewCoverage").textContent = "drawn"; renderPulse(); renderOverviewModels(); };
+	const chooseDailySelection = () => {}, renderCalendar = () => { $("#calendarGrid").innerHTML = "drawn"; }, renderDayDetail = (point, report) => { $("#dayModels").innerHTML = report ? "drawn" : "modelsLoading"; };
+	const renderBreakdown = () => { $("#detailBreakdown").innerHTML = "drawn"; }, renderSessions = () => { $("#sessionRows").innerHTML = "drawn"; }, showSessionEstimates = () => {}, renderSessionCost = (cell) => cell.ended = true;
+	const views = { overview: [loadOverview, "#pulseBelt"], daily: [loadDaily, "#calendarGrid"], details: [(options) => { loadBreakdown(options); return loadSessions(options); }, "#sessionRows"] };
+	const good = { points: [{ date: "2026-12-01" }], items: [{ session_id: "s" }] };
+	(async () => {
+		for (const [view, [load, main]] of Object.entries(views)) {
+			load({ preserve: true });
+			check(view + " asked for", loading().length > 0, true);
+			leaveView(view);
+			await answerAll(offline);
+			load({ preserve: true });
+			await answerAll(offline);
+			check(view + " failed after it was left", [loading(), nodes[main].innerHTML.includes("offline")], [[], true]);
+			load({ preserve: true });
+			await answerAll(good);
+			check(view + " shown", [loading(), nodes[main].innerHTML], [[], "drawn"]);
+			said.length = 0;
+			load({ preserve: true });
+			await answerAll(offline);
+			check(view + " refreshed in vain", [loading(), nodes[main].innerHTML, said.length > 0], [[], "drawn", true]);
+			// Left while it was refreshed, before the last of it was there.
+			load({ preserve: true });
+			asked.shift().resolve(good);
+			await settled();
+			leaveView(view);
+			await answerAll(good);
+			cells.push({ waiting: true });
+			load({ preserve: true });
+			await answerAll(offline);
+			check(view + " refreshed in vain after it was left", [loading(), nodes[main].innerHTML], [[], "drawn"]);
+			if (view === "details") check("an estimate that does not come", cells.every((cell) => cell.ended), true);
+			load();
+			await answerAll(offline);
+			check(view + " asked for anew in vain", [loading(), nodes[main].innerHTML.includes("offline")], [[], true]);
+		}
+		loadDaily();
+		asked.shift().resolve(good);
+		await settled();
+		await answerAll(offline);
+		check("a day in vain", [nodes["#calendarGrid"].innerHTML, nodes["#dayModels"].innerHTML.includes("selectedError offline")], ["drawn", true]);
+		// Only what failed of the overview is missing.
+		loadOverview();
+		asked.shift().resolve(good);
+		await answerAll(offline);
+		check("half an overview", [nodes["#overviewTotal"].textContent, nodes["#overviewCost"].textContent, state.shown.overview], ["drawn", "—", false]);
+		state.overviewRange = "custom";
+		loadOverview();
+		await answerAll(offline);
+		check("a custom range in vain", [loading(), state.customRangeError], [[], "dynamic.overviewError offline"]);
+	})();
+	`)
+}
+
+// Another source, or other filters, leave nothing of the month read before to
+// choose a day in.
+func TestPageMonthIsOfTheSourceOnScreen(t *testing.T) {
+	runPage(t, pageSource(t, "pad2", "dateKey", "dateFromKey", "isDateKey", "monthStart", "monthBounds", "usageTotal", "emptyUsage", "inShownMonth", "showMessage", "keepShown",
+		"resetDataSelections", "filtersChanged", "switchProvider", "navigateDailyDate", "loadDaily")+pageParts+`
+	const PROVIDER_KEY = "", writeStorage = () => {}, location = { href: "http://127.0.0.1/" }, history = { replaceState() {} }, i18n = { formatDate: () => "" };
+	const none = () => {}, renderProviderTabs = none, invalidateDataCache = none, leaveLimitsOverview = none, syncFilterForm = none, renderFilterChips = none, syncDailyNavigator = none,
+		chooseDailySelection = none, renderCalendar = none, loadDailySelection = none, clearDayDetail = none, todayKey = () => "2026-12-20";
+	const chosen = [], selectCalendarDate = (date) => chosen.push(date), loadCurrentView = () => { if (state.view === "daily") loadDaily(); };
+	const state = { provider: "codex", view: "daily", shown: {}, filters: {}, requestSerial, monthCursor: dateFromKey("2026-12-01"), selectedDate: "2026-12-05" };
+	const month = { points: [{ date: "2026-12-05", usage: { total: 1, input: 1 } }] };
+	(async () => {
+		loadDaily();
+		await answerAll(month);
+		navigateDailyDate("2026-12-06");
+		check("in the month on screen", [chosen, asked.length], [["2026-12-06"], 0]);
+		switchProvider("claude");
+		check("nothing of the other source", [state.monthReport, state.shown], [null, { daily: false }]);
+		navigateDailyDate("2026-12-07");
+		check("before its month is there", [chosen.length, asked.length], [1, 2]);
+		await answerAll(offline);
+		navigateDailyDate("2026-12-08");
+		check("after it failed", [chosen.length, asked.length], [1, 1]);
+		await answerAll(month);
+		navigateDailyDate("2026-12-09");
+		check("once it is there", chosen, ["2026-12-06", "2026-12-09"]);
+		navigateDailyDate("2026-11-03");
+		navigateDailyDate("2026-11-04");
+		check("while another month is read", [chosen.length, state.monthReport, asked.length], [2, null, 2]);
+		await answerAll(month);
+		state.view = "overview";
+		switchProvider("codex");
+		check("chosen on another view", [state.monthReport, state.shown], [null, {}]);
+	})();
+	`)
+}
+
+// The limits left while they are read, and failing when they are shown again,
+// say so. What is asked for on their page is not shown on another.
+func TestPageLimitsThatFailAreNotLoading(t *testing.T) {
+	runPage(t, pageSource(t, "loadLimits", "loadLimitsOverview", "leaveLimitsOverview", "showLimitsRangeError", "setClaudeLimits", "bindLimitHide")+pageParts+`
+	const state = { provider: "codex", view: "limits", limits: null, limitsOverviewShown: false, limitsRequested: null, limitsDays: "7", requestSerial };
+	const limitsRefreshTimer = 0, LIMIT_PROVIDERS = ["codex"], measurementTimezone = "UTC", scheduled = [], scheduleLimitsRefresh = (delay) => scheduled.push(delay), renderLimitsNote = () => {};
+	const renderLimits = () => { $("#limitsCurrent").innerHTML = $("#limitsStatus").innerHTML = $("#limitsHistory").innerHTML = "drawn"; }, limitAccountLabel = () => "";
+	const renderLimitsChart = () => { $("#limitsChart").innerHTML = "drawn"; }, renderLimitsSummary = () => { $("#limitsSummary").innerHTML = "drawn"; };
+	const parts = { codex: ["#limitsStatus"], all: ["#limitsChart"] };
+	const leave = () => leaveLimitsOverview();
+	const send = async () => {};
+	(async () => {
+		for (const provider of ["codex", "all"]) {
+			state.provider = provider;
+			const shows = () => nodes[parts[provider][0]].innerHTML.replace(/<[^>]*>/g, "");
+			loadLimits();
+			await answerAll({ provider });
+			check(provider + " shown", shows(), "drawn");
+			loadLimits();
+			leave();
+			await answerAll({ provider });
+			loadLimits({ preserve: true });
+			await answerAll(offline);
+			check(provider + " left while read, then failed", shows(), "limits.loadError offline");
+			loadLimits({ preserve: true });
+			await answerAll({ provider });
+			loadLimits({ preserve: true });
+			await answerAll(offline);
+			check(provider + " refreshed in vain", shows(), "drawn");
+		}
+		const hide = { dataset: { limitsHide: "a" }, addEventListener(_, handler) { this.click = handler; } };
+		cells.push(hide);
+		bindLimitHide({}, { provider: "codex" });
+		cells.length = 0;
+		for (const view of ["overview", "limits"]) {
+			state.view = view;
+			scheduled.length = 0;
+			hide.click();
+			await settled();
+			const hidden = asked.length;
+			await answerAll({ provider: "codex" });
+			setClaudeLimits(true, {});
+			await settled();
+			check("asked for again on " + view, [hidden > 0, asked.length > 0], [view === "limits", view === "limits"]);
+			await answerAll({ provider: "codex" });
+			check("and scheduled", scheduled.includes(5000), view === "limits");
+		}
+	})();
 	`)
 }

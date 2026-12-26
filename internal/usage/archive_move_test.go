@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"tokenusage/internal/fspath"
 	"tokenusage/internal/store"
 )
 
@@ -43,7 +44,7 @@ func archiveRollout(t *testing.T, from, archive string, compress bool) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeZstd(t, to+compressedRolloutSuffix, string(data))
+	writeZstd(t, to+fspath.CompressedSuffixes[0], string(data))
 	if err := os.Remove(from); err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +78,7 @@ func appendRollout(t *testing.T, path string, compressed bool, line string) {
 		}
 	}
 	reader.Close()
-	writeZstd(t, path+compressedRolloutSuffix, string(data), line+"\n")
+	writeZstd(t, path+fspath.CompressedSuffixes[0], string(data), line+"\n")
 }
 
 func newArchive(t *testing.T, home string) string {

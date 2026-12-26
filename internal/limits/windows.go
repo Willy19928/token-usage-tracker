@@ -46,10 +46,25 @@ var joins = map[string]string{
 
 // rank is what the readings of table are ordered by in time: when each was
 // made. A window can be reported for a while after its reset, and such a
-// reading counts as of the window's start, before any of a later window.
+// reading counts as of the window's start, before any of a later window, or
+// before all others when the window's length is not known.
 func rank(table string) string {
 	return fmt.Sprintf(`CASE WHEN %[1]s.resets_at=0 OR %[1]s.observed_at<%[1]s.resets_at THEN %[1]s.observed_at
-		ELSE %[1]s.resets_at-%[1]s.window_minutes*60 END`, table)
+		WHEN %[1]s.window_minutes>0 THEN %[1]s.resets_at-%[1]s.window_minutes*60 ELSE 0 END`, table)
+}
+
+// compareLatest orders two readings of one limit like the join of latest does.
+func (o Observation) compareLatest(other Observation) int {
+	rank := func(o Observation) int64 {
+		switch {
+		case o.ResetsAt.IsZero() || o.ObservedAt.Unix() < o.ResetsAt.Unix():
+			return o.ObservedAt.Unix()
+		case o.WindowMinutes > 0:
+			return o.ResetsAt.Unix() - int64(o.WindowMinutes)*60
+		}
+		return 0
+	}
+	return cmp.Or(cmp.Compare(rank(o), rank(other)), o.ResetsAt.Compare(other.ResetsAt), cmp.Compare(o.UsedPercent, other.UsedPercent))
 }
 
 // oneWindow is the condition for a new reading and the one table has to be of
@@ -79,11 +94,15 @@ func (s *Store) Observe(ctx context.Context, o Observation) error {
 		if err != nil {
 			return err
 		}
+		if o.ResetsAt.Unix() <= w.started {
+			// It is of the window before, which has already ended.
+			return nil
+		}
 		o = o.recordedIn(w)
-		if reset, err := endAtReset(ctx, tx, w, o); err != nil {
+		if ended, err := endAtReset(ctx, tx, w, o); err != nil {
 			return err
-		} else if reset {
-			w = foundWindow{}
+		} else if ended > 0 {
+			w = foundWindow{started: ended}
 		}
 		// An untouched quota reports a reset one window from now, which slides
 		// with every reading; a window only exists once something used it.
@@ -111,16 +130,18 @@ func (s *Store) Observe(ctx context.Context, o Observation) error {
 func (s *Store) ObserveUnused(ctx context.Context, o Observation) error {
 	o.UsedPercent, o.ResetsAt = 0, time.Time{}
 	return sqlitedb.Tx(ctx, s.db, func(tx *sql.Tx) error {
-		ran := o
-		if _, err := sqlitedb.Row(ctx, tx, []any{sqlitedb.Unix(&ran.ResetsAt)}, `SELECT resets_at FROM latest WHERE provider=? AND account=? AND limit_key=?`,
-			o.Provider, o.Account, o.Key); err != nil {
+		// Not only the one latest tells of, which a limit that was missing from
+		// a reading is no longer in.
+		running, err := sqlitedb.Collect(ctx, tx, func(rows *sql.Rows, w *foundWindow) error {
+			return rows.Scan(&w.id, &w.resets, &w.seen, &w.ended, &w.percent, &w.plan)
+		}, `SELECT `+foundColumns+` FROM windows WHERE provider=? AND account=? AND limit_key=? AND resets_at>? AND ended_at=0`,
+			o.Provider, o.Account, o.Key, o.ObservedAt.Unix())
+		if err != nil {
 			return err
 		}
-		if ran.ResetsAt.After(o.ObservedAt) {
-			w, err := windowOf(ctx, tx, ran)
-			if err != nil {
-				return err
-			}
+		for _, w := range running {
+			ran := o
+			ran.ResetsAt = time.Unix(w.resets, 0)
 			if _, err := endAtReset(ctx, tx, w, ran); err != nil {
 				return err
 			}
@@ -152,20 +173,20 @@ func reported(ctx context.Context, db sqlitedb.Querier, provider, account, key s
 
 // endAtReset ends the window w of a reading at an early reset that zeroes the
 // limit but keeps its reset time, as Claude's reset cards do and Antigravity
-// can, and reports whether it did: a used window ends once it is read far below
-// its last reading, and a Claude one also once it is read at 0%. A window read
-// at its reset has just ended there. Codex moves the reset time, and its
-// conversations can report an older percentage at any time.
-func endAtReset(ctx context.Context, tx *sql.Tx, w foundWindow, o Observation) (bool, error) {
+// can, and returns when, or 0 when it goes on: a used window ends once it is
+// read far below its last reading, and a Claude one also once it is read at 0%.
+// A window read at its reset has just ended there. Codex moves the reset time,
+// and its conversations can report an older percentage at any time.
+func endAtReset(ctx context.Context, tx *sql.Tx, w foundWindow, o Observation) (int64, error) {
 	observed := o.ObservedAt.Unix()
 	if o.Provider == Codex || w.id == 0 || observed <= w.seen || observed >= min(w.resets, o.ResetsAt.Unix()) {
-		return false, nil
+		return 0, nil
 	}
 	ended := observed
 	switch {
 	case o.Provider == Claude && o.UsedPercent <= 0 && w.percent > 0:
 	case w.plan != o.Plan || !fellFar(w.percent, o.UsedPercent):
-		return false, nil
+		return 0, nil
 	case o.Provider == Antigravity:
 		// It can only be used while its language server runs, which is read
 		// all the while, so nothing it counted came after the last reading.
@@ -176,7 +197,7 @@ func endAtReset(ctx context.Context, tx *sql.Tx, w foundWindow, o Observation) (
 		ended = max(w.seen, observed-int64(claudeInterval.Seconds()))
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE windows SET ended_at=?,reset_early=1 WHERE id=?`, ended, w.id)
-	return true, err
+	return ended, err
 }
 
 // lowerReset gives the window with id the earlier reset that o reports: what
@@ -206,9 +227,10 @@ func endAtTheirReset(which string) string {
 }
 
 // ofWindow is the condition for a reading r to be of the window w; ?1 is
-// toleranceSeconds.
+// toleranceSeconds. The second a window starts at is still that of the last
+// reading of the window before it.
 const ofWindow = `r.provider=w.provider AND r.account=w.account AND r.limit_key=w.limit_key
-	AND r.resets_at BETWEEN w.resets_at-?1 AND w.resets_at+?1 AND r.observed_at>=w.started_at`
+	AND r.resets_at BETWEEN w.resets_at-?1 AND w.resets_at+?1 AND r.observed_at>w.started_at`
 
 // chart adds a reading to the chart's series, and reports whether it did: one
 // like the reading before it in time adds nothing.
@@ -239,21 +261,31 @@ func thinChart(ctx context.Context, tx *sql.Tx, o Observation, at int64) error {
 }
 
 // foundWindow is a window as it was before a reading of it; id is 0 for none.
+// started is when the one before it ended at an early reset, or 0.
 type foundWindow struct {
-	id, resets, seen, ended int64
-	percent                 float64
-	plan                    string
+	id, resets, seen, ended, started int64
+	percent                          float64
+	plan                             string
 }
 
-// windowOf finds the window a reading is of. One that ended without an early
-// reset is a limit that left the readings for a while; back with the same
-// reset, it is the same window going on.
+// foundColumns are the columns of windows a foundWindow is read from.
+const foundColumns = `id,resets_at,last_seen,ended_at,last_percent,plan`
+
+// windowOf finds the window a reading is of, or when it would start. One that
+// ended without an early reset is a limit that left the readings for a while;
+// back with the same reset, it is the same window going on.
 func windowOf(ctx context.Context, tx *sql.Tx, o Observation) (w foundWindow, err error) {
 	resets := o.ResetsAt.Unix()
-	_, err = sqlitedb.Row(ctx, tx, []any{&w.id, &w.resets, &w.seen, &w.ended, &w.percent, &w.plan}, `SELECT id,resets_at,last_seen,ended_at,last_percent,plan
+	_, err = sqlitedb.Row(ctx, tx, []any{&w.id, &w.resets, &w.seen, &w.ended, &w.percent, &w.plan}, `SELECT `+foundColumns+`
 		FROM windows WHERE provider=? AND account=? AND limit_key=? AND resets_at BETWEEN ? AND ? AND NOT reset_early
 		ORDER BY ended_at>0, ended_at DESC, ABS(resets_at-?) LIMIT 1`,
 		o.Provider, o.Account, o.Key, resets-toleranceSeconds, resets+toleranceSeconds, resets)
+	if err != nil {
+		return w, err
+	}
+	_, err = sqlitedb.Row(ctx, tx, []any{&w.started}, `SELECT COALESCE(MAX(ended_at),0) FROM windows
+		WHERE provider=? AND account=? AND limit_key=? AND resets_at BETWEEN ? AND ? AND reset_early`,
+		o.Provider, o.Account, o.Key, resets-toleranceSeconds, resets+toleranceSeconds)
 	return w, err
 }
 
@@ -263,10 +295,8 @@ func foldIntoWindow(ctx context.Context, tx *sql.Tx, w foundWindow, o Observatio
 	if w.id == 0 {
 		// After an early reset the window goes on from where the last one ended.
 		_, err := tx.ExecContext(ctx, `INSERT INTO windows(provider,account,plan,limit_key,label,window_minutes,
-			resets_at,first_seen,last_seen,max_percent,last_percent,started_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,
-			(SELECT COALESCE(MAX(ended_at),0) FROM windows WHERE provider=? AND account=? AND limit_key=? AND resets_at BETWEEN ? AND ? AND reset_early))`,
-			o.Provider, o.Account, o.Plan, o.Key, o.Label, o.WindowMinutes, resets, observed, observed, o.UsedPercent, o.UsedPercent,
-			o.Provider, o.Account, o.Key, resets-toleranceSeconds, resets+toleranceSeconds)
+			resets_at,first_seen,last_seen,max_percent,last_percent,started_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+			o.Provider, o.Account, o.Plan, o.Key, o.Label, o.WindowMinutes, resets, observed, observed, o.UsedPercent, o.UsedPercent, w.started)
 		return err
 	}
 	if observed > w.ended {
@@ -396,10 +426,10 @@ func (s *Store) correctLimit(ctx context.Context, provider, account, key string,
 
 func correctLimit(ctx context.Context, tx *sql.Tx, provider, account, key string, mistaken []reading, real []Observation) error {
 	type window struct {
-		id, resets, first, last int64
-		peak, percent           float64
-		plan, label             string
-		minutes                 int
+		id, resets, first, last, started int64
+		peak, percent                    float64
+		plan, label                      string
+		minutes                          int
 		// had are its readings, wrong the mistaken ones among them, and told
 		// what else tells of it.
 		had, wrong, told []Observation
@@ -408,16 +438,16 @@ func correctLimit(ctx context.Context, tx *sql.Tx, provider, account, key string
 	if err := sqlitedb.Each(ctx, tx, func(rows *sql.Rows) error {
 		w := &window{}
 		windows = append(windows, w)
-		return rows.Scan(&w.id, &w.resets, &w.first, &w.last, &w.peak, &w.percent, &w.plan, &w.label, &w.minutes)
-	}, `SELECT id,resets_at,first_seen,last_seen,max_percent,last_percent,plan,label,window_minutes FROM windows
+		return rows.Scan(&w.id, &w.resets, &w.first, &w.last, &w.started, &w.peak, &w.percent, &w.plan, &w.label, &w.minutes)
+	}, `SELECT id,resets_at,first_seen,last_seen,started_at,max_percent,last_percent,plan,label,window_minutes FROM windows
 		WHERE provider=? AND account=? AND limit_key=? ORDER BY ended_at>0,id`, provider, account, key); err != nil {
 		return err
 	}
-	// The window a reset belongs to, or nil.
+	// The window a reset belongs to, or nil. None resets before it starts.
 	nearest := func(resets int64) *window {
 		var found *window
 		for _, w := range windows {
-			if off := abs64(w.resets - resets); off <= toleranceSeconds && (found == nil || off < abs64(found.resets-resets)) {
+			if off := abs64(w.resets - resets); off <= toleranceSeconds && resets > w.started && (found == nil || off < abs64(found.resets-resets)) {
 				found = w
 			}
 		}

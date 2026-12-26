@@ -330,18 +330,16 @@ func (c *CodexCollector) observe(ctx context.Context, snapshot codexSnapshot, at
 	}
 	current := map[string]bool{}
 	for _, window := range snapshot.windows {
-		key := snapshot.key(window)
-		current[key] = true
-		if recorded && window.UsedPercent > 0 {
-			known, err := c.Store.hasWindow(ctx, Codex, account, key, time.Unix(window.ResetsAt, 0))
-			if err != nil {
+		current[snapshot.key(window)] = true
+		o := snapshot.observation(window, account, at)
+		if recorded {
+			if known, err := c.recordedWindow(ctx, o); err != nil {
 				return "", err
-			}
-			if !known {
+			} else if !known {
 				continue
 			}
 		}
-		if err := c.Store.Observe(ctx, snapshot.observation(window, account, at)); err != nil {
+		if err := c.Store.Observe(ctx, o); err != nil {
 			return "", err
 		}
 	}

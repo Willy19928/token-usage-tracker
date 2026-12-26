@@ -241,14 +241,16 @@ func (c *CodexCollector) correctReadings(ctx context.Context, r codexRebuild) er
 	slices.SortStableFunc(r.seen, func(a, b seenSnapshot) int { return a.at.Compare(b.at) })
 	type limit struct{ account, key string }
 	real, newest := map[limit][]Observation{}, map[limit][]seenSnapshot{}
+	reported := map[limit][]limitSnapshot{}
 	for _, s := range r.seen {
 		for _, window := range s.snapshot.windows {
 			k := limit{s.recorded, s.snapshot.key(window)}
-			of := real[k]
+			of, o := real[k], s.snapshot.observation(window, s.recorded, s.at)
 			if window.UsedPercent > 0 {
-				of = append(of, s.snapshot.observation(window, s.recorded, s.at))
+				of = append(of, o)
 			}
 			real[k] = of
+			reported[k] = append(reported[k], limitSnapshot{o, s})
 		}
 		k := limit{s.recorded, s.snapshot.limitID}
 		if last := newest[k]; len(last) > 0 && last[0].at.Unix() != s.at.Unix() {
@@ -286,16 +288,50 @@ func (c *CodexCollector) correctReadings(ctx context.Context, r codexRebuild) er
 	}); err != nil {
 		return err
 	}
-	// The newest snapshot has the limits the account reports now.
-	for k, last := range newest {
+	// The newest snapshot has the limits the account reports now, but a
+	// conversation left idle can still tell of a window that is over in it. What
+	// each limit is at is told by the latest reading of a recorded window.
+	var last []seenSnapshot
+	for k, of := range newest {
+		if known[k.account] {
+			last = append(last, of...)
+		}
+	}
+	for k, of := range reported {
 		if !known[k.account] {
 			continue
 		}
-		for _, s := range last {
-			if _, err := c.observe(ctx, *s.snapshot, s.at, s.signedIn, true); err != nil {
+		slices.SortStableFunc(of, func(a, b limitSnapshot) int { return b.compareLatest(a.Observation) })
+		for _, r := range of {
+			recorded, err := c.recordedWindow(ctx, r.Observation)
+			if err != nil {
 				return err
+			}
+			if recorded {
+				last = append(last, r.seenSnapshot)
+				break
 			}
 		}
 	}
+	slices.SortStableFunc(last, func(a, b seenSnapshot) int { return a.at.Compare(b.at) })
+	for _, s := range last {
+		if _, err := c.observe(ctx, *s.snapshot, s.at, s.signedIn, true); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// limitSnapshot is what a snapshot tells of one limit.
+type limitSnapshot struct {
+	Observation
+	seenSnapshot
+}
+
+// recordedWindow reports whether o adds no window that is not recorded yet.
+func (c *CodexCollector) recordedWindow(ctx context.Context, o Observation) (bool, error) {
+	if o.UsedPercent <= 0 {
+		return true, nil
+	}
+	return c.Store.hasWindow(ctx, Codex, o.Account, o.Key, o.ResetsAt)
 }
