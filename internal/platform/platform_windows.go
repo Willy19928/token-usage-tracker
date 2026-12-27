@@ -336,10 +336,13 @@ func stopError(pid uint32, err error) error {
 	return fmt.Errorf("停止背景服務 PID %d: %w", pid, err)
 }
 
-// StartDetached runs executable apart from this process and its console.
-func StartDetached(executable string, args ...string) error {
+// startDetached runs executable apart from this process's console, with its
+// environment when env is nil.
+func startDetached(env []string, executable string, args ...string) error {
 	return fspath.WhileHeld(func() error {
-		return unseenCommand(executable, args...).Start()
+		command := unseenCommand(executable, args...)
+		command.Env = env
+		return command.Start()
 	})
 }
 

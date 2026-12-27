@@ -38,7 +38,7 @@ func RemoveFinishedUpdateHelpers() {
 
 func StartUpdateHelper(executable, job, stateDir string, managed bool) error {
 	if !managed {
-		return StartDetached(executable, "_apply-update", job)
+		return startUpdateHelper(executable, job, stateDir)
 	}
 	label := fmt.Sprintf("%s.update-%d", launchAgentLabel, time.Now().UnixNano())
 	content, err := launchPlist(label, executable, stateDir, []string{"_apply-update", job}, false)

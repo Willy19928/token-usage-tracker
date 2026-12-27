@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -101,7 +102,8 @@ func latestCopy(before, readings []serverCopy, running map[string]bool) (latest 
 		}
 	}
 	current := slices.DeleteFunc(slices.Clone(readings), func(r serverCopy) bool { return !inWindow(r) })
-	window = windowReset(said, current, round, opens)
+	earlier := maps.Clone(said)
+	window = windowReset(earlier, current, round, opens)
 	if len(opens) > 0 {
 		round, used = round+1, 0
 	}
@@ -158,14 +160,20 @@ func latestCopy(before, readings []serverCopy, running map[string]bool) (latest 
 			}
 			// Without them the limit is seen to have been reset before. Only what
 			// was read anew is known to be of the time since.
-			if fellFar(used, got) {
+			most := 0.0
+			for _, i := range anew {
+				most = max(most, readings[i].used)
+			}
+			if len(further) > 0 && fellFar(used, most) {
 				round, latest = round+1, -1
 				for _, i := range anew {
+					opens[readings[i].server] = true
 					c := said[readings[i].server]
 					c.round, c.height = round, c.used
 					said[c.server] = c
 					pick(i)
 				}
+				window = windowReset(earlier, current, round, opens)
 			}
 		}
 	}
@@ -187,23 +195,24 @@ func latestCopy(before, readings []serverCopy, running map[string]bool) (latest 
 // said that before: when it first was to, however the servers differ. An unused
 // limit resets one window from now, though. Before any use that is what the
 // readings tell, and after an early reset, which opens tells of, the window
-// moves on as far as a server does.
+// moves on with the furthest of the servers: the others only catch up with it.
 func windowReset(said map[string]serverCopy, readings []serverCopy, round int, opens map[string]bool) (window int64) {
-	started, inUse := round > 1, false
+	started, inUse, furthest := round > 1, false, int64(0)
 	for _, c := range said {
 		if window == 0 || c.window < window {
 			window = c.window
 		}
 		started = started || c.height > 0
 		inUse = inUse || (c.round == round && c.height > 0)
+		furthest = max(furthest, c.resets, c.window)
 	}
 	if !started {
 		return slices.MinFunc(readings, func(a, b serverCopy) int { return cmp.Compare(a.resets, b.resets) }).resets
 	}
 	moved := int64(0)
 	for _, r := range readings {
-		if last, known := said[r.server]; known && (opens[r.server] || (!inUse && last.round == round)) {
-			moved = max(moved, r.resets-last.resets)
+		if last, known := said[r.server]; opens[r.server] || (known && !inUse && last.round == round) {
+			moved = max(moved, r.resets-furthest)
 		}
 	}
 	return window + moved

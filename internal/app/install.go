@@ -17,8 +17,10 @@ import (
 
 // Replaceable in tests.
 var (
-	installService   = platform.InstallService
-	uninstallService = platform.UninstallService
+	installService         = platform.InstallService
+	uninstallService       = platform.UninstallService
+	listedVersion          = platform.ListedVersion
+	registerUninstallEntry = platform.RegisterUninstallEntry
 	// serviceStartLimit is how long an installed service may take to answer.
 	serviceStartLimit = 30 * time.Second
 )
@@ -104,7 +106,7 @@ func (c CLI) install(args []string) (err error) {
 		}
 		return err
 	}
-	if err := platform.RegisterUninstallEntry(destination, Version); err != nil {
+	if err := registerUninstallEntry(destination, Version); err != nil {
 		fmt.Fprintln(c.Stderr, c.tr("install.warning"), err)
 	}
 	if service.Detail != "" {
@@ -123,7 +125,8 @@ func (c CLI) install(args []string) (err error) {
 type earlierInstall struct {
 	directory string
 	data      updater.Backup
-	replaced  bool // whether the installation went on to change anything
+	listed    string // the version Installed apps showed, if any
+	replaced  bool   // whether the installation went on to change anything
 }
 
 func (e earlierInstall) program() string { return filepath.Join(e.directory, "previous-program") }
@@ -135,7 +138,7 @@ func keepProgram(paths config.Paths) (earlierInstall, error) {
 	if err != nil {
 		return earlierInstall{}, err
 	}
-	earlier := earlierInstall{directory: directory}
+	earlier := earlierInstall{directory: directory, listed: listedVersion(paths.InstalledEXE)}
 	if err := copyExecutable(paths.InstalledEXE, earlier.program()); err != nil {
 		_ = os.RemoveAll(directory)
 		return earlierInstall{}, err
@@ -144,8 +147,12 @@ func keepProgram(paths config.Paths) (earlierInstall, error) {
 }
 
 func (e earlierInstall) restore(paths config.Paths) error {
-	if err := copyExecutable(e.program(), paths.InstalledEXE); err != nil {
-		return err
+	// The installed program can be the one that runs, which stayed as it was
+	// and cannot be replaced.
+	if same, err := sameContent(e.program(), paths.InstalledEXE); err != nil || !same {
+		if err := copyExecutable(e.program(), paths.InstalledEXE); err != nil {
+			return err
+		}
 	}
 	return e.data.Restore()
 }
@@ -168,6 +175,11 @@ func (c CLI) bringBack(paths config.Paths, earlier earlierInstall) bool {
 		}
 	} else if running {
 		return true // It was never stopped.
+	}
+	if earlier.listed != "" {
+		if err := registerUninstallEntry(paths.InstalledEXE, earlier.listed); err != nil {
+			fmt.Fprintln(c.Stderr, c.tr("install.warning"), err)
+		}
 	}
 	cfg, err := config.Load(paths)
 	if err == nil {

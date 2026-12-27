@@ -1,7 +1,7 @@
 name: Release
 
-# A version tag tests, builds and publishes the release files, with that version's
-# section of ACCEPTANCE.md as the release notes.
+# A version tag tests, builds and publishes the release files. The release notes are
+# the parts of that version's section of ACCEPTANCE.md, but for 檢查.
 on:
   push:
     tags: ["v*"]
@@ -30,10 +30,10 @@ jobs:
       - name: Read the release notes
         run: |
           awk -v heading="## $GITHUB_REF_NAME" '
-            /^## / { found = ($0 == heading || index($0, heading "（") == 1); next }
-            found' ACCEPTANCE.md > "$RUNNER_TEMP/section.md"
-          grep -q '[^[:space:]]' "$RUNNER_TEMP/section.md" || { echo "::error::ACCEPTANCE.md has no section for $GITHUB_REF_NAME"; exit 1; }
-          { echo '## 變更'; cat "$RUNNER_TEMP/section.md"; } > "$RUNNER_TEMP/notes.md"
+            /^## / { found = ($0 == heading || index($0, heading "（") == 1); told = 0; next }
+            /^### / { told = found && $0 != "### 檢查"; sub(/^###/, "##") }
+            told' ACCEPTANCE.md > "$RUNNER_TEMP/notes.md"
+          grep -q '^- ' "$RUNNER_TEMP/notes.md" || { echo "::error::ACCEPTANCE.md has no parts for $GITHUB_REF_NAME"; exit 1; }
 
       - name: Look for data races
         run: go test -race -timeout 25m ./...

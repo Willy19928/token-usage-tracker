@@ -21,11 +21,12 @@ func Private(path string) (bool, error) {
 
 func SetPrivateUmask() { syscall.Umask(0o077) }
 
-// StartDetached runs executable in a session of its own, so it outlives this
-// process. While this process lives it collects the other one's exit, which
-// would otherwise still count as running.
-func StartDetached(executable string, args ...string) error {
+// startDetached runs executable in a session of its own, with this process's
+// environment when env is nil. While this process lives it collects the other
+// one's exit, which would otherwise still count as running.
+func startDetached(env []string, executable string, args ...string) error {
 	command := exec.Command(executable, args...)
+	command.Env = env
 	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := command.Start(); err != nil {
 		return err
@@ -71,6 +72,7 @@ func UnseenCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
 // exist only on Windows.
 
 func RegisterUninstallEntry(executable, version string) error     { return nil }
+func ListedVersion(executable string) string                      { return "" }
 func SyncInstallation(executable, stateDir, version string) error { return nil }
 func ConfirmDialog(title, text string) bool                       { return false }
 func NoticeDialog(title, text string, isError bool)               {}

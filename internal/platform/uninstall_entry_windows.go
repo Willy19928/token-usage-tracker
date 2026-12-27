@@ -57,6 +57,27 @@ func RegisterUninstallEntry(executable, version string) error {
 	return nil
 }
 
+// ListedVersion is the version the entry under Installed apps shows of the
+// program, "" when it has none.
+func ListedVersion(executable string) string {
+	key, err := registry.OpenKey(registry.CURRENT_USER, uninstallKey, registry.QUERY_VALUE)
+	if err != nil {
+		return ""
+	}
+	defer key.Close()
+	if !listsProgram(key, executable) {
+		return ""
+	}
+	version, _, _ := key.GetStringValue("DisplayVersion")
+	return version
+}
+
+// listsProgram reports whether the entry is of the program at that path.
+func listsProgram(entry registry.Key, executable string) bool {
+	location, _, _ := entry.GetStringValue("InstallLocation")
+	return strings.EqualFold(filepath.Clean(location), filepath.Dir(executable))
+}
+
 // SyncInstallation brings what an earlier version installed for this program
 // up to date: its login launcher and its entry under Installed apps.
 func SyncInstallation(executable, stateDir, version string) error {
@@ -94,8 +115,7 @@ func syncUninstallEntry(executable, stateDir, version string) error {
 	}
 	if key, err := registry.OpenKey(registry.CURRENT_USER, uninstallKey, registry.QUERY_VALUE|registry.SET_VALUE); err == nil {
 		defer key.Close()
-		location, _, _ := key.GetStringValue("InstallLocation")
-		if !strings.EqualFold(filepath.Clean(location), filepath.Dir(executable)) {
+		if !listsProgram(key, executable) {
 			return nil
 		}
 		if err := key.SetStringValue("DisplayVersion", version); err != nil {

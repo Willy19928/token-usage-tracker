@@ -153,7 +153,7 @@ func TestGuardianOpeningOnPredecessorCountsOnlyItsOwnUsage(t *testing.T) {
 func TestUpgradeRemovesCounterCopiedFromPredecessor(t *testing.T) {
 	ctx := context.Background()
 	st, home, _, dbPath := settingsFixture(t)
-	writeGuardians(t, home, true, true, false)
+	path := writeGuardians(t, home, true, true, false)
 	scanResponses(t, st, home)
 	base := model.TokenUsage{Input: 6000, CachedInput: 5800, CacheWriteInput: 200, Output: 40, Total: 6040}
 	copied := func(session string) model.UsageEvent {
@@ -165,7 +165,7 @@ func TestUpgradeRemovesCounterCopiedFromPredecessor(t *testing.T) {
 		}
 	}
 	for _, session := range []string{guardianAfter, "guardian-gone"} {
-		if inserted, err := st.InsertEvent(ctx, copied(session), ""); err != nil || !inserted {
+		if inserted, err := st.InsertEvent(ctx, copied(session), path); err != nil || !inserted {
 			t.Fatalf("insert %s: %v %v", session, inserted, err)
 		}
 	}

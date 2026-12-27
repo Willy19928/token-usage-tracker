@@ -1,6 +1,7 @@
 package usage
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io/fs"
@@ -24,6 +25,11 @@ type Scanner struct {
 	busy  atomic.Bool
 	// pointsUnreadable are the sessions with a read file found nowhere.
 	pointsUnreadable map[string]bool
+	// historyOpen are the files whose history can only be settled once another
+	// one of their session, given here, is found again.
+	historyOpen map[string]string
+	// repeats is what this scan found the sessions' files to repeat.
+	repeats map[string]*sessionRepeats
 	// refused are the files that need a rebuild, as they were when read.
 	refused map[string]fileVersion
 	// pending are the files that did not show yet where their own records
@@ -73,8 +79,10 @@ func (s *Scanner) Scan(ctx context.Context, homes []string, rebuild bool) (ScanR
 			return ScanResult{}, err
 		}
 		// Everything is read again from the start.
-		s.pointsUnreadable, s.refused, s.pending = nil, nil, nil
+		s.pointsUnreadable, s.historyOpen, s.refused, s.pending = nil, nil, nil, nil
 	}
+	s.repeats = map[string]*sessionRepeats{}
+	defer func() { s.repeats = nil }()
 	pass := scanPass{Scanner: s, result: ScanResult{Homes: len(homes)}, homeOf: map[string]string{}, waiting: map[string]bool{}}
 	var err error
 	for _, home := range homes {
@@ -102,8 +110,8 @@ type scanPass struct {
 	homeOf map[string]string // the home each session was first seen in
 	failed error             // the first file that could not be counted
 	read   []string          // the homes read so far
-	// putOff are the files to read after those of another session, in any home,
-	// and waiting the sessions they are of.
+	// putOff are the files to read after others, in any home, and waiting the
+	// sessions they are of.
 	putOff  []putOffRollout
 	waiting map[string]bool
 }
@@ -187,8 +195,11 @@ func (p *scanPass) scanRollout(ctx context.Context, rollout foundRollout, putsOf
 }
 
 // scanPutOff reads the files put off, each after those of the session it goes on
-// from and after the ones of its own that come before it.
+// from and after the ones of its own that were written before it.
 func (p *scanPass) scanPutOff(ctx context.Context) error {
+	slices.SortStableFunc(p.putOff, func(a, b putOffRollout) int {
+		return cmp.Compare(rolloutName(a.path), rolloutName(b.path))
+	})
 	left := map[string]int{} // the files left of a session
 	for _, rollout := range p.putOff {
 		left[rollout.session]++

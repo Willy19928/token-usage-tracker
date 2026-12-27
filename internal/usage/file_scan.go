@@ -53,16 +53,18 @@ type fileScan struct {
 	// records begin.
 	pending   bool
 	inspected *rolloutInspection
-	// putsOff is set when the file is put off if it needs another session's
-	// files read before, and waiting are the sessions with a file put off.
+	// putsOff is set when the file is put off if it needs other files read
+	// before, and waiting are the sessions with a file put off.
 	putsOff bool
 	waiting map[string]bool
 
-	turnBaselines    map[string]bool // turns whose recorded usage the cursor is past
-	pointsReady      map[string]bool // sessions whose earlier points are recorded
-	pointsUnreadable map[string]bool // sessions with a read file found nowhere in this process
-	lastPlan         store.TurnPlan  // the turn plan recorded last, to skip repeats
-	lastTurnMode     turnTier        // the turn and tier recorded last, to skip repeats
+	turnBaselines    map[string]bool            // turns whose recorded usage the cursor is past
+	pointsReady      map[string]bool            // sessions whose earlier points are recorded
+	pointsUnreadable map[string]bool            // sessions with a read file found nowhere in this process
+	historyOpen      map[string]string          // files whose history waits for one of their session found nowhere
+	repeats          map[string]*sessionRepeats // what the sessions' files are found to repeat
+	lastPlan         store.TurnPlan             // the turn plan recorded last, to skip repeats
+	lastTurnMode     turnTier                   // the turn and tier recorded last, to skip repeats
 }
 
 type turnTier struct{ turn, tier string }
@@ -82,7 +84,7 @@ type foundRollout struct {
 }
 
 // putOffError is a file of session that is to be read once those of the session
-// it goes on from are.
+// it goes on from are, which can be its own.
 type putOffError struct{ session, after string }
 
 func (e *putOffError) Error() string {
@@ -90,13 +92,14 @@ func (e *putOffError) Error() string {
 }
 
 // scanFile reads what was added to a rollout. With putsOff it can return a
-// putOffError instead, for one that goes on from another session or belongs to one
-// of waiting.
+// putOffError instead, for one that goes on from another file or belongs to a
+// session of waiting.
 func (s *Scanner) scanFile(ctx context.Context, rollout foundRollout, putsOff bool, waiting map[string]bool) (fileScanResult, error) {
 	path := rollout.path
-	f := &fileScan{now: s.Now, home: rollout.home, path: path, meta: rollout.meta, putsOff: putsOff, waiting: waiting, turnBaselines: map[string]bool{},
-		pointsReady: map[string]bool{}, pointsUnreadable: map[string]bool{}}
+	f := &fileScan{now: s.Now, home: rollout.home, path: path, meta: rollout.meta, putsOff: putsOff, waiting: waiting, repeats: s.repeats, turnBaselines: map[string]bool{},
+		pointsReady: map[string]bool{}, pointsUnreadable: map[string]bool{}, historyOpen: map[string]string{}}
 	maps.Copy(f.pointsUnreadable, s.pointsUnreadable)
+	maps.Copy(f.historyOpen, s.historyOpen)
 	key := fspath.Key(path)
 	err := s.Store.Ingest(ctx, func(tx *store.Store) (err error) {
 		f.store = tx
@@ -113,7 +116,7 @@ func (s *Scanner) scanFile(ctx context.Context, rollout foundRollout, putsOff bo
 		return fileScanResult{}, err
 	}
 	// Kept only once the transaction that looked for the files commits.
-	s.pointsUnreadable = f.pointsUnreadable
+	s.pointsUnreadable, s.historyOpen = f.pointsUnreadable, f.historyOpen
 	return f.result, nil
 }
 
@@ -159,6 +162,10 @@ func (f *fileScan) scan(ctx context.Context) (err error) {
 				return err
 			}
 		}
+		// What it repeats of a file put off is not counted yet.
+		if err := f.waits(); err != nil {
+			return err
+		}
 		if err := f.backfill(ctx); err != nil || done {
 			return err
 		}
@@ -173,8 +180,8 @@ func (f *fileScan) scan(ctx context.Context) (err error) {
 			return err
 		}
 	}
-	if f.waiting[f.cursor.SessionID] {
-		return &putOffError{f.cursor.SessionID, f.cursor.SessionID}
+	if err := f.waits(); err != nil {
+		return err
 	}
 	if err := f.inheritSessionProgress(ctx); err != nil {
 		return err
@@ -202,6 +209,14 @@ func (f *fileScan) scan(ctx context.Context) (err error) {
 	session.Source = firstNonEmpty(f.cursor.Source, f.meta.Source)
 	session.AgentType = firstNonEmpty(f.cursor.AgentType, f.meta.AgentType, "main")
 	return f.store.UpsertSession(ctx, session)
+}
+
+// waits puts the file off when another one of its session is.
+func (f *fileScan) waits() error {
+	if f.waiting[f.cursor.SessionID] {
+		return &putOffError{f.cursor.SessionID, f.cursor.SessionID}
+	}
+	return nil
 }
 
 // inspect tells how the rollout opens.

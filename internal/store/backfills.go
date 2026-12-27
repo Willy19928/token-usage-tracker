@@ -64,7 +64,10 @@ var (
 	//   2: also the request that the file repeats when only that was counted,
 	//      when the counter it repeats restarted, and when its file was read
 	//      before the one it goes on from.
-	BackfillHistories = Backfill{"history_backfills", "history_backfill_version", "2"}
+	//   3: whatever the file it repeats is named and wherever it moved, and in a
+	//      file that names no turn. Counts again the requests that 2 took back
+	//      though no other file had them, or that were another file's.
+	BackfillHistories = Backfill{"history_backfills", "history_backfill_version", "3"}
 
 	backfills = []Backfill{BackfillRelationships, BackfillProviders, BackfillPlans, BackfillModes, BackfillHistories}
 )

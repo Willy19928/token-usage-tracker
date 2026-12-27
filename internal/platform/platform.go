@@ -42,6 +42,18 @@ func serviceEnvironment() []string {
 	return out
 }
 
+// StartDetached runs executable apart from this process, which it outlives.
+func StartDetached(executable string, args ...string) error {
+	return startDetached(nil, executable, args...)
+}
+
+// startUpdateHelper runs the helper that does job for the service of stateDir.
+// It and the service it starts again find that folder by the environment, also
+// when this process was started without it.
+func startUpdateHelper(executable, job, stateDir string) error {
+	return startDetached(append(os.Environ(), "TOKEN_USAGE_HOME="+stateDir), executable, "_apply-update", job)
+}
+
 // WritePID records this process as the service of stateDir. The function it
 // returns withdraws that, unless a later service has taken its place.
 func WritePID(stateDir string) (func(), error) {

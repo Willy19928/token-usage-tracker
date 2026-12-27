@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -156,8 +157,17 @@ func scanClaude(ctx context.Context, db *ledgerDB, homes []string) (scanned, err
 	if _, err := db.state(ctx, "source-fingerprints", &known); err != nil {
 		return scanned{}, err
 	}
+	var issues map[string][]string
+	if _, err := db.state(ctx, claudeIssues, &issues); err != nil {
+		return scanned{}, err
+	}
 	read := readClaudeHomes(homes, known)
-	return saveScan(ctx, db, &read.scan, known, read.fingerprints, func(tx *sql.Tx) error { return read.save(ctx, tx) })
+	idle := read.scan.FilesProcessed == 0 && maps.Equal(read.fingerprints, known)
+	for source := range issues {
+		// One not read to its end has no fingerprint to miss once it is gone.
+		idle = idle && read.live[source]
+	}
+	return saveScan(ctx, db, &read.scan, read.fingerprints, idle, func(tx *sql.Tx) error { return read.save(ctx, tx) })
 }
 
 // save merges the records read with the saved ones. A request saved from a

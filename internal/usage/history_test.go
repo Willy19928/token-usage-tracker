@@ -112,9 +112,9 @@ func TestFilesThatGoOnFromAnotherCountOnlyTheirOwn(t *testing.T) {
 					}
 					counter := model.TokenUsage{Input: first.in, CachedInput: first.cached, Output: first.out, ReasoningOutput: first.reasoning, Total: first.total}
 					id := scopedEventID(historyChild, &store.FileCursor{TurnID: turnID}, counter)
-					execLedger(t, st, fmt.Sprintf(`INSERT OR REPLACE INTO usage_events(id,usage_at,observed_at,machine_id,session_id,turn_id,provenance,confidence,
-						input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,total_tokens) VALUES('%s',1795000000,0,'m','%s','%s','session_jsonl','exact',%d,%d,%d,%d,%d)`,
-						id, historyChild, turnID, first.in, first.cached, first.out, first.reasoning, first.total))
+					execLedger(t, st, fmt.Sprintf(`INSERT OR REPLACE INTO usage_events(id,usage_at,observed_at,machine_id,origin_path,session_id,turn_id,provenance,confidence,
+						input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,total_tokens) VALUES('%s',1795000000,0,'m','%s','%s','%s','session_jsonl','exact',%d,%d,%d,%d,%d)`,
+						id, filepath.Join(dir, forkName), historyChild, turnID, first.in, first.cached, first.out, first.reasoning, first.total))
 					execLedger(t, st, `DELETE FROM history_backfills`)
 					check("after an upgrade")
 				}
@@ -160,16 +160,17 @@ func (l *historyLedger) check(t *testing.T, when string, rebuild bool, want int6
 }
 
 // book adds an event an earlier version booked for a token count of session's in
-// turn, and has the files read again as that version left them.
-func (l *historyLedger) book(t *testing.T, session, turn string, total, booked int64) {
+// turn, from the file at path, and has the files read again as that version left
+// them.
+func (l *historyLedger) book(t *testing.T, path, session, turn string, total, booked int64) {
 	t.Helper()
 	usage := func(v vec) model.TokenUsage {
 		return model.TokenUsage{Input: v.in, CachedInput: v.cached, Output: v.out, ReasoningOutput: v.reasoning, Total: v.total}
 	}
 	id, counted := scopedEventID(session, &store.FileCursor{TurnID: turn}, usage(state(total))), usage(state(booked))
-	execLedger(t, l.st, fmt.Sprintf(`INSERT INTO usage_events(id,usage_at,observed_at,machine_id,session_id,turn_id,provenance,confidence,
-		input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,total_tokens) VALUES('%s',1795000000,0,'m','%s','%s','session_jsonl','exact',%d,%d,%d,%d,%d)`,
-		id, session, turn, counted.Input, counted.CachedInput, counted.Output, counted.ReasoningOutput, counted.Total))
+	execLedger(t, l.st, fmt.Sprintf(`INSERT INTO usage_events(id,usage_at,observed_at,machine_id,origin_path,session_id,turn_id,provenance,confidence,
+		input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,total_tokens) VALUES('%s',1795000000,0,'m','%s','%s','%s','session_jsonl','exact',%d,%d,%d,%d,%d)`,
+		id, path, session, turn, counted.Input, counted.CachedInput, counted.Output, counted.ReasoningOutput, counted.Total))
 	execLedger(t, l.st, `DELETE FROM history_backfills`)
 	execLedger(t, l.st, `DELETE FROM session_points`)
 	execLedger(t, l.st, `DELETE FROM session_point_backfills`)
@@ -206,10 +207,10 @@ func TestFilesThatGoOnFromARestartedCounter(t *testing.T) {
 				name = historyChild
 			}
 			next := []string{historyMeta("2026-11-20T02:00:00Z", c.session, c.forked, historyParent), taskStarted("2026-11-20T02:00:01Z", historyTurn), historyCount("02:01", c.total, c.last)}
-			l.write(t, 0, "02", name, next...)
+			path := l.write(t, 0, "02", name, next...)
 			l.check(t, "read", false, c.want)
 			if c.repeats {
-				l.book(t, c.session, historyTurn, c.total, c.last)
+				l.book(t, path, c.session, historyTurn, c.total, c.last)
 				l.check(t, "after an upgrade", false, c.want)
 			}
 			next = append(next, taskStarted("2026-11-20T03:00:01Z", "turn-4"), historyCount("03:01", c.total+50, 50))
@@ -287,9 +288,9 @@ func TestFilesAreReadAfterTheOnesTheyGoOnFrom(t *testing.T) {
 func TestUpgradeTakesBackARepeatedRequest(t *testing.T) {
 	l := newHistoryLedger(t, 1)
 	l.write(t, 0, "01", historyParent, historyMeta("2026-11-20T01:00:00Z", historyParent, "", ""), historyCount("01:01", 1000, 1000), historyCount("01:02", 1150, 150))
-	l.write(t, 0, "02", historyChild, historyMeta("2026-11-20T02:00:00Z", historyChild, historyParent, historyParent), historyCount("02:01", 1150, 150))
+	path := l.write(t, 0, "02", historyChild, historyMeta("2026-11-20T02:00:00Z", historyChild, historyParent, historyParent), historyCount("02:01", 1150, 150))
 	l.check(t, "read", false, 1150)
-	l.book(t, historyChild, "", 1150, 150)
+	l.book(t, path, historyChild, "", 1150, 150)
 	l.check(t, "after an upgrade", false, 1150)
 }
 

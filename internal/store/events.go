@@ -55,18 +55,20 @@ func (s *Store) EventExists(ctx context.Context, id string) (bool, error) {
 	return sqlitedb.Exists(ctx, s.reader(), `SELECT 1 FROM usage_events WHERE id=?`, id)
 }
 
-// CutCopiedEvent leaves of a session's legacy event that holds exactly a
-// counter only its own part, or removes it when it has none. The rest was only
-// copied: from another thread, into the session's opening, or from the last
-// turn, into the next.
-func (s *Store) CutCopiedEvent(ctx context.Context, id, session string, counter, own model.TokenUsage) error {
-	const which = ` WHERE id=? AND id LIKE 'jsonl:%' AND session_id=? AND `
-	event := row(id, session, tokenValues(counter.Compatible()))
-	query, args := `DELETE FROM usage_events`, event
-	if !own.IsZero() {
-		query, args = `UPDATE usage_events SET `+strings.Join(tokenColumns, "=?,")+`=?`, row(tokenValues(own), event)
+// EventCounted returns the file an event was counted from and its usage.
+func (s *Store) EventCounted(ctx context.Context, id string) (path string, usage model.TokenUsage, found bool, err error) {
+	found, err = sqlitedb.Row(ctx, s.reader(), append([]any{&path}, tokenDest(&usage)...),
+		`SELECT origin_path,`+strings.Join(tokenColumns, ",")+` FROM usage_events WHERE id=?`, id)
+	return path, usage, found, err
+}
+
+// SetEventUsage corrects the usage of an event, or removes it when it has none.
+func (s *Store) SetEventUsage(ctx context.Context, id string, usage model.TokenUsage) error {
+	query, args := `DELETE FROM usage_events`, row(id)
+	if !usage.IsZero() {
+		query, args = `UPDATE usage_events SET `+strings.Join(tokenColumns, "=?,")+`=?`, row(tokenValues(usage.Compatible()), id)
 	}
-	_, err := s.writer().ExecContext(ctx, query+which+strings.Join(tokenColumns, "=? AND ")+`=?`, args...)
+	_, err := s.writer().ExecContext(ctx, query+` WHERE id=?`, args...)
 	return err
 }
 

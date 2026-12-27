@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -163,7 +164,8 @@ func scanAntigravity(ctx context.Context, db *ledgerDB, geminiHome string) (scan
 		scan.Observations += len(records)
 		read = append(read, records...)
 	}
-	return saveScan(ctx, db, &scan, known, fingerprints, func(tx *sql.Tx) error {
+	idle := scan.FilesProcessed == 0 && maps.Equal(fingerprints, known)
+	return saveScan(ctx, db, &scan, fingerprints, idle, func(tx *sql.Tx) error {
 		rows, err := records(ctx, tx)
 		if err != nil {
 			return err

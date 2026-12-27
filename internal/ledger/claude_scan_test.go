@@ -239,6 +239,40 @@ func TestClaudeIssuesStandUntilTheirTranscriptIsReadAgain(t *testing.T) {
 	}
 }
 
+// What a transcript held whose last line was still being written ends with it,
+// though no fingerprint was kept of it.
+func TestClaudeIssuesOfAnUnfinishedTranscriptEnd(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	path := filepath.Join(home, "projects", "demo", "session-a.jsonl")
+	request := func(usage string) string { return claudeUsageLine("a", "2026-10-01T00:00:00Z", usage) }
+	writeLines(t, path, request(`{"input_tokens":100,"output_tokens":10}`), request(`{"input_tokens":50,"output_tokens":90}`))
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(`{"type":"assistant","message":{"usage":{"input_tok`); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p := openClaudeHome(t, home)
+	for range 2 {
+		scanOK(t, p)
+		if got := p.Problems(ctx); !slices.Equal(got, []string{claudeCopiesConflict}) {
+			t.Fatalf("while it is there: %v", got)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	scanOK(t, p)
+	if got := p.Problems(ctx); len(got) != 0 {
+		t.Errorf("once it is gone: %v", got)
+	}
+}
+
 // A conversation continued in another transcript repeats the requests before
 // it. They stay the first conversation's however often the other one grows,
 // also when its copy tells more about them.

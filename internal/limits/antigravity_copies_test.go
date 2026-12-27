@@ -253,6 +253,10 @@ func TestAntigravityServersAfterAnEarlyReset(t *testing.T) {
 			{says{"c": 7}, 7}}, "95 7"},
 		"reset seen once the other is gone, by one behind": {[]step{{says{"a": 25, "b": 95, "c": 2}, 95}, {says{"a": 15, "b": gone}, 15}, {says{"a": 16, "c": 95}, 16},
 			{says{"c": 16}, 16}}, "95 16"},
+		"reset seen once the other is gone, another used more": {[]step{{says{"a": failing, "b": 95, "c": 2}, 95}, {says{"a": 5, "b": gone, "c": 20}, 5}, {says{"a": 7, "c": 95}, 7},
+			{says{"c": 7}, 7}}, "95 7"},
+		"reset seen by one behind, another read more": {[]step{{says{"a": 25, "b": 95, "c": 20}, 95}, {says{"a": 15, "b": gone}, 15}, {says{"a": 16, "c": 95}, 16},
+			{says{"c": 16}, 16}}, "95 16"},
 		"reset while the one that read the most fails": {[]step{{says{"a": 50, "b": 95}, 95}, {says{"a": 2, "b": failing}, 2}, {says{"a": 3, "b": 95}, 3}, {says{"b": 4}, 4}}, "95 4"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -396,6 +400,69 @@ func TestAntigravityWindowOfServersWhoseResetsDrift(t *testing.T) {
 			t.Errorf("%s: windows %s, want %s", name, got, test.windows)
 		}
 		r.stopAll(t)
+	}
+}
+
+// The window of an unused limit slides on once, however many servers tell of it
+// and whenever they do.
+func TestAntigravityWindowSlidesOnce(t *testing.T) {
+	const gone, failing = -1, -2
+	type reads map[string]struct {
+		used  float64
+		drift int // in seconds, how much later than first told its reset is
+	}
+	slides := func(server string, from, to, by int) (steps []reads) {
+		for drift := from; drift <= to; drift += by {
+			steps = append(steps, reads{server: {0, drift}})
+		}
+		return steps
+	}
+	for name, test := range map[string]struct {
+		steps []reads
+		want  int // how much later the window resets in the end
+	}{
+		"one is silent meanwhile":      {slices.Concat([]reads{{"a": {95, 0}}, {"a": {0, 0}, "b": {0, 0}}, {"b": {failing, 0}}}, slides("a", 120, 480, 120), []reads{{"b": {0, 480}}}), 480},
+		"one after another":            {[]reads{{"a": {95, 0}, "b": {95, 0}}, {"a": {0, 0}, "b": {0, 0}}, {"a": {0, 120}}, {"b": {0, 120}}, {"a": {0, 240}}, {"b": {0, 240}}}, 240},
+		"together":                     {[]reads{{"a": {95, 0}, "b": {95, 0}}, {"a": {0, 0}, "b": {0, 0}}, {"a": {0, 120}, "b": {0, 120}}, {"a": {0, 240}, "b": {0, 240}}}, 240},
+		"one behind catches up":        {[]reads{{"c": {95, 180}}, {"a": {95, 0}, "b": {95, 90}}, {"a": {0, 180}}}, 180},
+		"slid when the other was gone": {[]reads{{"a": {failing, 0}, "b": {95, 0}}, {"a": {0, 90}, "b": {gone, 0}}}, 90},
+		"the one that slid is gone": {slices.Concat([]reads{{"a": {50, 0}, "b": {50, 0}}, {"a": {0, 0}, "b": {0, 0}}}, slides("b", 120, 360, 120),
+			[]reads{{"b": {gone, 0}}, {"a": {0, 360}}}), 360},
+		"the later one is gone before the reset": {[]reads{{"b": {50, 60}}, {"a": {50, 0}}, {"a": {55, 0}, "b": {gone, 0}}, {"a": {0, 60}}}, 60},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			for _, order := range orders {
+				r := newAntigravityServers(t)
+				for _, step := range test.steps {
+					for server, read := range step {
+						if read.used == gone {
+							r.stop(t, server)
+							continue
+						}
+						if r.copies[server] == nil {
+							r.start(t, server, &serverSays{})
+						}
+						says := r.copies[server]
+						says.fails = ""
+						if read.used == failing {
+							says.fails = antigravitySummaryPath
+							continue
+						}
+						says.used, says.drift = read.used, time.Duration(read.drift)*time.Second
+					}
+					r.read(t, order)
+				}
+				var window int64
+				if err := r.collector.Store.db.QueryRow(`SELECT max(window_resets_at) FROM antigravity_copies`).Scan(&window); err != nil {
+					t.Fatal(err)
+				}
+				if got := window - weeklyReset.Unix(); got != int64(test.want) {
+					t.Errorf("asked %v: the window moved %+d, want %+d", order, got, test.want)
+				}
+				r.stopAll(t)
+			}
+		})
 	}
 }
 

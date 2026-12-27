@@ -271,6 +271,29 @@ func TestDetachedProgramsHaveAConsoleWithoutAWindow(t *testing.T) {
 	waitUntilEnded(t, target)
 }
 
+// The update helper finds the service folder, whatever this process was told.
+func TestUpdateHelperIsToldTheServiceFolder(t *testing.T) {
+	dir, state, other := t.TempDir(), t.TempDir(), t.TempDir()
+	target := filepath.Join(dir, "update-helper.exe")
+	copyTestProgram(t, target)
+	t.Setenv(windowsLauncherEnvironment, "1")
+	t.Setenv("LIMITS_TRACKER_DATA", "")
+	t.Setenv("TOKEN_USAGE_HOME", other)
+	if err := StartUpdateHelper(target, "job.json", state, false); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	waitFor(t, "the helper did not start for the service folder", func() bool {
+		data, _ := os.ReadFile(filepath.Join(state, "started"))
+		got = string(data)
+		return got != ""
+	})
+	if home := os.Getenv("TOKEN_USAGE_HOME"); got != "_apply-update job.json " || home != other {
+		t.Errorf("started with %q; this process now has %q", got, home)
+	}
+	waitUntilEnded(t, target)
+}
+
 // A folder is private when nothing gives anyone else access to it.
 func TestPrivateLooksAtEveryKindOfEntry(t *testing.T) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()

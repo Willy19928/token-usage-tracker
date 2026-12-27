@@ -71,7 +71,7 @@ func TestDashboardAPIAndExport(t *testing.T) {
 	response.Body.Close()
 	if response.StatusCode != http.StatusOK ||
 		!strings.Contains(string(body), "Token Usage") ||
-		response.Header.Get("Content-Security-Policy") == "" {
+		response.Header.Get("Content-Security-Policy") == "" || response.Header.Get("Cross-Origin-Resource-Policy") != "same-origin" {
 		t.Fatalf("dashboard response invalid: status=%d headers=%v body=%s", response.StatusCode, response.Header, body)
 	}
 	if strings.Contains(string(body), "cdn.") {

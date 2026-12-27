@@ -10,7 +10,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"maps"
 	"path/filepath"
 	"strings"
 	"time"
@@ -111,33 +110,34 @@ type scanInfo struct {
 	Updated      int `json:"updated"`
 	// Issues are what a scan came across that may need a look, other than in
 	// what it read.
-	Issues   []string `json:"issues,omitempty"`
-	LastScan string   `json:"lastScan"`
+	Issues []string `json:"issues,omitempty"`
+	scanMark
 }
 
-// scanned tells when a scan was made and the one before it, and whether it
-// found nothing to save.
+// scanMark tells one scan of a ledger from the others, whatever process made it.
+// Two can be made at the same time by the clock, so they are counted as well.
+type scanMark struct {
+	Number   int64  `json:"number"`
+	LastScan string `json:"lastScan"`
+}
+
+// scanned is a scan and the one before it, and whether it found nothing to save.
 type scanned struct {
-	at, before string
-	idle       bool
+	mark, before scanMark
+	idle         bool
 }
 
 // saveScan saves a scan: what it read, by save, and the fingerprints its
-// sources now have. One that read nothing, of sources that are all as known,
-// leaves those alone.
-func saveScan[F comparable](ctx context.Context, db *ledgerDB, scan *scanInfo, known, fingerprints map[string]F, save func(tx *sql.Tx) error) (s scanned, err error) {
-	s.idle = scan.FilesProcessed == 0 && maps.Equal(fingerprints, known)
+// sources now have. An idle one, which found all as it was, leaves those alone.
+func saveScan[F comparable](ctx context.Context, db *ledgerDB, scan *scanInfo, fingerprints map[string]F, idle bool, save func(tx *sql.Tx) error) (s scanned, err error) {
+	s.idle = idle
 	err = sqlitedb.Tx(ctx, db.db, func(tx *sql.Tx) error {
 		var last scanInfo
 		if _, err := state(ctx, tx, "scan", &last); err != nil {
 			return err
 		}
-		now := time.Now()
-		if scan.LastScan = jsISOTime(now); scan.LastScan == last.LastScan {
-			// Other processes tell by the time that there was a scan.
-			scan.LastScan = jsISOTime(now.Add(time.Millisecond))
-		}
-		s.at, s.before = scan.LastScan, last.LastScan
+		scan.scanMark = scanMark{last.Number + 1, jsISOTime(time.Now())}
+		s.mark, s.before = scan.scanMark, last.scanMark
 		if !s.idle {
 			if err := save(tx); err != nil {
 				return err

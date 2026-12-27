@@ -84,7 +84,7 @@ type Provider struct {
 	// it has everything of.
 	loadMu   sync.Mutex
 	digest   ledgerDigest
-	scanned  string
+	scanned  scanMark
 	loaded   bool
 	mu       sync.RWMutex
 	entries  []Entry
@@ -139,7 +139,7 @@ func (p *Provider) reload(ctx context.Context, last scanned, force bool) error {
 		return err
 	}
 	if !force && p.loaded && digest == p.digest {
-		p.scanned = cmp.Or(last.at, p.scanned)
+		p.scanned = cmp.Or(last.mark, p.scanned)
 		return nil
 	}
 	entries, err := p.load(ctx)
@@ -149,7 +149,7 @@ func (p *Provider) reload(ctx context.Context, last scanned, force bool) error {
 	p.mu.Lock()
 	p.entries = entries
 	p.mu.Unlock()
-	p.digest, p.scanned, p.loaded = digest, cmp.Or(last.at, p.scanned), true
+	p.digest, p.scanned, p.loaded = digest, cmp.Or(last.mark, p.scanned), true
 	p.revision.Add(1)
 	return nil
 }

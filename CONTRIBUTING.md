@@ -51,7 +51,7 @@ go run ./scripts/winicon -ico cmd/token-usage/winres/icon.ico -out cmd/token-usa
 
 ## 發布
 
-1. 更新 `internal/app/app.go` 的版本，在 `ACCEPTANCE.md` 加上該版本的段落（會成為發布說明），並在本機編譯、安裝實測。
+1. 更新 `internal/app/app.go` 的版本，在 `ACCEPTANCE.md` 加上該版本的段落（分成「新增」「修正」「注意」「檢查」，除了「檢查」都會成為發布說明），並在本機編譯、安裝實測。
 2. 提交後推送同版本的標籤，例如 `v1.2.3`。GitHub Actions 會執行測試、編譯各平台檔案並公開發布；任何一步失敗就不會發布。
 
 ## 修改原則

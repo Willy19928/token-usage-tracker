@@ -15,7 +15,7 @@ func ManagedUpdateService() bool {
 
 func StartUpdateHelper(executable, job, stateDir string, managed bool) error {
 	if !managed {
-		return StartDetached(executable, "_apply-update", job)
+		return startUpdateHelper(executable, job, stateDir)
 	}
 	// A detached child remains in the original unit's cgroup. A transient unit
 	// keeps the helper alive when token-usage.service is stopped.

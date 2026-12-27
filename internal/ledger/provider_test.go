@@ -38,7 +38,7 @@ func TestProviderScanReloadsOnlyWhenTheLedgerChanged(t *testing.T) {
 	if _, err := p.ledger.db.ExecContext(ctx, `INSERT INTO records(id,payload) VALUES(?,?)`, record.key(), payload); err != nil {
 		t.Fatal(err)
 	}
-	if err := putState(ctx, p.ledger.db, "scan", scanInfo{LastScan: "2026-12-19T00:00:00.000Z"}); err != nil {
+	if err := putState(ctx, p.ledger.db, "scan", scanInfo{scanMark: scanMark{LastScan: "2026-12-19T00:00:00.000Z"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Scan(ctx); err != nil {
@@ -135,8 +135,9 @@ func TestLedgerOfAReleasedVersionTakesNewRecords(t *testing.T) {
 // A scan that finds every source as the last one left it saves only when it
 // was made, and the view stays. One made by another process in between is seen
 // all the same, as are custom rates set there.
-// Other processes tell by the time of the latest scan that there was one.
-func TestScansAtOnceHaveTimesOfTheirOwn(t *testing.T) {
+// Other processes tell by the latest scan that there was one, however many
+// there were at the same time.
+func TestScansAtOnceAreToldApart(t *testing.T) {
 	directory, home := t.TempDir(), t.TempDir()
 	synctest.Test(t, func(t *testing.T) { // the clock stands still
 		var providers [2]*Provider
@@ -153,7 +154,9 @@ func TestScansAtOnceHaveTimesOfTheirOwn(t *testing.T) {
 		for n := range 4 {
 			scanOK(t, p)
 			writeLines(t, filepath.Join(home, "projects", "p", fmt.Sprintf("s%d.jsonl", n)), claudeLine(fmt.Sprint("m", n), fmt.Sprint("r", n), fmt.Sprintf("2026-10-01T00:00:%02dZ", n), ""))
-			scanOK(t, other)
+			for range n + 1 {
+				scanOK(t, other)
+			}
 			if scanOK(t, p); len(p.Entries()) != n+1 {
 				t.Fatalf("%d entries, want %d", len(p.Entries()), n+1)
 			}

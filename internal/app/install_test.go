@@ -21,9 +21,9 @@ import (
 // An installation that fails, wherever it does, leaves the program that was
 // installed and its data as they were and serving, and says so only when it is.
 func TestFailedInstallBringsThePreviousVersionBack(t *testing.T) {
-	defer func(install func(string, string) (platform.ServiceResult, error), uninstall func(string, string) error, limit time.Duration) {
-		installService, uninstallService, serviceStartLimit = install, uninstall, limit
-	}(installService, uninstallService, serviceStartLimit)
+	defer func(install func(string, string) (platform.ServiceResult, error), uninstall, register func(string, string) error, listed func(string) string, limit time.Duration) {
+		installService, uninstallService, registerUninstallEntry, listedVersion, serviceStartLimit = install, uninstall, register, listed, limit
+	}(installService, uninstallService, registerUninstallEntry, listedVersion, serviceStartLimit)
 	serviceStartLimit = 500 * time.Millisecond
 	const answers, silent, refuses = "answers", "silent", "refuses"
 	for _, tt := range []struct {
@@ -34,11 +34,11 @@ func TestFailedInstallBringsThePreviousVersionBack(t *testing.T) {
 		back     bool
 	}{
 		{"database that cannot be copied", func(path string) error { return os.Mkdir(path, 0o700) },
-			[]string{answers}, []string{"stop earlier", "start earlier"}, true},
+			[]string{answers}, []string{"stop earlier", "list earlier 1.0.0", "start earlier"}, true},
 		{"database that cannot be opened", func(path string) error { return os.WriteFile(path, []byte("no database"), 0o600) },
-			[]string{answers}, []string{"stop earlier", "start earlier"}, true},
+			[]string{answers}, []string{"stop earlier", "list earlier 1.0.0", "start earlier"}, true},
 		{"service that does not start", nil,
-			[]string{refuses, answers}, []string{"stop earlier", "start new", "start earlier"}, true},
+			[]string{refuses, answers}, []string{"stop earlier", "start new", "list earlier 1.0.0", "start earlier"}, true},
 		{"service that does not answer", func(string) error {
 			opened, err := openState()
 			if err == nil {
@@ -46,9 +46,9 @@ func TestFailedInstallBringsThePreviousVersionBack(t *testing.T) {
 			}
 			return err
 		},
-			[]string{silent, answers}, []string{"stop earlier", "start new", "stop new", "start earlier"}, true},
+			[]string{silent, answers}, []string{"stop earlier", "start new", "stop new", "list earlier 1.0.0", "start earlier"}, true},
 		{"neither answers", nil,
-			[]string{silent, silent}, []string{"stop earlier", "start new", "stop new", "start earlier"}, false},
+			[]string{silent, silent}, []string{"stop earlier", "start new", "stop new", "list earlier 1.0.0", "start earlier"}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			state := filepath.Join(t.TempDir(), "state")
@@ -97,6 +97,11 @@ func TestFailedInstallBringsThePreviousVersionBack(t *testing.T) {
 				steps = append(steps, "stop"+which(executable))
 				return nil
 			}
+			listedVersion = func(string) string { return "1.0.0" }
+			registerUninstallEntry = func(executable, version string) error {
+				steps = append(steps, "list"+which(executable)+" "+version)
+				return nil
+			}
 			services := tt.services
 			installService = func(executable, _ string) (platform.ServiceResult, error) {
 				does := services[0]
@@ -140,6 +145,30 @@ func TestFailedInstallBringsThePreviousVersionBack(t *testing.T) {
 				t.Fatalf("left %v", left)
 			}
 		})
+	}
+}
+
+// Installed again from where it is installed, the program is the one that runs.
+// Windows lets nothing take its place, and nothing has to.
+func TestRestoreLeavesTheProgramThatStayed(t *testing.T) {
+	state := t.TempDir()
+	paths := config.Paths{StateDir: state, InstalledEXE: filepath.Join(state, "token-usage")}
+	if err := os.WriteFile(paths.InstalledEXE, []byte("earlier"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	written := time.Date(2026, 1, 2, 3, 4, 0, 0, time.UTC)
+	if err := os.Chtimes(paths.InstalledEXE, written, written); err != nil {
+		t.Fatal(err)
+	}
+	earlier, err := keepProgram(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := earlier.restore(paths); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(paths.InstalledEXE); err != nil || !info.ModTime().Equal(written) {
+		t.Errorf("it was written again, %v", err)
 	}
 }
 

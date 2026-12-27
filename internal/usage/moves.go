@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"maps"
 
 	"tokenusage/internal/fspath"
 	"tokenusage/internal/store"
@@ -60,6 +61,8 @@ func (f *fileScan) adoptMovedCursor(ctx context.Context) error {
 		}
 		// Its session's earlier points can be read again.
 		delete(f.pointsUnreadable, cursor.SessionID)
+		delete(f.repeats, cursor.SessionID)
+		maps.DeleteFunc(f.historyOpen, func(_, session string) bool { return session == cursor.SessionID })
 		cursor.Path = f.path
 		f.cursor, f.exists = cursor, true
 		return nil

@@ -178,22 +178,20 @@ func (f *fileScan) openOnHistory(ctx context.Context, info tokenInfo) error {
 	if err != nil || !in.Owner.historyElsewhere() {
 		return err
 	}
-	base, err := f.historyBefore(ctx, firstNonEmpty(in.ForkedFromID, f.cursor.SessionID), info)
+	base, err := f.historyBefore(ctx, firstNonEmpty(in.ForkedFromID, f.cursor.SessionID), info.Total.usage(), info.Last.usage())
 	f.cursor.Cumulative, f.cursor.InheritedBaseline = base, !base.IsZero()
 	return err
 }
 
 // historyBefore is the state of the counter that the first token count of a
-// file adds to that goes on from one of session's. Another session's files are to
-// be read before.
-func (f *fileScan) historyBefore(ctx context.Context, session string, info tokenInfo) (model.TokenUsage, error) {
-	total, last := info.Total.usage(), info.Last.usage()
+// file adds to that goes on from one of session's. Those are to be read before.
+func (f *fileScan) historyBefore(ctx context.Context, session string, total, last model.TokenUsage) (model.TokenUsage, error) {
 	base, request := requestOf(total, last)
 	if !request {
 		// Nothing tells that any of it is new.
 		return total, nil
 	}
-	if session != f.cursor.SessionID && f.putsOff {
+	if f.putsOff {
 		return base, &putOffError{f.cursor.SessionID, session}
 	}
 	if err := f.ensureSessionPoints(ctx, session); err != nil {

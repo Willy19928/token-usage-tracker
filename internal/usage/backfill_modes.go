@@ -350,8 +350,14 @@ func (b *modeBackfill) save(ctx context.Context) error {
 	}
 	b.lastTurnMode = turnTier{}
 	for id, usage := range b.copies {
-		if err := b.store.CutCopiedEvent(ctx, id, cursor.SessionID, usage, model.TokenUsage{}); err != nil {
+		event, found, err := b.countedAs(ctx, id)
+		if err != nil {
 			return err
+		}
+		if found && b.isOwn(event) && event.is(usage) {
+			if err := b.store.SetEventUsage(ctx, id, model.TokenUsage{}); err != nil {
+				return err
+			}
 		}
 	}
 	cursor.ServiceTier, cursor.SettingsModel, cursor.ContextTurn = state.ServiceTier, state.SettingsModel, state.ContextTurn
@@ -388,8 +394,13 @@ func (f *fileScan) moveReplayBoundary(ctx context.Context, in *rolloutInspection
 	if err := eachFilePoint(ctx, f.path, start, before, forget); err != nil {
 		return err
 	}
-	// The skipped part is read as if first in the file. The session's own
-	// progress is already past it and stays.
+	return f.readAsFirst(ctx, in, start, before)
+}
+
+// readAsFirst counts the records between two offsets as if they were the first of
+// the file's own. The session's progress is already past them and stays.
+func (f *fileScan) readAsFirst(ctx context.Context, in *rolloutInspection, start, end int64) error {
+	session := f.cursor.SessionID
 	progress, segment, _, err := f.store.GetSessionProgress(ctx, session)
 	if err != nil {
 		return err
@@ -403,7 +414,7 @@ func (f *fileScan) moveReplayBoundary(ctx context.Context, in *rolloutInspection
 	f.cursor.TurnID, f.cursor.ContextTurn, f.cursor.LastEventID, f.cursor.Segment = "", "", "", 0
 	f.cursor.Rewrite = store.RolloutRewrite{MetaAt: in.MetaAt}
 	f.cursor.ServiceTier, f.cursor.SettingsModel = in.settingsBefore(start)
-	if _, err := f.readRecords(ctx, start, before); err != nil {
+	if _, err := f.readRecords(ctx, start, end); err != nil {
 		return err
 	}
 	f.cursor = after

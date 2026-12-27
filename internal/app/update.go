@@ -41,11 +41,6 @@ func newUpdater(paths config.Paths) *updater.Manager {
 			if err := updater.WriteJSON(path, job); err != nil {
 				return err
 			}
-			// The helper and the restarted service inherit this, so both resolve
-			// the same state folder even when this copy was started without it.
-			if err := os.Setenv("TOKEN_USAGE_HOME", paths.StateDir); err != nil {
-				return err
-			}
 			return platform.StartUpdateHelper(helper, path, paths.StateDir, job.Managed)
 		}
 	}
