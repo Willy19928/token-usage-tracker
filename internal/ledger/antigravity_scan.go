@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"tokenusage/internal/fspath"
 	"tokenusage/internal/sqlitedb"
@@ -73,7 +74,19 @@ type agFingerprint struct {
 	Transcript [2]int64 `json:"transcript"`
 	DB         [2]int64 `json:"db"`
 	WAL        [2]int64 `json:"wal"`
+	// Retry is set when the files could not all be read: once that time, in
+	// Unix seconds, has come, they are tried again even if they do not change.
+	Retry int64 `json:"retry,omitempty"`
 }
+
+// antigravityRetry is how long a conversation that could not be read is left
+// alone while its files stay the same. Another program may only be holding
+// them, but a damaged database fails every time.
+const antigravityRetry = 10 * time.Minute
+
+// antigravityUnreadable is the issue of a conversation that could not be read
+// in full. What is saved of it stays.
+const antigravityUnreadable = "有 Antigravity 對話無法完整讀取"
 
 // antigravityParserVersion must change whenever the same files would give
 // different records, so every conversation is read again once.
@@ -108,18 +121,19 @@ func (s agSource) fingerprint() (agFingerprint, bool) {
 // hold. Those are a conversation run by another agent, which has no
 // transcript, and the start of a long conversation, which Antigravity trims
 // from the transcript. invalid counts the transcript lines that are not
-// JSON. readFully is false when a file could not be read in full, so a later
-// read may give better records.
-func parseAntigravityConversation(ctx context.Context, source agSource) (records []AntigravityRecord, invalid int, readFully bool) {
+// JSON. A later read may give better records when readable is false, as a file
+// could not be read, or unfinished is set, as the transcript's last line may
+// still be being written.
+func parseAntigravityConversation(ctx context.Context, source agSource) (records []AntigravityRecord, invalid int, readable, unfinished bool) {
 	session := hashText(source.ID)
-	conv, readFully := readConversationDB(ctx, source.DB)
+	conv, readable := readConversationDB(ctx, source.DB)
 	fromDB := agDatabaseRecords(conv, session)
 	if source.Transcript == "" {
-		return fromDB, 0, readFully
+		return fromDB, 0, readable, false
 	}
 	data, err := os.ReadFile(source.Transcript)
 	if err != nil {
-		return nil, 0, false
+		return nil, 0, false, false
 	}
 	events, invalid, unfinished := readAntigravityEvents(data)
 	records = parseAntigravityTranscript(session, conv, events)
@@ -132,7 +146,7 @@ func parseAntigravityConversation(ctx context.Context, source agSource) (records
 			records = append(records, record)
 		}
 	}
-	return records, invalid, readFully && !unfinished
+	return records, invalid, readable, unfinished
 }
 
 // scanAntigravity imports the conversations that changed since they were last
@@ -145,18 +159,29 @@ func scanAntigravity(ctx context.Context, db *ledgerDB, geminiHome string) (scan
 	sources := listAntigravitySources(geminiHome)
 	scan := scanInfo{SourceFiles: len(sources)}
 	fingerprints := map[string]agFingerprint{}
+	now := time.Now()
 	var read []AntigravityRecord
 	for _, source := range sources {
 		// Files are checked before they are read, so a change made while
 		// reading is seen by the next scan.
 		fingerprint, checked := source.fingerprint()
-		if checked && known[source.Path] == fingerprint {
-			fingerprints[source.Path] = fingerprint
+		last := known[source.Path]
+		fingerprint.Retry = last.Retry
+		if checked && last == fingerprint && (last.Retry == 0 || now.Unix() < last.Retry) {
+			fingerprints[source.Path] = last
 			scan.UnchangedSources++
+			if last.Retry != 0 {
+				scan.issue(antigravityUnreadable)
+			}
 			continue
 		}
-		records, invalid, readFully := parseAntigravityConversation(ctx, source)
-		if checked && readFully {
+		records, invalid, readable, unfinished := parseAntigravityConversation(ctx, source)
+		fingerprint.Retry = 0
+		if !readable {
+			fingerprint.Retry = now.Add(antigravityRetry).Unix()
+			scan.issue(antigravityUnreadable)
+		}
+		if checked && !unfinished {
 			fingerprints[source.Path] = fingerprint
 		}
 		scan.FilesProcessed++

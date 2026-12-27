@@ -14,6 +14,15 @@ const (
 	Currency      = "USD"
 )
 
+// A request with more input than LongContextOver, cached input included, is
+// charged at the long-context prices as a whole. None can have more than
+// MaxRequestInput: an event above it adds up several requests, of which it is
+// not known how many were long, and stays at the standard prices.
+const (
+	LongContextOver = 272_000
+	MaxRequestInput = 922_000
+)
+
 // autoReview is the model Codex reports its own reviews under. It is free
 // unless the user prices it, matches by its exact name only, and no other name
 // maps to it.
@@ -30,6 +39,8 @@ type CatalogEntry struct {
 	Source                       string `json:"source"`
 	// Alias is another public name of the model.
 	Alias string `json:"-"`
+	// LongContext says that the model has prices of its own for long requests.
+	LongContext bool `json:"-"`
 	// Fast and Ultrafast are what these modes count for against the usage a
 	// plan includes, where OpenAI has published it.
 	Fast      multiple `json:"-"`
@@ -44,73 +55,73 @@ var builtInCatalog = []CatalogEntry{
 		CacheWriteInputUSDPerMillion: "0.00", OutputUSDPerMillion: "0.00",
 	},
 	{
-		Model: "gpt-6.3-astra", Fast: multiple{2, 1}, DisplayName: "GPT-6.3 Astra",
+		Model: "gpt-6.3-astra", LongContext: true, Fast: multiple{2, 1}, DisplayName: "GPT-6.3 Astra",
 		InputUSDPerMillion: "8.00", CachedInputUSDPerMillion: "0.40",
 		CacheWriteInputUSDPerMillion: "10.00", OutputUSDPerMillion: "40.00",
 		Source: "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
 	},
 	{
-		Model: "gpt-6.2-astra", Fast: multiple{2, 1}, Ultrafast: multiple{6, 1}, DisplayName: "GPT-6.2 Astra",
+		Model: "gpt-6.2-astra", LongContext: true, Fast: multiple{2, 1}, Ultrafast: multiple{6, 1}, DisplayName: "GPT-6.2 Astra",
 		InputUSDPerMillion: "8.00", CachedInputUSDPerMillion: "0.40",
 		CacheWriteInputUSDPerMillion: "10.00", OutputUSDPerMillion: "40.00",
 		Source: "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
 	},
 	{
-		Model: "gpt-6.2-sol", Fast: multiple{2, 1}, Ultrafast: multiple{6, 1}, DisplayName: "GPT-6.2 Sol",
+		Model: "gpt-6.2-sol", LongContext: true, Fast: multiple{2, 1}, Ultrafast: multiple{6, 1}, DisplayName: "GPT-6.2 Sol",
 		InputUSDPerMillion: "2.00", CachedInputUSDPerMillion: "0.10",
 		CacheWriteInputUSDPerMillion: "2.50", OutputUSDPerMillion: "10.00",
 		Source: "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
 	},
 	{
-		Model: "gpt-6.1-sol", Fast: multiple{5, 2}, Ultrafast: multiple{8, 1}, DisplayName: "GPT-6.1 Sol",
+		Model: "gpt-6.1-sol", LongContext: true, Fast: multiple{5, 2}, Ultrafast: multiple{8, 1}, DisplayName: "GPT-6.1 Sol",
 		InputUSDPerMillion: "2.00", CachedInputUSDPerMillion: "0.10",
 		CacheWriteInputUSDPerMillion: "2.50", OutputUSDPerMillion: "10.00",
 		Source: "https://developers.openai.com/api/docs/models/gpt-6.1-sol",
 	},
 	{
-		Model: "gpt-6.1-terra", Fast: multiple{5, 2}, DisplayName: "GPT-6.1 Terra",
+		Model: "gpt-6.1-terra", LongContext: true, Fast: multiple{5, 2}, DisplayName: "GPT-6.1 Terra",
 		InputUSDPerMillion: "1.00", CachedInputUSDPerMillion: "0.05",
 		CacheWriteInputUSDPerMillion: "1.25", OutputUSDPerMillion: "5.00",
 		Source: "https://developers.openai.com/api/docs/models/gpt-6.1-terra",
 	},
 	{
-		Model: "gpt-6-astra", Fast: multiple{5, 2}, Ultrafast: multiple{8, 1}, DisplayName: "GPT-6 Astra",
+		Model: "gpt-6-astra", LongContext: true, Fast: multiple{5, 2}, Ultrafast: multiple{8, 1}, DisplayName: "GPT-6 Astra",
 		InputUSDPerMillion: "10.00", CachedInputUSDPerMillion: "1.00",
 		CacheWriteInputUSDPerMillion: "12.50", OutputUSDPerMillion: "50.00",
 		Source: "https://developers.openai.com/api/docs/models/gpt-6-astra",
 	},
 	{
-		Model: "gpt-6-sol", Fast: multiple{5, 2}, DisplayName: "GPT-6 Sol",
+		Model: "gpt-6-sol", LongContext: true, Fast: multiple{5, 2}, DisplayName: "GPT-6 Sol",
 		InputUSDPerMillion: "2.00", CachedInputUSDPerMillion: "0.20",
 		CacheWriteInputUSDPerMillion: "2.50", OutputUSDPerMillion: "10.00",
 		Source: "https://developers.openai.com/api/docs/models/gpt-6-sol",
 	},
 	{
-		Model: "gpt-6-luna", Fast: multiple{5, 2}, DisplayName: "GPT-6 Luna",
+		Model: "gpt-6-luna", LongContext: true, Fast: multiple{5, 2}, DisplayName: "GPT-6 Luna",
 		InputUSDPerMillion: "0.10", CachedInputUSDPerMillion: "0.01",
 		CacheWriteInputUSDPerMillion: "0.125", OutputUSDPerMillion: "0.50",
 		Source: "https://developers.openai.com/api/docs/models/gpt-6-luna",
 	},
 	{
-		Model: "gpt-5.6-sol", Fast: multiple{5, 2}, DisplayName: "GPT-5.6 Sol", Alias: "gpt-5.6",
+		Model: "gpt-5.6-sol", LongContext: true, Fast: multiple{5, 2}, DisplayName: "GPT-5.6 Sol", Alias: "gpt-5.6",
 		InputUSDPerMillion: "5.00", CachedInputUSDPerMillion: "0.50",
 		CacheWriteInputUSDPerMillion: "6.25", OutputUSDPerMillion: "30.00",
 		Source: "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
 	},
 	{
-		Model: "gpt-5.6-terra", Fast: multiple{5, 2}, DisplayName: "GPT-5.6 Terra",
+		Model: "gpt-5.6-terra", LongContext: true, Fast: multiple{5, 2}, DisplayName: "GPT-5.6 Terra",
 		InputUSDPerMillion: "2.00", CachedInputUSDPerMillion: "0.20",
 		CacheWriteInputUSDPerMillion: "2.50", OutputUSDPerMillion: "12.00",
 		Source: "https://developers.openai.com/api/docs/models/gpt-5.6-terra",
 	},
 	{
-		Model: "gpt-5.6-luna", Fast: multiple{5, 2}, DisplayName: "GPT-5.6 Luna",
+		Model: "gpt-5.6-luna", LongContext: true, Fast: multiple{5, 2}, DisplayName: "GPT-5.6 Luna",
 		InputUSDPerMillion: "0.20", CachedInputUSDPerMillion: "0.02",
 		CacheWriteInputUSDPerMillion: "0.25", OutputUSDPerMillion: "1.20",
 		Source: "https://developers.openai.com/api/docs/models/gpt-5.6-luna",
 	},
 	{
-		Model: "gpt-5.5", Fast: multiple{5, 2}, DisplayName: "GPT-5.5",
+		Model: "gpt-5.5", LongContext: true, Fast: multiple{5, 2}, DisplayName: "GPT-5.5",
 		InputUSDPerMillion: "5.00", CachedInputUSDPerMillion: "0.50", OutputUSDPerMillion: "30.00",
 		Source: "https://developers.openai.com/api/docs/models/gpt-5.5",
 	},
@@ -125,7 +136,7 @@ var builtInCatalog = []CatalogEntry{
 		Source: "https://developers.openai.com/api/docs/models/gpt-5.4-nano",
 	},
 	{
-		Model: "gpt-5.4", Fast: multiple{2, 1}, DisplayName: "GPT-5.4",
+		Model: "gpt-5.4", LongContext: true, Fast: multiple{2, 1}, DisplayName: "GPT-5.4",
 		InputUSDPerMillion: "2.50", CachedInputUSDPerMillion: "0.25", OutputUSDPerMillion: "15.00",
 		Source: "https://developers.openai.com/api/docs/models/gpt-5.4",
 	},

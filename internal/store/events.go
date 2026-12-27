@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -55,32 +56,53 @@ func (s *Store) EventExists(ctx context.Context, id string) (bool, error) {
 	return sqlitedb.Exists(ctx, s.reader(), `SELECT 1 FROM usage_events WHERE id=?`, id)
 }
 
-// EventCounted returns the file an event was counted from and its usage.
-func (s *Store) EventCounted(ctx context.Context, id string) (path string, usage model.TokenUsage, found bool, err error) {
-	found, err = sqlitedb.Row(ctx, s.reader(), append([]any{&path}, tokenDest(&usage)...),
-		`SELECT origin_path,`+strings.Join(tokenColumns, ",")+` FROM usage_events WHERE id=?`, id)
-	return path, usage, found, err
+// EventPaths lists the files that a session's events were counted from.
+func (s *Store) EventPaths(ctx context.Context, session string) ([]string, error) {
+	return sqlitedb.Column[string](ctx, s.reader(), `SELECT DISTINCT origin_path FROM usage_events
+		WHERE provenance='session_jsonl' AND session_id=?`, session)
 }
 
-// SetEventUsage corrects the usage of an event, or removes it when it has none.
-func (s *Store) SetEventUsage(ctx context.Context, id string, usage model.TokenUsage) error {
-	query, args := `DELETE FROM usage_events`, row(id)
-	if !usage.IsZero() {
-		query, args = `UPDATE usage_events SET `+strings.Join(tokenColumns, "=?,")+`=?`, row(tokenValues(usage.Compatible()), id)
-	}
-	_, err := s.writer().ExecContext(ctx, query+` WHERE id=?`, args...)
+// DeleteEvent removes an event counted from path when it holds exactly usage.
+func (s *Store) DeleteEvent(ctx context.Context, id, path string, usage model.TokenUsage) error {
+	_, err := s.writer().ExecContext(ctx, `DELETE FROM usage_events WHERE id=? AND origin_path=? AND `+strings.Join(tokenColumns, "=? AND ")+`=?`,
+		row(id, path, tokenValues(usage.Compatible()))...)
 	return err
 }
 
-// DeleteTurnEvents removes the events a session counted from path in turns.
-func (s *Store) DeleteTurnEvents(ctx context.Context, path, session string, turns map[string]bool) error {
-	for turn := range turns {
-		if _, err := s.writer().ExecContext(ctx, `DELETE FROM usage_events WHERE session_id=? AND turn_id=? AND origin_path=?`,
-			session, turn, path); err != nil {
-			return err
+// AdoptEvents gives the events that a session counted from a rollout, when that
+// was at a path now unknown, the path of the file with the same name.
+func (s *Store) AdoptEvents(ctx context.Context, session, path string) error {
+	name := string(filepath.Separator) + filepath.Base(path)
+	_, err := s.writer().ExecContext(ctx, `UPDATE usage_events SET origin_path=?1 WHERE provenance='session_jsonl' AND session_id=?2 AND origin_path<>?1
+		AND origin_path LIKE ?3 ESCAPE '~' AND NOT EXISTS (SELECT 1 FROM file_cursors c WHERE c.path=origin_path)`,
+		path, session, "%"+likeEscaper.Replace(name))
+	return err
+}
+
+// ForgetSession takes back all that was counted of a session, and how far its
+// files at paths were read, so that they are read as new ones.
+func (s *Store) ForgetSession(ctx context.Context, session string, paths []string) error {
+	return s.write(ctx, func(tx sqlitedb.Querier) error {
+		for _, table := range []string{"usage_events WHERE provenance='session_jsonl' AND", "turn_service_modes WHERE mode_source LIKE 'jsonl%' AND",
+			"response_records WHERE", "session_points WHERE", "session_cursors WHERE", "turn_plans WHERE"} {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` session_id=?`, session); err != nil {
+				return err
+			}
 		}
-	}
-	return nil
+		tables := []string{"file_cursors", "warnings"}
+		for _, backfill := range backfills {
+			tables = append(tables, backfill.table)
+		}
+		for _, path := range paths {
+			for _, table := range tables {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE path=?`, path); err != nil {
+					return err
+				}
+			}
+		}
+		// Its points are recorded as its files are read.
+		return s.MarkSessionPointsBackfilled(ctx, session)
+	})
 }
 
 // EventFix gives an event read under OldTurn, with the ID From, the turn it

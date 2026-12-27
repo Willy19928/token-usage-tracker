@@ -108,7 +108,7 @@ func TestThreadSettingsServiceTierSetsTurnMode(t *testing.T) {
 			builder := pricing.NewBuilder(nil, time.Local)
 			all := listEvents(t, st)
 			for _, event := range all {
-				if err := builder.Add(event); err != nil {
+				if err := builder.Add(event, false); err != nil {
 					t.Fatal(err)
 				}
 			}

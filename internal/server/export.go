@@ -74,6 +74,7 @@ func (s *Server) export(w http.ResponseWriter, r *http.Request) (any, error) {
 		return nil, badRequest("format 只能是 json 或 csv")
 	}
 	allowLongResponse(w)
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", mediaType+"; charset=utf-8")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="token-usage-%s.%s"`, time.Now().Format("20060102-150405"), format))
 	if err := write(w, func(each func(model.UsageEvent) error) error { return s.walkEvents(r.Context(), filter, sel, each) }); err != nil {

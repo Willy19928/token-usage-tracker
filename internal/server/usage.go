@@ -86,8 +86,13 @@ func (s *Server) breakdown(_ http.ResponseWriter, r *http.Request) (any, error) 
 	slices.SortStableFunc(items, func(a, b model.BreakdownItem) int {
 		return cmp.Or(cmp.Compare(b.Usage.Total, a.Usage.Total), cmp.Compare(a.Key, b.Key))
 	})
-	items = items[:min(len(items), number(r.URL.Query(), "limit", 25, 500))]
-	return map[string]any{"dimension": dimension, "items": items}, nil
+	// The count and the total are of all, however many are asked for.
+	total := int64(0)
+	for _, item := range items {
+		total += item.Usage.Total
+	}
+	shown := items[:min(len(items), number(r.URL.Query(), "limit", 25, 500))]
+	return map[string]any{"dimension": dimension, "items": shown, "count": len(items), "total_tokens": total}, nil
 }
 
 // filterValues lists what the filters can be set to.

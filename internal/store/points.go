@@ -37,13 +37,6 @@ func (s *Store) RecordSessionPoint(ctx context.Context, sessionID string, state,
 	return err
 }
 
-// ForgetSessionPoint takes back what RecordSessionPoint recorded.
-func (s *Store) ForgetSessionPoint(ctx context.Context, sessionID string, state, last model.TokenUsage) error {
-	_, err := s.writer().ExecContext(ctx, `DELETE FROM session_points WHERE session_id=? AND point=? AND last=?`,
-		sessionID, pointKey(state), pointKey(last))
-	return err
-}
-
 // SessionSnapshotKnown reports whether the request last ending at state was
 // counted already.
 func (s *Store) SessionSnapshotKnown(ctx context.Context, sessionID string, state, last model.TokenUsage) (bool, error) {

@@ -224,7 +224,7 @@ All three ledgers are append-only: once usage is recorded it stays, even after t
 
 Amounts are equivalents at each vendor's public **Standard API prices**. They are **not** your subscription charges or bill:
 
-- Codex uses the built-in OpenAI price table; usage explicitly marked Fast or Ultrafast is weighted by the Codex quota multiplier.
+- Codex uses the built-in OpenAI price table; usage explicitly marked Fast or Ultrafast is weighted by the Codex quota multiplier, and requests with more than 272,000 input tokens use the long-context prices.
 - Claude Code uses Anthropic's official dated rates with separate 5-minute and 1-hour cache-write prices; fast mode and the US inference region use the official multipliers.
 - Antigravity uses dated rates per model; long-context Gemini 3.1 Pro requests use the higher tier.
 

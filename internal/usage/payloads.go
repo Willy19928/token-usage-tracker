@@ -40,6 +40,7 @@ func (e envelope) request() *responseUsageRecord {
 type sessionMetaPayload struct {
 	ID            string          `json:"id"`
 	SessionID     string          `json:"session_id"`
+	Timestamp     string          `json:"timestamp"`
 	Cwd           string          `json:"cwd"`
 	Originator    string          `json:"originator"`
 	CLIValue      string          `json:"cli_version"`

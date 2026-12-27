@@ -3,6 +3,7 @@ package web
 import (
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -87,6 +88,24 @@ func TestPageLimitSegments(t *testing.T) {
 		[[2, at(3), at(8, 1)], [1, at(9), at(14)]]);
 	check("a reading after the next window began", segments([{ t: at(3), resets_at: at(8) }, { t: at(7), resets_at: at(12) }, { t: at(8), resets_at: at(8) }]),
 		[[1, at(3), at(7)], [1, at(7), at(12)]]);
+	`)
+}
+
+// An account looks the same in every chart, whatever else is shown.
+func TestPageLimitAccountsKeepTheirLook(t *testing.T) {
+	runPage(t, pageSource(t, "limitAccountIndex")+`
+	const isUnknownAccount = (id) => !id;
+	const all = [["codex", ""], ["codex", "a"], ["codex", "b"], ["claude", "c"], ["codex", "b"]].map(([provider, account]) => ({ provider, account }));
+	check("places", all.map((item) => limitAccountIndex(item, all)), [2, 0, 1, 0, 1]);
+	`)
+}
+
+// A limit that is not running yet has no reset time to tell.
+func TestPageLimitResetText(t *testing.T) {
+	runPage(t, pageSource(t, "validTime", "limitResetText")+`
+	const t = (key, values) => values ? key + " " + values.time : key, limitTime = (value) => value;
+	check("reset", ["2026-11-20T00:00:00Z", "0001-01-01T00:00:00Z", undefined].map(limitResetText),
+		["limits.resetsAt 2026-11-20T00:00:00Z", "limits.notStarted", "limits.notStarted"]);
 	`)
 }
 
@@ -325,7 +344,7 @@ func TestPageLimitsRangeErrorGoesWithTheRange(t *testing.T) {
 
 // A limit that has not been used has no reset to count down to.
 func TestPageUnusedLimitHasNoReset(t *testing.T) {
-	runPage(t, pageSource(t, "limitPercentValue", "limitWindowState")+`
+	runPage(t, pageSource(t, "limitPercentValue", "limitResetText", "limitWindowState")+`
 	const validTime = (value) => Boolean(value), t = (key) => key, limitTime = t, limitDuration = t, now = new Date().toISOString();
 	const shown = (window) => { const s = limitWindowState({ last_seen: now, ...window }); return [s.last, s.resetText, s.countdown, s.stale]; };
 	check("unused", shown({ last_percent: 0, max_percent: 0 }), [0, "limits.notStarted", "", false]);
@@ -366,6 +385,94 @@ func TestPageTranslatesServerMessages(t *testing.T) {
 	check("a range", translateServer("until: 結束時間必須晚於開始時間"), "until: End time must be after start time");
 	check("too many places", translateServer("m 的單價必須是 0 到 1,000,000 之間、最多四位小數的數字"), "Rates for m must be numbers from 0 to 1,000,000 with at most four decimal places");
 	check("a time", translateServer('since: 計量時區 Europe/Berlin 中不存在該時間 "2026-03-29T02:30"'), 'since: Time "2026-03-29T02:30" does not exist in accounting timezone Europe/Berlin');
+	`)
+}
+
+// A check that failed does not say that the version is the latest.
+func TestPageUpdateCheckThatFailed(t *testing.T) {
+	data, err := assets.ReadFile("static/updates.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runPage(t, `
+	const nodes = {}, $ = (id) => nodes[id] ||= { on: {}, addEventListener(type, handler) { this.on[type] = handler; }, classList: { toggle() {} } };
+	const document = { hidden: true, addEventListener() {} }, handlers = {}, window = { addEventListener: (type, handler) => { handlers[type] = handler; } };
+	const t = (key) => key, toast = t, openDialog = t, serverText = t, readStorage = () => "", writeStorage = t;
+	let answer = { current_version: "1.0.0", latest_version: "1.0.0" };
+	const api = async () => answer, wait = setTimeout;
+	globalThis.setTimeout = () => 0;
+	`+string(data)+`
+	wait(async () => {
+		const says = async (next) => { answer = { current_version: "1.0.0", ...next }; $("#updateButton").on.click(); await new Promise((done) => wait(done, 5)); return nodes["#updateStatus"].textContent; };
+		check("latest", await says({ latest_version: "1.0.0" }), "update.latestAlready");
+		check("failed", await says({ latest_version: "1.0.0", error: "offline" }), "update.checkFailed");
+		check("failed the first time", await says({ error: "offline" }), "update.checkFailed");
+		check("known to be there", await says({ latest_version: "2.0.0", available: true, error: "offline" }), "update.available");
+	}, 5);
+	`)
+}
+
+// Both languages have the same texts with the same values in them, and every
+// text of the page itself is one of them.
+func TestPageTextsAreInBothLanguages(t *testing.T) {
+	names, err := assets.ReadFile("static/i18n.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := assets.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	zh, en, found := strings.Cut(string(names), "\n    en: {")
+	if !found {
+		t.Fatal("the English texts are not where they were")
+	}
+	texts := func(source string) map[string]string {
+		out := map[string]string{}
+		for _, match := range regexp.MustCompile(`(?m)^      "([^"]+)": "(.*)",?\r?$`).FindAllStringSubmatch(source, -1) {
+			if _, twice := out[match[1]]; twice {
+				t.Errorf("%s is there twice", match[1])
+			}
+			out[match[1]] = match[2]
+		}
+		return out
+	}
+	values := func(text string) []string {
+		var out []string
+		for _, match := range regexp.MustCompile(`\{(\w+)[|}]`).FindAllStringSubmatch(text, -1) {
+			out = append(out, match[1])
+		}
+		slices.Sort(out)
+		return slices.Compact(out)
+	}
+	chinese, english := texts(zh), texts(en)
+	for key, text := range chinese {
+		if other, ok := english[key]; !ok || !slices.Equal(values(text), values(other)) {
+			t.Errorf("%s: %q, in English %q", key, text, other)
+		}
+	}
+	if len(chinese) < 300 || len(chinese) != len(english) {
+		t.Errorf("%d Chinese and %d English texts", len(chinese), len(english))
+	}
+	for _, match := range regexp.MustCompile(`data-i18n(?:-[a-z-]+)?="([^"]+)"`).FindAllStringSubmatch(string(page), -1) {
+		if chinese[match[1]] == "" {
+			t.Errorf("the page names %s, which has no text", match[1])
+		}
+	}
+	for _, tag := range regexp.MustCompile(`<[a-z][^>]*>`).FindAllString(string(page), -1) {
+		for _, attribute := range []string{"aria-label", "title", "placeholder"} {
+			if strings.Contains(tag, " "+attribute+`="`) && !strings.Contains(tag, "data-i18n-"+attribute+`="`) {
+				t.Errorf("%s is not translated: %s", attribute, tag)
+			}
+		}
+	}
+	runPage(t, `
+	globalThis.location = { search: "?lang=en" };
+	`+string(names)+`
+	const { t } = globalThis.TokenUsageI18n;
+	check("one", [t("common.models", { count: "1" }), t("pricing.unpricedRequests", { requests: "1", tokens: "5" })], ["1 model", "1 request · 5 tokens"]);
+	check("more", [t("common.models", { count: "2" }), t("dynamic.warningCount", { count: "1,000" }), t("common.models")],
+		["2 models", "1,000 deduplicated data-quality records need review", " models"]);
 	`)
 }
 
@@ -586,7 +693,7 @@ const pageParts = `
 // when only a refresh fails.
 func TestPageViewsThatFailAreNotLoading(t *testing.T) {
 	runPage(t, pageSource(t, "VIEW_REQUESTS", "VIEW_BUSY", "leaveView", "showMessage", "keepShown", "setLoading", "clearOverviewSummary", "clearOverviewCost", "loadOverview",
-		"loadDaily", "loadDailySelection", "clearDayDetail", "loadBreakdown", "loadSessions", "loadSessionEstimates", "endSessionEstimates", "toldFailures", "loadFailed")+pageParts+`
+		"loadDaily", "loadDailySelection", "clearDayDetail", "loadBreakdown", "loadSessions", "loadSessionEstimates", "endSessionEstimates", "toldFailures", "loadFailed", "LIST_SHOWN", "listNote")+pageParts+`
 	const state = { shown: {}, filters: {}, overviewRange: "7d", detailRange: "7d", detailDimension: "model", sessionView: "list", treeOffset: 0, selectedDate: "2026-12-01", requestSerial };
 	const rangeBounds = () => ({ label: "" }), syncCustomRangeControls = () => {}, loadHourlyUsage = () => {}, i18n = { formatDate: () => "" }, monthBounds = () => ({ since: "2026-12-01" }), hourlyContextTimer = 0;
 	const syncDailyNavigator = () => {}, emptyUsage = () => ({}), usageTotal = () => 1, dateKey = () => "", addDays = () => "", dimensionLabel = (name) => name, TREE_PAGE = 50, invalidateDataCache = () => {};
@@ -785,7 +892,8 @@ const pageClock = `
 // asked for again every hour, and a day nobody picked moves on with today.
 func TestPageLeftOpenFollowsTheClock(t *testing.T) {
 	runPage(t, pageSource(t, "pad2", "dateKey", "dateFromKey", "isDateKey", "monthStart", "measuredMinute", "measuredDateKey", "todayKey", "currentMonth",
-		"measuredHour", "followClock", "pollStatus", "toldFailures")+pageClock+`
+		"measuredHour", "followClock", "pollStatus", "toldFailures", "loadFailed")+pageClock+`
+	const t = (key) => key, toast = none;
 	let measurementTimezone = "Asia/Taipei", changed = false, fails = false;
 	const document = { visibilityState: "visible" }, shown = [];
 	const loadStatus = async () => { if (fails) throw new Error("offline"); return changed; };
@@ -842,8 +950,10 @@ func TestPageHourlyFollowsTheNewestDay(t *testing.T) {
 // What could not be read is asked for again, and told once.
 func TestPageFailuresAreRetried(t *testing.T) {
 	runPage(t, pageSource(t, "toldFailures", "loadFailed", "pollStatus")+pageClock+`
-	const said = [], toast = (text) => said.push(text), document = { visibilityState: "visible" }, followClock = none, loadStatus = async () => changed;
+	const said = [], toast = (text) => said.push(text), document = { visibilityState: "visible" }, followClock = none, t = (key) => key;
+	const loadStatus = async () => { if (stopped) throw new Error("offline"); return changed; };
 	const state = { pendingDataRefresh: false };
+	let stopped = false;
 	let fails = true, loads = 0, changed = false;
 	const loadCurrentView = async () => { loads += 1; if (fails) loadFailed("offline"); };
 	(async () => {
@@ -868,6 +978,14 @@ func TestPageFailuresAreRetried(t *testing.T) {
 		fails = true;
 		await pollStatus();
 		check("a failure after all was there", said.length, 3);
+		// A service that stopped is told of too.
+		fails = changed = false;
+		await pollStatus();
+		await pollStatus();
+		stopped = true;
+		await pollStatus();
+		await pollStatus();
+		check("no service", said.slice(3), ["dynamic.serviceError"]);
 	})();
 	`)
 }
@@ -959,6 +1077,148 @@ func TestPageModelNameIsTypedWithAnInputMethod(t *testing.T) {
 	check("picking a word", added, 0);
 	enter(false);
 	check("done", added, 1);
+	`)
+}
+
+// The dot by the machine's name tells whether the service answers.
+func TestPageTellsThatTheServiceStopped(t *testing.T) {
+	runPage(t, pageSource(t, "showService", "loadStatus")+pageParts+`
+	const state = {}, measurementTimezone = "UTC", i18n = { getLocale: () => "en" }, serverText = t, localTime = t, shortId = t, syncCustomRangeControls = () => {};
+	const shown = () => [nodes["#sourceDot"].className, nodes["#machineState"].textContent];
+	(async () => {
+		let failure;
+		loadStatus().catch((error) => { failure = error; });
+		await answerAll(offline);
+		check("stopped", [failure === offline, shown()], [true, ["status-dot warn", "machine.noService"]]);
+		loadStatus();
+		await answerAll({});
+		check("back", shown(), ["status-dot live", "machine.current"]);
+	})();
+	`)
+}
+
+// The hours on screen stay when the same day cannot be read again. Otherwise
+// the chart says why it has none, and tells no cost of nothing.
+func TestPageHoursThatFail(t *testing.T) {
+	runPage(t, pageSource(t, "pad2", "dateKey", "dateFromKey", "addDays", "isDateKey", "emptyUsage", "usageTotal", "measuredMinute", "measuredDateKey", "measuredDayStart", "latestCompleteHour",
+		"normalizeHourlyDate", "hourlyWindow", "fillCompleteHours", "loadHourlyUsage", "renderHourlySelection", "renderHourlyContextError", "finishHourlyContextUpdate", "toldFailures", "loadFailed")+
+		pageSource(t, "renderHourlyLine")+pageParts+pageClock+`
+	let measurementTimezone = "Asia/Taipei", hourlyContextTimer = 0;
+	const syncHourlyNavigator = none, setLoading = none, animateHourlyChart = none, prefetchHourlyNeighbors = none, cancelAnimationFrame = none, i18n = { formatDate: () => "" };
+	const scheduleHourlyContext = () => { $("#hourlyCost").textContent = "$0.00"; };
+	const renderHourlyUsage = (points) => { $("#hourlyPoints").innerHTML = "drawn " + points.length; };
+	for (const id of ["#hourlyTotal", "#hourlyCost", "#hourlyCostNote"]) $(id).removeAttribute = none;
+	const state = { shown: {}, requestSerial, hourlyDate: "2026-12-20", hourlyPicked: true, hourlyLoaded: false, hourlyPoints: [] };
+	const load = async (answer) => { loadHourlyUsage({ preserve: state.hourlyLoaded }); await answerAll(answer); return [$("#hourlyPoints").innerHTML, state.hourlyPoints.length]; };
+	const failed = ['<div class="empty-state">dynamic.hourlyError offline</div>', 0];
+	(async () => {
+		check("the first time", [await load(offline), $("#hourlyCost").textContent, $("#hourlyCostNote").textContent], [failed, "—", "dynamic.hourlyError offline"]);
+		check("read", await load({ points: [] }), ["drawn 23", 23]);
+		check("the same day again", [await load(offline), said.length > 0], [["drawn 23", 23], true]);
+		state.hourlyDate = "2026-12-19";
+		check("another day", await load(offline), failed);
+		await load({ points: [] });
+		state.shown = {}; // Other filters were chosen.
+		check("other filters", await load(offline), failed);
+	})();
+	`)
+}
+
+// The last hour's label takes the place of the one before it.
+func TestPageHourLabelsDoNotTouch(t *testing.T) {
+	runPage(t, pageSource(t, "renderHourlyLine", "usageTotal", "modesFor")+pageParts+`
+	const cancelAnimationFrame = () => {}, requestAnimationFrame = () => {}, i18n = { formatDate: () => "" }, dateFromKey = t, formatHourWindow = t, fullToken = t, modeText = t;
+	const formatClock = (hour) => hour, markChosen = () => {}, renderHourlySelection = () => {}, scheduleHourlyContext = () => {};
+	const state = { hourlyWindow: { date: "" } };
+	const labels = (hours) => { renderHourlyLine(Array.from({ length: hours }, (_, hour) => ({ date: "h" + hour, start: new Date(hour), usage: { total: 1 }, modes: { fast: {} } })));
+		return [...$("#hourlyAxis").innerHTML.matchAll(/datetime="h(\d+)"/g)].map((match) => Number(match[1])); };
+	check("17 hours", labels(17), [0, 3, 6, 9, 12, 16]);
+	check("14 hours", labels(14), [0, 3, 6, 9, 13]);
+	check("18 hours", labels(18), [0, 3, 6, 9, 12, 15, 17]);
+	check("19 hours", labels(19), [0, 3, 6, 9, 12, 15, 18]);
+	check("one hour", labels(1), [0]);
+	check("two hours", labels(2), [0, 1]);
+	`)
+}
+
+// Any value can be searched and filtered for, "all" too.
+func TestPageFiltersByAnyValue(t *testing.T) {
+	runPage(t, pageSource(t, "filterQuery", "apiURL")+`
+	const state = { provider: "all", filters: { model: "all", source: "" } };
+	check("all sources", apiURL("/x", { q: "all" }), "/x?model=all&q=all");
+	state.provider = "claude";
+	check("one source", apiURL("/x"), "/x?model=all&provider=claude");
+	`)
+}
+
+// A filter stays chosen in the form whether or not its list was loaded or
+// holds it.
+func TestPageFilterFormKeepsWhatItsListsLack(t *testing.T) {
+	runPage(t, pageSource(t, "FILTER_FIELDS", "setField", "hydrateSelect", "syncFilterForm", "renderFilterOptions", "applyFiltersFromForm")+`
+	class Option { constructor(text, value) { this.value = value; } }
+	const select = () => ({ options: [""], chosen: "", get value() { return this.chosen; }, set value(value) { this.chosen = this.options.includes(value) ? value : ""; },
+		add(option) { this.options.push(option.value); }, set innerHTML(html) { this.options = [...html.matchAll(/value="([^"]*)"/g)].map((match) => match[1]); this.chosen = ""; }, reportValidity: () => true });
+	const nodes = {}, $ = (id) => nodes[id] ||= id === "#filterDate" ? { value: "" } : select();
+	const t = (key) => key, escapeHTML = t, todayKey = () => "", closeDialog = t, filtersChanged = t, UNKNOWN = "?";
+	const state = { filters: { model: "m", agent_type: "other" }, filterOptions: null };
+	syncFilterForm();
+	applyFiltersFromForm();
+	check("before the lists are there", state.filters, { model: "m", agent_type: "other" });
+	state.filterOptions = { models: ["a", "?"], sources: ["s"], projects: [] };
+	renderFilterOptions();
+	applyFiltersFromForm();
+	check("not in the list", [state.filters, nodes["#filterModel"].options], [{ model: "m", agent_type: "other" }, ["", "a", "m"]]);
+	$("#filterModel").value = "";
+	renderFilterOptions();
+	applyFiltersFromForm();
+	check("taken away in the form", state.filters, { agent_type: "other" });
+	`)
+}
+
+// A list that shows only a part of what there is says so, and its totals are
+// of all.
+func TestPageTellsOfWhatIsNotListed(t *testing.T) {
+	runPage(t, pageSource(t, "listNote", "renderBreakdown", "loadWarnings", "WARNINGS_SHOWN", "usageTotal")+strings.Replace(pageParts, `t = (key, values) => values?.error ? key + " " + values.error : key`, `t = (key, values) => [key, ...Object.values(values || {})].join(" ")`, 1)+`
+	const i18n = { formatNumber: String }, dimensionLabel = t, nameText = t, fullToken = String, formatToken = String, acceleratedText = () => "", localTime = t, serverText = t, UNKNOWN = "?";
+	const state = { filters: {} }, items = [{ key: "a", usage: { total: 5 } }];
+	renderBreakdown({ items, count: 300, total_tokens: 9 }, "project");
+	check("a part", [nodes["#breakdownMeta"].textContent, nodes["#breakdownNote"].textContent, nodes["#breakdownNote"].hidden], ["dynamic.breakdownMeta 300 9", "details.breakdownMore 300 1", false]);
+	renderBreakdown({ items, count: 1, total_tokens: 5 }, "project");
+	check("all", nodes["#breakdownNote"].hidden, true);
+	(async () => {
+		const listed = async (length) => {
+			loadWarnings();
+			const { url } = asked[0];
+			await answerAll({ items: Array.from({ length }, () => ({ kind: "k" })) });
+			const html = $("#warningList").innerHTML;
+			return [url, html.split("<article").length - 1, html.includes("warning.more")];
+		};
+		check("too many records", await listed(201), ["/api/v1/warnings?limit=201", 200, true]);
+		check("all records", await listed(200), ["/api/v1/warnings?limit=201", 200, false]);
+	})();
+	`)
+}
+
+// A day without usage has no cost and no share that is priced.
+func TestPageDayWithoutUsageHasNoCost(t *testing.T) {
+	runPage(t, pageSource(t, "renderPulseInspector", "estimateTokens", "estimateDisplay", "emptyUsage", "usageTotal", "modesFor")+pageParts+`
+	const i18n = { formatDate: () => "" }, dateFromKey = t, formatToken = String, modeText = () => "", formatUSD = (usd) => "$" + usd, formatPercent = (part) => part * 100 + "%";
+	const cost = (estimate) => { renderPulseInspector({ date: "", estimate }); return $("#pulseCost").textContent; };
+	check("costs", [cost({ usd: "0" }), cost(undefined), cost({ usd: "2", priced_tokens: 1, unpriced_tokens: 1, coverage_ratio: .5 })], ["—", "—", "$2 · 50%"]);
+	`)
+}
+
+// The dialog does not go on loading after its prices could not be read.
+func TestPagePricingThatFails(t *testing.T) {
+	runPage(t, pageSource(t, "loadPricing")+pageParts+`
+	const state = { requestSerial, pricingSave: null }, markChosen = () => {};
+	requestSerial.pricing = 0;
+	(async () => {
+		loadPricing("codex");
+		await settled();
+		await answerAll(offline);
+		check("failed", [loading(), nodes["#pricingMeta"].textContent, nodes["#pricingOverrideList"].innerHTML.includes("offline")], [[], "—", true]);
+	})();
 	`)
 }
 

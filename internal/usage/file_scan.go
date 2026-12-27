@@ -57,14 +57,18 @@ type fileScan struct {
 	// before, and waiting are the sessions with a file put off.
 	putsOff bool
 	waiting map[string]bool
+	// recount asks for the file's conversation to be counted again, and
+	// recounting is set while it is.
+	recount, recounting bool
+	placed              bool // whether it was checked that no later file was read
+	order               rolloutOrder
+	reported            model.TokenUsage // the counter the file reported last
 
-	turnBaselines    map[string]bool            // turns whose recorded usage the cursor is past
-	pointsReady      map[string]bool            // sessions whose earlier points are recorded
-	pointsUnreadable map[string]bool            // sessions with a read file found nowhere in this process
-	historyOpen      map[string]string          // files whose history waits for one of their session found nowhere
-	repeats          map[string]*sessionRepeats // what the sessions' files are found to repeat
-	lastPlan         store.TurnPlan             // the turn plan recorded last, to skip repeats
-	lastTurnMode     turnTier                   // the turn and tier recorded last, to skip repeats
+	turnBaselines    map[string]bool   // turns whose recorded usage the cursor is past
+	pointsReady      map[string]bool   // sessions whose earlier points are recorded
+	pointsUnreadable map[string]string // sessions with a read file found nowhere in this process, and where that was
+	lastPlan         store.TurnPlan    // the turn plan recorded last, to skip repeats
+	lastTurnMode     turnTier          // the turn and tier recorded last, to skip repeats
 }
 
 type turnTier struct{ turn, tier string }
@@ -91,33 +95,43 @@ func (e *putOffError) Error() string {
 	return fmt.Sprintf("session %s is read after %s", e.session, e.after)
 }
 
+func (p *scanPass) newFileScan(rollout foundRollout) *fileScan {
+	return &fileScan{now: p.Now, home: rollout.home, path: rollout.path, meta: rollout.meta, order: p.order, turnBaselines: map[string]bool{},
+		pointsReady: map[string]bool{}, pointsUnreadable: map[string]string{}}
+}
+
 // scanFile reads what was added to a rollout. With putsOff it can return a
 // putOffError instead, for one that goes on from another file or belongs to a
-// session of waiting.
-func (s *Scanner) scanFile(ctx context.Context, rollout foundRollout, putsOff bool, waiting map[string]bool) (fileScanResult, error) {
+// session with a file put off.
+func (p *scanPass) scanFile(ctx context.Context, rollout foundRollout, putsOff bool) error {
 	path := rollout.path
-	f := &fileScan{now: s.Now, home: rollout.home, path: path, meta: rollout.meta, putsOff: putsOff, waiting: waiting, repeats: s.repeats, turnBaselines: map[string]bool{},
-		pointsReady: map[string]bool{}, pointsUnreadable: map[string]bool{}, historyOpen: map[string]string{}}
-	maps.Copy(f.pointsUnreadable, s.pointsUnreadable)
-	maps.Copy(f.historyOpen, s.historyOpen)
+	f := p.newFileScan(rollout)
+	if putsOff {
+		f.putsOff, f.waiting = true, p.waiting
+	}
+	maps.Copy(f.pointsUnreadable, p.pointsUnreadable)
 	key := fspath.Key(path)
-	err := s.Store.Ingest(ctx, func(tx *store.Store) (err error) {
+	err := p.Store.Ingest(ctx, func(tx *store.Store) (err error) {
 		f.store = tx
 		if f.info, err = StatRollout(path); err != nil {
 			return err
 		}
-		f.refused, f.pending = s.refused[key] == versionOf(f.info), s.pending[key] == versionOf(f.info)
+		f.refused, f.pending = p.refused[key] == versionOf(f.info), p.pending[key] == versionOf(f.info)
 		return f.scan(ctx)
 	})
 	_, asked := isRebuildRequired(err)
-	note(&s.refused, key, f.info, asked)
-	note(&s.pending, key, f.info, err == nil && f.pending)
+	note(&p.refused, key, f.info, asked)
+	note(&p.Scanner.pending, key, f.info, err == nil && f.pending)
 	if err != nil {
-		return fileScanResult{}, err
+		return err
 	}
 	// Kept only once the transaction that looked for the files commits.
-	s.pointsUnreadable, s.historyOpen = f.pointsUnreadable, f.historyOpen
-	return f.result, nil
+	p.pointsUnreadable = f.pointsUnreadable
+	if f.recount && f.cursor.SessionID != "" {
+		p.recounts[f.cursor.SessionID] = f.cursor.ForkedFromID
+	}
+	p.result.add(f.result)
+	return nil
 }
 
 // fileVersion tells one state of a file from the next.
@@ -162,10 +176,6 @@ func (f *fileScan) scan(ctx context.Context) (err error) {
 				return err
 			}
 		}
-		// What it repeats of a file put off is not counted yet.
-		if err := f.waits(); err != nil {
-			return err
-		}
 		if err := f.backfill(ctx); err != nil || done {
 			return err
 		}
@@ -183,6 +193,14 @@ func (f *fileScan) scan(ctx context.Context) (err error) {
 	if err := f.waits(); err != nil {
 		return err
 	}
+	if opens {
+		if err := f.checkPlace(ctx, time.Time{}); err != nil {
+			return err
+		}
+	}
+	if !f.cursor.InheritedBaseline {
+		f.reported = f.cursor.Cumulative
+	}
 	if err := f.inheritSessionProgress(ctx); err != nil {
 		return err
 	}
@@ -194,6 +212,11 @@ func (f *fileScan) scan(ctx context.Context) (err error) {
 	}
 	if !f.exists {
 		if err := f.store.MarkBackfilled(ctx, f.path, store.BackfillModes); err != nil {
+			return err
+		}
+	}
+	if f.recount {
+		if err := f.store.UnmarkBackfilled(ctx, f.path, store.BackfillHistories); err != nil {
 			return err
 		}
 	}
@@ -251,11 +274,11 @@ func (f *fileScan) open(ctx context.Context) (pending bool, err error) {
 			Source:      firstNonEmpty(f.meta.Source, f.meta.ThreadSource),
 			AgentType:   f.meta.AgentType,
 		}
-		// A file read from the start records its turn plans as it goes, and
-		// its owner's metadata, read below for a fork, from its first line.
-		if err := f.store.MarkBackfilled(ctx, f.path, store.BackfillPlans, store.BackfillRelationships, store.BackfillProviders, store.BackfillHistories); err != nil {
-			return false, err
-		}
+	}
+	// A file read from the start records its turn plans as it goes, and its
+	// owner's metadata, read below for a fork, from its first line.
+	if err := f.store.MarkBackfilled(ctx, f.path, store.BackfillPlans, store.BackfillRelationships, store.BackfillProviders, store.BackfillHistories); err != nil {
+		return false, err
 	}
 	cursor := &f.cursor
 	if in.OwnerID != "" {

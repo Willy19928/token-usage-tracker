@@ -23,13 +23,9 @@ type Scanner struct {
 	Now   func() time.Time
 	mu    sync.Mutex
 	busy  atomic.Bool
-	// pointsUnreadable are the sessions with a read file found nowhere.
-	pointsUnreadable map[string]bool
-	// historyOpen are the files whose history can only be settled once another
-	// one of their session, given here, is found again.
-	historyOpen map[string]string
-	// repeats is what this scan found the sessions' files to repeat.
-	repeats map[string]*sessionRepeats
+	// pointsUnreadable are the sessions with a read file found nowhere, and
+	// where that was.
+	pointsUnreadable map[string]string
 	// refused are the files that need a rebuild, as they were when read.
 	refused map[string]fileVersion
 	// pending are the files that did not show yet where their own records
@@ -79,11 +75,10 @@ func (s *Scanner) Scan(ctx context.Context, homes []string, rebuild bool) (ScanR
 			return ScanResult{}, err
 		}
 		// Everything is read again from the start.
-		s.pointsUnreadable, s.historyOpen, s.refused, s.pending = nil, nil, nil, nil
+		s.pointsUnreadable, s.refused, s.pending = nil, nil, nil
 	}
-	s.repeats = map[string]*sessionRepeats{}
-	defer func() { s.repeats = nil }()
-	pass := scanPass{Scanner: s, result: ScanResult{Homes: len(homes)}, homeOf: map[string]string{}, waiting: map[string]bool{}}
+	pass := scanPass{Scanner: s, result: ScanResult{Homes: len(homes)}, homeOf: map[string]string{}, waiting: map[string]bool{},
+		found: map[string]foundRollout{}, order: rolloutOrder{}, recounts: map[string]string{}}
 	var err error
 	for _, home := range homes {
 		if err = pass.scanHome(ctx, home); err != nil {
@@ -92,6 +87,9 @@ func (s *Scanner) Scan(ctx context.Context, homes []string, rebuild bool) (ScanR
 	}
 	if err == nil {
 		err = pass.scanPutOff(ctx)
+	}
+	if err == nil {
+		err = pass.recountAll(ctx)
 	}
 	for _, home := range pass.read {
 		s.scanDiagnosticModes(ctx, home)
@@ -114,6 +112,10 @@ type scanPass struct {
 	// sessions they are of.
 	putOff  []putOffRollout
 	waiting map[string]bool
+	found   map[string]foundRollout // the files there are
+	order   rolloutOrder
+	// recounts are the sessions to count again, and the one each was forked from.
+	recounts map[string]string
 }
 
 type putOffRollout struct {
@@ -160,7 +162,9 @@ func (p *scanPass) scanHome(ctx context.Context, named string) error {
 			continue
 		}
 		files++
-		if err := p.scanRollout(ctx, foundRollout{home, rollout, sessions[fspath.Key(rollout)]}, true); err != nil {
+		key := fspath.Key(rollout)
+		p.found[key] = foundRollout{home, rollout, sessions[key]}
+		if err := p.scanRollout(ctx, p.found[key], true); err != nil {
 			return err
 		}
 	}
@@ -175,12 +179,7 @@ func (p *scanPass) scanHome(ctx context.Context, named string) error {
 // scanRollout reads a rollout, or with putsOff leaves one for later that is to be
 // read after another. Only an end of ctx is an error.
 func (p *scanPass) scanRollout(ctx context.Context, rollout foundRollout, putsOff bool) error {
-	var waiting map[string]bool
-	if putsOff {
-		waiting = p.waiting
-	}
-	result, err := p.scanFile(ctx, rollout, putsOff, waiting)
-	p.result.add(result)
+	err := p.scanFile(ctx, rollout, putsOff)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

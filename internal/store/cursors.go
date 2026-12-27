@@ -4,12 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
-	"tokenusage/internal/fspath"
 	"tokenusage/internal/model"
 	"tokenusage/internal/sqlitedb"
 )
@@ -168,28 +166,6 @@ func (s *Store) MoveCursor(ctx context.Context, from, to string) error {
 // suffix, compared without ASCII case. Callers check the exact file name.
 func (s *Store) CursorPathsEndingWith(ctx context.Context, suffix string) ([]string, error) {
 	return sqlitedb.Column[string](ctx, s.writer(), `SELECT path FROM file_cursors WHERE path LIKE ? ESCAPE '~' ORDER BY offset DESC, path`, "%"+likeEscaper.Replace(suffix))
-}
-
-// SessionFileBefore returns the turn and the thread's service tier where the
-// session's file read just before path left off: the one whose name sorts
-// last no later than path's, rollout names starting with their time.
-func (s *Store) SessionFileBefore(ctx context.Context, sessionID, path string) (turn, tier string, err error) {
-	if sessionID == "" {
-		return "", "", nil
-	}
-	name, best := filepath.Base(path), ""
-	err = sqlitedb.Each(ctx, s.reader(), func(rows *sql.Rows) error {
-		var other, otherTurn, otherTier string
-		if err := rows.Scan(&other, &otherTurn, &otherTier); err != nil {
-			return err
-		}
-		base := filepath.Base(other)
-		if !fspath.Same(other, path) && base <= name && (best == "" || base > best) {
-			best, turn, tier = base, otherTurn, otherTier
-		}
-		return nil
-	}, `SELECT path,turn_id,service_tier FROM file_cursors WHERE session_id=? AND offset>0`, sessionID)
-	return turn, tier, err
 }
 
 // SessionFileCursor is how far one file of a session has been read.

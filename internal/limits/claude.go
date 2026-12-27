@@ -170,7 +170,7 @@ func (c *ClaudeCollector) Collect(ctx context.Context) error {
 		meters = claudeNamedLimits(body)
 	}
 	if len(meters) == 0 {
-		return nil
+		return errors.New("claude usage: no limits")
 	}
 	current := map[string]bool{}
 	for _, meter := range meters {

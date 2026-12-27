@@ -116,8 +116,8 @@ func (s *Server) prices(ctx context.Context, data *store.Store, filter model.Fil
 			}
 		}
 		for chunk := range slices.Chunk(codex, 500) {
-			if err := data.WalkSessionPricingAggregates(ctx, filter, chunk, func(event model.UsageEvent) error {
-				return builders[event.SessionID].Add(event)
+			if err := data.WalkSessionPricingAggregates(ctx, filter, chunk, func(event model.UsageEvent, long bool) error {
+				return builders[event.SessionID].Add(event, long)
 			}); err != nil {
 				return nil, err
 			}
@@ -185,7 +185,7 @@ func (s *Server) readSessions(r *http.Request, items func(*store.Store, model.Fi
 		}
 		from, to := page(r.URL.Query(), len(list.rows), 500)
 		found, err := items(data, filter, list, list.rows[from:to])
-		out = map[string]any{"items": found, "data_revision": list.revision}
+		out = map[string]any{"items": found, "count": len(list.rows), "data_revision": list.revision}
 		return err
 	})
 	return out, err

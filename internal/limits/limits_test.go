@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -558,6 +559,45 @@ func TestClaudeCollectorRefreshesAndPreservesLogin(t *testing.T) {
 	}
 }
 
+// A reply that names no limit is no reading: the pass fails, and what was read
+// before stays as it was.
+func TestClaudeReplyWithoutLimitsIsAnError(t *testing.T) {
+	st := openTestStore(t)
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 8, 6, 0, 0, 0, time.UTC)
+	data, _ := json.Marshal(map[string]any{"claudeAiOauth": map[string]any{"accessToken": "a", "refreshToken": "r", "expiresAt": now.Add(6 * time.Hour).UnixMilli()}})
+	if err := os.WriteFile(filepath.Join(dir, ".credentials.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reply := `{"five_hour":{"utilization":35,"resets_at":"2026-11-08T10:20:00Z"}}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/profile" {
+			fmt.Fprint(w, `{"account":{"uuid":"u1","has_claude_max":true},"organization":{"uuid":"o1"}}`)
+			return
+		}
+		fmt.Fprint(w, reply)
+	}))
+	defer server.Close()
+	collector := &ClaudeCollector{Store: st, ConfigDir: dir, Now: func() time.Time { return now },
+		UsageURL: server.URL + "/usage", TokenURL: server.URL + "/token", Profile: server.URL + "/profile"}
+	if err := collector.Collect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := st.Windows(context.Background(), Claude)
+	now = now.Add(10 * time.Minute)
+	for _, reply = range []string{`{}`, `{"error":{"type":"overloaded_error"}}`, `{"limits":[]}`, `{"five_hour":null,"seven_day":null}`} {
+		if err := collector.Collect(context.Background()); err == nil {
+			t.Errorf("%s counted as a reading", reply)
+		}
+		if after, _ := st.Windows(context.Background(), Claude); len(before) != 1 || !reflect.DeepEqual(before, after) {
+			t.Errorf("%s changed the windows: %+v, before %+v", reply, after, before)
+		}
+		if latest, _ := st.Latest(context.Background(), Claude, now); len(latest) != 1 {
+			t.Errorf("%s took the limits away: %+v", reply, latest)
+		}
+	}
+}
+
 // limits[] carries every meter the plan has, including a model's own weekly
 // limit on Max plans, without the client knowing its name in advance.
 func TestClaudeCollectorReadsServerLimitRows(t *testing.T) {
@@ -621,16 +661,13 @@ func TestClaudeCollectorReadsServerLimitRows(t *testing.T) {
 	// Replies without limits[] name each limit the account has, one with
 	// nothing to tell for now too; null is one it does not have.
 	reply = `{"five_hour":{"utilization":null,"resets_at":null},"seven_day":{"utilization":83,"resets_at":"2026-11-14T07:00:00Z"},"seven_day_opus":null}`
-	for _, next := range []string{reply, `{"limits":[]}`} { // The last names none at all, and tells nothing.
-		reply = next
-		now = now.Add(time.Minute)
-		if err := collector.Collect(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		latest, _ = st.Latest(context.Background(), Claude, now)
-		if len(latest) != 2 || latest[0].Key != "five_hour" || latest[0].LastPercent != 35 {
-			t.Fatalf("latest after %s = %+v", reply, latest)
-		}
+	now = now.Add(time.Minute)
+	if err := collector.Collect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	latest, _ = st.Latest(context.Background(), Claude, now)
+	if len(latest) != 2 || latest[0].Key != "five_hour" || latest[0].LastPercent != 35 {
+		t.Fatalf("latest after %s = %+v", reply, latest)
 	}
 	// At 0% with no reset, what ran was reset early, once.
 	reply = `{"limits":[{"kind":"session","group":"session","percent":0,"resets_at":null},

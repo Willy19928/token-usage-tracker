@@ -124,21 +124,24 @@ func (f *fileScan) ensureSessionPoints(ctx context.Context, session string) erro
 	if err != nil {
 		return err
 	}
-	if !done && !f.pointsUnreadable[session] {
+	missing, waits := f.pointsUnreadable[session]
+	if !done && !(waits && rolloutGone(missing)) {
 		files, err := f.store.SessionFileCursors(ctx, session)
 		if err != nil {
 			return err
 		}
-		complete, err := f.backfillSessionPoints(ctx, session, files)
-		switch {
-		case err != nil:
+		if missing, err = f.backfillSessionPoints(ctx, session, files); err != nil {
 			return err
-		case !complete:
-			f.pointsUnreadable[session] = true
-		case len(files) > 0 || session == f.cursor.SessionID:
+		}
+		if missing != "" {
+			f.pointsUnreadable[session] = missing
+		} else {
+			delete(f.pointsUnreadable, session)
 			// Of another session nothing was read yet; its files can still come.
-			if err := f.store.MarkSessionPointsBackfilled(ctx, session); err != nil {
-				return err
+			if len(files) > 0 || session == f.cursor.SessionID {
+				if err := f.store.MarkSessionPointsBackfilled(ctx, session); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -147,31 +150,40 @@ func (f *fileScan) ensureSessionPoints(ctx context.Context, session string) erro
 }
 
 // backfillSessionPoints records the snapshots of the session's files read before
-// as far as they were counted. It is incomplete when a file is found nowhere: that leaves
-// the session open for when it turns up.
-func (f *fileScan) backfillSessionPoints(ctx context.Context, session string, files []store.SessionFileCursor) (complete bool, err error) {
-	record := func(state, last model.TokenUsage) error { return f.store.RecordSessionPoint(ctx, session, state, last) }
-	complete = true
+// as far as they were counted. It returns the path of a file found nowhere,
+// which leaves the session open for when it turns up.
+func (f *fileScan) backfillSessionPoints(ctx context.Context, session string, files []store.SessionFileCursor) (missing string, err error) {
 	for _, file := range files {
-		from := max(file.ReplayOffset, 0)
-		err := eachFilePoint(ctx, file.Path, from, file.Offset, record)
+		read := func(path string) error {
+			from := file.ReplayOffset
+			if from == implicitForkReplayOffset {
+				var err error
+				if from, err = ForkStart(ctx, path); err != nil {
+					return err
+				}
+			}
+			return eachFilePoint(ctx, path, from, file.Offset, func(state, last model.TokenUsage) error {
+				return f.store.RecordSessionPoint(ctx, session, state, last)
+			})
+		}
+		err := read(file.Path)
 		if errors.Is(err, fs.ErrNotExist) {
 			// The file may have moved.
 			moved, findErr := f.home.movedTo(file)
 			if findErr != nil {
-				return false, findErr
+				return "", findErr
 			}
 			if moved != "" {
-				err = eachFilePoint(ctx, moved, from, file.Offset, record)
+				err = read(moved)
 			}
 		}
 		if errors.Is(err, fs.ErrNotExist) {
-			complete = false
+			missing = file.Path
 		} else if err != nil {
-			return false, err
+			return "", err
 		}
 	}
-	return complete, nil
+	return missing, nil
 }
 
 // eachFilePoint visits the session points the token counts between two offsets

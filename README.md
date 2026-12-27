@@ -224,7 +224,7 @@ TokenUsage/
 
 金額是依各家公開 **Standard API 價格**換算的等價成本，**不是**你的訂閱扣款或實際帳單：
 
-- Codex 使用內建 OpenAI 價格表；明確標記為 Fast 或 Ultrafast 的用量按 Codex 額度倍率折算。
+- Codex 使用內建 OpenAI 價格表；明確標記為 Fast 或 Ultrafast 的用量按 Codex 額度倍率折算；單次輸入超過 272,000 Token 的請求使用長上下文價格。
 - Claude Code 依 Anthropic 官方日期費率，區分 5 分鐘與 1 小時快取寫入；快速模式與美國推論地區按官方倍率。
 - Antigravity 依各模型的日期費率，Gemini 3.1 Pro 長上下文使用較高費率。
 

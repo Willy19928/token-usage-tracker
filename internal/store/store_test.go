@@ -96,6 +96,13 @@ func TestReadPoolRemainsAvailableWhileWriterConnectionIsBusy(t *testing.T) {
 	}
 }
 
+// addRequest prices events one by one, each by its own context.
+func addRequest(b *pricing.Builder) func(model.UsageEvent) error {
+	return func(event model.UsageEvent) error {
+		return b.Add(event, event.Usage.Input > 272_000 && event.Usage.Input <= 922_000)
+	}
+}
+
 func TestPricingAggregatesMatchRawEventsAndDimensions(t *testing.T) {
 	ctx := context.Background()
 	st, err := Open(filepath.Join(t.TempDir(), "usage.sqlite"))
@@ -111,6 +118,12 @@ func TestPricingAggregatesMatchRawEventsAndDimensions(t *testing.T) {
 		{ID: "zero-total", Timestamp: base.Add(time.Hour), SessionID: "s3", Model: "gpt-5.4", Source: "desktop", ProjectPath: "/p1", Usage: model.TokenUsage{Input: 3, Output: 2}},
 		{ID: "invalid", Timestamp: base.Add(25 * time.Hour), SessionID: "s3", Model: "gpt-5.4", Source: "desktop", ProjectPath: "/p1", Usage: model.TokenUsage{Input: 8, CachedInput: 9, Output: 4, Total: 12}},
 		{ID: "internal", Timestamp: base.Add(24 * time.Hour), SessionID: "s4", Model: "internal", Source: "desktop", ProjectPath: "/p1", Usage: model.TokenUsage{Input: 8, Output: 2, Total: 10}},
+		// Requests with a long context cost more, whatever else is added up with
+		// them; one above what a request can hold is a sum and does not.
+		{ID: "short", Timestamp: base, SessionID: "s1", Model: "gpt-5.4", Usage: model.TokenUsage{Input: 272_000, Output: 10, Total: 272_010}},
+		{ID: "long", Timestamp: base, SessionID: "s1", Model: "gpt-5.4", Usage: model.TokenUsage{Input: 272_001, CachedInput: 272_000, Output: 10, Total: 272_011}},
+		{ID: "longest", Timestamp: base, SessionID: "s1", Model: "gpt-5.4", Usage: model.TokenUsage{Input: 922_000, Output: 10, Total: 922_010}},
+		{ID: "several", Timestamp: base, SessionID: "s1", Model: "gpt-5.4", Usage: model.TokenUsage{Input: 922_001, Output: 10, Total: 922_011}},
 		// Individually invalid totals whose opposite errors cancel after SUM. They
 		// must remain separate or aggregate pricing would incorrectly accept both.
 		{ID: "mismatch-high", Timestamp: base.Add(2 * time.Hour), SessionID: "s5", Model: "gpt-5.4", Source: "desktop", ProjectPath: "/p1", Usage: model.TokenUsage{Input: 10, Total: 12}},
@@ -124,7 +137,7 @@ func TestPricingAggregatesMatchRawEventsAndDimensions(t *testing.T) {
 		}
 	}
 	raw := pricing.NewBuilder(nil, time.Local)
-	if err := st.WalkEvents(ctx, model.Filter{}, raw.Add); err != nil {
+	if err := st.WalkEvents(ctx, model.Filter{}, addRequest(raw)); err != nil {
 		t.Fatal(err)
 	}
 	aggregated := pricing.NewBuilder(nil, time.Local)
@@ -139,7 +152,7 @@ func TestPricingAggregatesMatchRawEventsAndDimensions(t *testing.T) {
 		rawSessions[sessionID] = pricing.NewBuilder(nil, time.Local)
 	}
 	if err := st.WalkEvents(ctx, model.Filter{}, func(event model.UsageEvent) error {
-		return rawSessions[event.SessionID].Add(event)
+		return addRequest(rawSessions[event.SessionID])(event)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -147,8 +160,8 @@ func TestPricingAggregatesMatchRawEventsAndDimensions(t *testing.T) {
 	for sessionID := range rawSessions {
 		aggregatedSessions[sessionID] = pricing.NewBuilder(nil, time.Local)
 	}
-	if err := st.WalkSessionPricingAggregates(ctx, model.Filter{}, []string{"s1", "s2", "s3", "s4", "s5"}, func(event model.UsageEvent) error {
-		return aggregatedSessions[event.SessionID].Add(event)
+	if err := st.WalkSessionPricingAggregates(ctx, model.Filter{}, []string{"s1", "s2", "s3", "s4", "s5"}, func(event model.UsageEvent, long bool) error {
+		return aggregatedSessions[event.SessionID].Add(event, long)
 	}); err != nil {
 		t.Fatal(err)
 	}

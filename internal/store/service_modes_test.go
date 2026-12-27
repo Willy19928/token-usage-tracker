@@ -52,7 +52,7 @@ func TestServiceModeAggregatesFiltersAndPricing(t *testing.T) {
 		raw := pricing.NewBuilder(nil, time.Local)
 		agg := pricing.NewBuilder(nil, time.Local)
 		sess := pricing.NewBuilder(nil, time.Local)
-		if err := st.WalkEvents(ctx, f, raw.Add); err != nil {
+		if err := st.WalkEvents(ctx, f, addRequest(raw)); err != nil {
 			t.Fatal(err)
 		}
 		if err := st.WalkPricingAggregates(ctx, f, agg.Add); err != nil {
@@ -81,15 +81,20 @@ func TestFastPricingKeepsEventBoundaries(t *testing.T) {
 		}
 	}
 	overrides := map[string]pricing.Override{"internal-luna": {AliasOf: "gpt-5.6-luna"}}
-	for _, walk := range []func(context.Context, model.Filter, func(model.UsageEvent) error) error{st.WalkEvents, st.WalkPricingAggregates, func(ctx context.Context, f model.Filter, fn func(model.UsageEvent) error) error {
-		return st.WalkSessionPricingAggregates(ctx, f, []string{"s"}, fn)
-	}} {
-		b := pricing.NewBuilder(overrides, time.Local)
-		count := 0
-		if err := walk(ctx, model.Filter{}, func(event model.UsageEvent) error {
-			count++
-			return b.Add(event)
-		}); err != nil {
+	count, b := 0, (*pricing.Builder)(nil)
+	add := func(event model.UsageEvent, long bool) error {
+		count++
+		return b.Add(event, long)
+	}
+	for _, walk := range []func() error{
+		func() error {
+			return st.WalkEvents(ctx, model.Filter{}, func(event model.UsageEvent) error { return add(event, false) })
+		},
+		func() error { return st.WalkPricingAggregates(ctx, model.Filter{}, add) },
+		func() error { return st.WalkSessionPricingAggregates(ctx, model.Filter{}, []string{"s"}, add) },
+	} {
+		count, b = 0, pricing.NewBuilder(overrides, time.Local)
+		if err := walk(); err != nil {
 			t.Fatal(err)
 		}
 		if count != 3 || b.Report().Summary.USD != "0.000001500" {

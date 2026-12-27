@@ -30,6 +30,7 @@ async function loadPricing(provider) {
     $("#savePricing").disabled = $("#addOverride").disabled = false;
   } catch (error) {
     if (serial !== state.requestSerial.pricing) return;
+    $("#pricingMeta").textContent = "—";
     $("#pricingOverrideList").innerHTML = `<div class="empty-state">${escapeHTML(error.message)}</div>`;
   }
 }

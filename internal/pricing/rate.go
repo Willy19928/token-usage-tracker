@@ -12,7 +12,22 @@ type Rate struct {
 	Model                 string // the built-in model it is priced as, or the user's own
 	Input, Cached, Output int64
 	CacheWrite            *int64 // nil when no price is known
+	LongContext           bool   // long requests have prices of their own
 	Fast, Ultrafast       multiple
+}
+
+// longContext is the rate of a request with a long context: twice as much for
+// all input, and half as much again for the output.
+func (r Rate) longContext() Rate {
+	if !r.LongContext {
+		return r
+	}
+	r.Input, r.Cached, r.Output = r.Input*2, r.Cached*2, r.Output*3/2
+	if r.CacheWrite != nil {
+		write := *r.CacheWrite * 2
+		r.CacheWrite = &write
+	}
+	return r
 }
 
 // free says whether a model costs nothing, whatever it is used for.
@@ -53,7 +68,7 @@ func Resolve(name string, overrides map[string]Override) (Rate, bool) {
 // newRate reads the prices of a model, which are checked before they are
 // saved; ok is false when they cannot be read.
 func newRate(entry CatalogEntry) (rate Rate, ok bool) {
-	rate = Rate{Model: entry.Model, Fast: entry.Fast, Ultrafast: entry.Ultrafast}
+	rate = Rate{Model: entry.Model, LongContext: entry.LongContext, Fast: entry.Fast, Ultrafast: entry.Ultrafast}
 	for _, price := range []struct {
 		text string
 		nano *int64

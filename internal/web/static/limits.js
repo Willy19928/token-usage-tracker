@@ -240,6 +240,8 @@ function limitTokensLine(window) {
   return `<small class="limit-tokens" title="${escapeHTML(t("limits.tokensExact", { tokens: fullToken(window.tokens) }))}">${escapeHTML(t("limits.windowTokens", { tokens: formatToken(window.tokens) }))}</small>${cost}`;
 }
 
+const limitResetText = (value) => validTime(value) ? t("limits.resetsAt", { time: limitTime(value) }) : t("limits.notStarted");
+
 // What both card layouts show for one window: usage level, reset countdown and
 // whether the reading is stale.
 function limitWindowState(window) {
@@ -251,7 +253,7 @@ function limitWindowState(window) {
     last,
     max,
     level: last >= 90 ? " critical" : last >= 70 ? " high" : "",
-    resetText: resetsAt ? t("limits.resetsAt", { time: limitTime(window.resets_at) }) : t("limits.notStarted"),
+    resetText: limitResetText(window.resets_at),
     countdown: !resetsAt ? "" : remaining > 0 ? t("limits.countdown", { time: limitDuration(remaining) }) : t("limits.resetDue"),
     // A tool may stop reporting a limit while another one binds (Antigravity's
     // weekly quota under its 5-hour one); show when this one was last read.
@@ -502,6 +504,13 @@ function limitSeriesName(series, payloads) {
   return [LIMIT_PROVIDER_NAMES[series.provider], detail || title, detail ? title : "", account].filter(Boolean).join(" · ");
 }
 
+// The place of a series' account among those its tool has readings of, whichever
+// are shown, so that it looks the same in every chart. Unidentified ones are last.
+function limitAccountIndex(series, all) {
+  const accounts = [...new Set(all.filter((item) => item.provider === series.provider).map((item) => item.account))];
+  return [...accounts.filter((id) => !isUnknownAccount(id)), ...accounts.filter(isUnknownAccount)].indexOf(series.account);
+}
+
 // Reported reset times drift by a few seconds within one window, as in the store.
 const LIMIT_RESET_TOLERANCE_MS = 2 * 60_000;
 
@@ -581,10 +590,8 @@ function drawLimitChart(body, legend, series, since, until, payloads, redraw) {
   const visible = series.filter((item) => !hidden.has(limitSeriesId(item)));
   // Within one chart the window length is fixed, so a shade of the tool's
   // color and a dash tell its accounts apart.
-  const accounts = [...new Set(series.map((item) => `${item.provider}|${item.account}`))];
-  const accountIndex = (item) => Math.max(0, accounts.filter((id) => id.startsWith(`${item.provider}|`)).indexOf(`${item.provider}|${item.account}`));
-  const dashFor = (item) => ["", "6 4", "2 4", "10 3 2 3"][accountIndex(item) % 4];
-  const toneFor = (item) => `${item.provider}${["", " shade-1", " shade-2"][accountIndex(item) % 3]}`;
+  const dashFor = (item) => ["", "6 4", "2 4", "10 3 2 3"][limitAccountIndex(item, payloads.series) % 4];
+  const toneFor = (item) => `${item.provider}${["", " shade-1", " shade-2"][limitAccountIndex(item, payloads.series) % 3]}`;
   const paths = visible.map((item) => limitSegments(item, until).map((segment) => {
     let d = "";
     segment.points.forEach((point, index) => {
@@ -638,7 +645,7 @@ function drawLimitChart(body, legend, series, since, until, payloads, redraw) {
     tooltip.hidden = false;
     tooltip.classList.toggle("flip", position > 60);
     tooltip.style.left = `${position}%`;
-    tooltip.innerHTML = `<strong>${escapeHTML(limitTime(new Date(cursor).toISOString()))}</strong>${rows.length ? rows.slice(0, 8).map(({ item, found }) => `<div class="limits-tooltip-row"><i class="limits-swatch ${toneFor(item)}" aria-hidden="true"></i><span>${escapeHTML(limitSeriesName(item, payloads))}</span><b>${escapeHTML(limitPercent(found.point.percent))}</b><small>${escapeHTML(t("limits.resetsAt", { time: limitTime(found.resets) }))}</small></div>`).join("") : `<div class="limits-tooltip-empty">${escapeHTML(t("limits.chart.noValue"))}</div>`}`;
+    tooltip.innerHTML = `<strong>${escapeHTML(limitTime(new Date(cursor).toISOString()))}</strong>${rows.length ? rows.slice(0, 8).map(({ item, found }) => `<div class="limits-tooltip-row"><i class="limits-swatch ${toneFor(item)}" aria-hidden="true"></i><span>${escapeHTML(limitSeriesName(item, payloads))}</span><b>${escapeHTML(limitPercent(found.point.percent))}</b><small>${escapeHTML(limitResetText(found.resets))}</small></div>`).join("") : `<div class="limits-tooltip-empty">${escapeHTML(t("limits.chart.noValue"))}</div>`}`;
   };
   const hide = () => { guide.setAttribute("visibility", "hidden"); tooltip.hidden = true; };
   plotNode.addEventListener("pointermove", (event) => {

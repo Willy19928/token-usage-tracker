@@ -79,9 +79,10 @@ func NewBuilder(overrides map[string]Override, loc *time.Location) *Builder {
 	return &Builder{location: loc, overrides: overrides, points: map[string]*aggregate{}, models: map[string]*aggregate{}}
 }
 
-// Add prices a Codex request.
-func (b *Builder) Add(event model.UsageEvent) error {
-	priced, err := evaluate(event, b.overrides)
+// Add prices a Codex request, or several added up that are priced alike. long
+// says that each had a long context.
+func (b *Builder) Add(event model.UsageEvent, long bool) error {
+	priced, err := evaluate(event, long, b.overrides)
 	if err != nil {
 		return err
 	}
@@ -196,9 +197,9 @@ func (e *evaluated) leaveOut(tokens int64, kind, name, detail string) {
 	e.reasons = append(e.reasons, UnpricedReason{Kind: kind, Model: name, Tokens: tokens, Detail: detail})
 }
 
-// evaluate prices a Codex request at the short-context API prices of its
-// model. An error means that its numbers are too large to add up.
-func evaluate(event model.UsageEvent, overrides map[string]Override) (evaluated, error) {
+// evaluate prices a Codex request at the API prices of its model, for a long
+// context or not. An error means that its numbers are too large to add up.
+func evaluate(event model.UsageEvent, long bool, overrides map[string]Override) (evaluated, error) {
 	usage, name := event.Usage, strings.TrimSpace(event.Model)
 	out := evaluated{usage: usage, mode: event.ServiceMode.Normalized().ServiceMode}
 	invalid := func() (evaluated, error) {
@@ -232,6 +233,9 @@ func evaluate(event model.UsageEvent, overrides map[string]Override) (evaluated,
 	if !found {
 		out.leaveOut(usage.Total, "unknown_model", name, "沒有公開 API 單價或本機定價覆寫")
 		return out, nil
+	}
+	if long {
+		rate = rate.longContext()
 	}
 	weight := multiple{1, 1}
 	if !rate.free() {

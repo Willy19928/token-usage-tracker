@@ -57,17 +57,17 @@ var (
 	//  10: ends a rewritten rollout's interrupted turns when they were, removes a
 	//      snapshot a new turn repeated, and finds the first turn of a fork whose
 	//      parent's turns do not tell their start.
-	BackfillModes = Backfill{"mode_file_backfills", "mode_backfill_version", "10"}
+	//  11: finds the requests counted from a file before it moved, those counted
+	//      without a turn after a counter restarted, and a fork's first one when
+	//      its token count leaves out categories.
+	BackfillModes = Backfill{"mode_file_backfills", "mode_backfill_version", "11"}
 
-	// BackfillHistories takes back the history that versions before 1.3.0
-	// counted again in a file that goes on from another one.
-	//   2: also the request that the file repeats when only that was counted,
-	//      when the counter it repeats restarted, and when its file was read
-	//      before the one it goes on from.
-	//   3: whatever the file it repeats is named and wherever it moved, and in a
-	//      file that names no turn. Counts again the requests that 2 took back
-	//      though no other file had them, or that were another file's.
-	BackfillHistories = Backfill{"history_backfills", "history_backfill_version", "3"}
+	// BackfillHistories counts a conversation again whose files earlier versions
+	// read in another order than they were written, or by other rules for what a
+	// file repeats of the one it goes on from. Versions 1 to 3 corrected single
+	// requests instead. A file whose conversation is yet to be counted again has
+	// no mark, also when this version found that out (usage/recount.go).
+	BackfillHistories = Backfill{"history_backfills", "history_backfill_version", "4"}
 
 	backfills = []Backfill{BackfillRelationships, BackfillProviders, BackfillPlans, BackfillModes, BackfillHistories}
 )
@@ -98,4 +98,10 @@ func (s *Store) MarkBackfilled(ctx context.Context, path string, done ...Backfil
 		}
 	}
 	return nil
+}
+
+// UnmarkBackfilled has a file read again.
+func (s *Store) UnmarkBackfilled(ctx context.Context, path string, b Backfill) error {
+	_, err := s.writer().ExecContext(ctx, `DELETE FROM `+b.table+` WHERE path=?`, path)
+	return err
 }

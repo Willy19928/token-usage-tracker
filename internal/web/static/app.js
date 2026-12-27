@@ -152,6 +152,8 @@ const DATA_CACHE_SIZE = 128;
 const VISIBLE_STATUS_POLL_MS = 30_000;
 const HIDDEN_STATUS_POLL_MS = 10 * 60_000;
 const TREE_PAGE = 20;
+const LIST_SHOWN = 100;
+const WARNINGS_SHOWN = 200;
 // The name the service gives to usage without one.
 const UNKNOWN = "未知";
 const nameText = (name) => name === UNKNOWN ? t("common.unknown") : name;
@@ -410,13 +412,13 @@ function filterQuery(extra = {}, filters = state.filters) {
   }
   for (const [key, value] of Object.entries(values)) {
     if (key === "label") continue;
-    if (value !== undefined && value !== null && value !== "" && value !== "all") query.set(key, value);
+    if (value !== undefined && value !== null && value !== "") query.set(key, value);
   }
   return query.toString();
 }
 
 function apiURL(path, extra = {}, filters = state.filters) {
-  const query = filterQuery({ ...extra, provider: state.provider }, filters);
+  const query = filterQuery({ ...extra, provider: state.provider === "all" ? "" : state.provider }, filters);
   return query ? `${path}?${query}` : path;
 }
 
@@ -539,8 +541,22 @@ function keyTarget(event, current, count, { wrap = false } = {}) {
   return wrap ? (next + count) % count : Math.max(0, Math.min(count - 1, next));
 }
 
+// Whether the service answers. While it does not, what the page shows is what it
+// was at the last answer.
+function showService(answers) {
+  $("#sourceDot").className = `status-dot ${answers ? "live" : "warn"}`;
+  $("#machineState").textContent = t(answers ? "machine.current" : "machine.noService");
+}
+
 async function loadStatus() {
-  const payload = await api("/api/v1/status");
+  let payload;
+  try {
+    payload = await api("/api/v1/status");
+  } catch (error) {
+    showService(false);
+    throw error;
+  }
+  showService(true);
   const status = payload.status || {};
   if (status.accounting_timezone && status.accounting_timezone !== measurementTimezone) {
     measurementTimezone = status.accounting_timezone;
@@ -564,8 +580,6 @@ async function loadStatus() {
   $("#machineId").textContent = shortId(machine.id || "");
   $("#machineId").title = machine.id || "";
   $("#lastScan").textContent = localTime(status.last_scan);
-  $("#sourceStatus").textContent = t("dynamic.jsonlOnly");
-  $("#sourceDot").className = "status-dot live";
   $("#versionLabel").textContent = `v${payload.version || "—"}`;
   $("#scanButton").disabled = Boolean(payload.scanning);
   $(".scan-icon").classList.toggle("spin", Boolean(payload.scanning));
@@ -583,12 +597,21 @@ async function loadStatus() {
   return changed;
 }
 
+// Sets a field of the filter form. A list that does not hold the value, or was
+// not loaded yet, takes it in: it could not be kept otherwise.
+function setField(field, value) {
+  field.value = value;
+  if (field.value === value) return;
+  field.add(new Option(value, value));
+  field.value = value;
+}
+
 function hydrateSelect(selector, items, placeholder) {
   const select = $(selector);
-  const selected = select.value || state.filters[Object.entries(FILTER_FIELDS).find(([, item]) => item.selector === selector)?.[0]] || "";
+  const selected = select.value;
   const values = (items || []).filter((value) => value !== UNKNOWN);
   select.innerHTML = `<option value="">${escapeHTML(placeholder)}</option>${values.map((value) => `<option value="${escapeHTML(value)}">${escapeHTML(value)}</option>`).join("")}`;
-  if (values.includes(selected)) select.value = selected;
+  setField(select, selected);
 }
 
 function renderFilterOptions() {
@@ -639,7 +662,7 @@ function renderFilterChips() {
 }
 
 function syncFilterForm() {
-  for (const [key, meta] of Object.entries(FILTER_FIELDS)) $(meta.selector).value = state.filters[key] || "";
+  for (const [key, meta] of Object.entries(FILTER_FIELDS)) setField($(meta.selector), state.filters[key] || "");
   $("#filterDate").max = todayKey();
 }
 
@@ -807,16 +830,25 @@ async function loadHourlyUsage({ preserve = false } = {}) {
     syncHourlyNavigator(windows);
     state.hourlyPoints = fillCompleteHours(series.points || [], windows);
     state.hourlyLoaded = true;
+    state.shown.hourly = windows.date;
     renderHourlyUsage(state.hourlyPoints, windows);
     animateHourlyChart(state.hourlyNavigationDirection);
     state.hourlyNavigationDirection = 0;
     prefetchHourlyNeighbors(windows);
   } catch (error) {
     if (serial === state.requestSerial.hourly) {
-      state.hourlyPoints = [];
-      renderHourlyUsage([], windows);
+      const message = t("dynamic.hourlyError", { error: error.message });
       state.hourlyNavigationDirection = 0;
-      loadFailed(t("dynamic.hourlyError", { error: error.message }));
+      // What the chart shows of the same day stays.
+      if (state.shown.hourly === windows.date) {
+        syncHourlyNavigator(state.hourlyWindow);
+        finishHourlyContextUpdate();
+      } else {
+        state.shown.hourly = "";
+        state.hourlyPoints = [];
+        renderHourlyLine([], message);
+      }
+      loadFailed(message);
     }
   } finally {
     if (serial === state.requestSerial.hourly) {
@@ -872,7 +904,8 @@ function navigateHourlyDate(value, direction = 0) {
   loadHourlyUsage({ preserve: state.hourlyLoaded });
 }
 
-function renderHourlySelection(point) {
+// Without a point, note is why there is none.
+function renderHourlySelection(point, note) {
   const totalNode = $("#hourlyTotal");
   if (!point) {
     $("#hourlyModes").innerHTML = "";
@@ -880,7 +913,7 @@ function renderHourlySelection(point) {
     totalNode.textContent = "—";
     totalNode.removeAttribute("title");
     totalNode.classList.remove("loading");
-    $("#hourlyLedger").innerHTML = `<span class="hourly-placeholder">${escapeHTML(t("dynamic.hourlyEmpty"))}</span>`;
+    $("#hourlyLedger").innerHTML = `<span class="hourly-placeholder">${escapeHTML(note)}</span>`;
     return;
   }
   const usage = point.usage || emptyUsage();
@@ -935,11 +968,11 @@ function renderHourlyContext(report, point) {
   finishHourlyContextUpdate();
 }
 
-function renderHourlyContextError(error) {
+function renderHourlyContextError(message) {
   $("#hourlyCost").textContent = "—";
   $("#hourlyCost").removeAttribute("title");
   $("#hourlyCost").classList.remove("loading");
-  $("#hourlyCostNote").textContent = t("dynamic.hourlyContextError", { error: error.message });
+  $("#hourlyCostNote").textContent = message;
   $("#hourlyCostNote").removeAttribute("title");
   $("#hourlyModels").innerHTML = `<span class="hourly-placeholder">—</span>`;
   $("#hourlyCostCoverage").textContent = "—";
@@ -969,8 +1002,9 @@ function scheduleHourlyContext(point, { immediate = false } = {}) {
       renderHourlyContext(report, point);
     } catch (error) {
       if (serial !== state.requestSerial.hourlyContext || state.hourlyPointDate !== point.date) return;
-      renderHourlyContextError(error);
-      loadFailed(t("dynamic.hourlyContextError", { error: error.message }));
+      const message = t("dynamic.hourlyContextError", { error: error.message });
+      renderHourlyContextError(message);
+      loadFailed(message);
     }
   };
   if (immediate) void load();
@@ -983,7 +1017,9 @@ function renderHourlyUsage(points, windows) {
   $("#trendHourlyPane").title = t("hourly.updated", { time: localTime(new Date().toISOString()) });
 }
 
-function renderHourlyLine(points) {
+// Draws the hours of a day. failure is why they could not be read, if they
+// could not.
+function renderHourlyLine(points, failure = "") {
   const line = $("#hourlyLine");
   const pointLayer = $("#hourlyPoints");
   const axis = $("#hourlyAxis");
@@ -995,9 +1031,11 @@ function renderHourlyLine(points) {
     line.innerHTML = "";
     axis.innerHTML = "";
     pointLayer.onpointermove = null;
-    pointLayer.innerHTML = `<div class="empty-state">${escapeHTML(t("dynamic.hourlyEmpty"))}</div>`;
-    renderHourlySelection(null);
-    scheduleHourlyContext(null, { immediate: true });
+    const note = failure || t("dynamic.hourlyEmpty");
+    pointLayer.innerHTML = `<div class="empty-state">${escapeHTML(note)}</div>`;
+    renderHourlySelection(null, note);
+    if (failure) renderHourlyContextError(failure);
+    else scheduleHourlyContext(null, { immediate: true });
     return;
   }
   const plot = { left: 28, right: 972, top: 16, bottom: 142 };
@@ -1023,7 +1061,9 @@ function renderHourlyLine(points) {
     const selected = point.date === state.hourlyPointDate;
     return `<button class="hour-point pressable ${selected ? "selected" : ""} ${total ? "" : "zero"}" type="button" data-hour-point="${index}" style="left:${(x / 10).toFixed(3)}%;top:${y.toFixed(2)}px" aria-pressed="${selected}" tabindex="${selected ? "0" : "-1"}" aria-label="${escapeHTML(`${t("hourly.barAria", { time: windowLabel, tokens: fullToken(total) })} / ${modeText(point)}`)}" title="${escapeHTML(`${t("hourly.barAria", { time: windowLabel, tokens: fullToken(total) })} / ${modeText(point)}`)}"></button>`;
   }).join("");
-  axis.innerHTML = coordinates.filter(({ index }) => index % 3 === 0 || index === points.length - 1).map(({ point, index, x }) => {
+  // Every third hour that has room for its label before that of the last one.
+  const last = coordinates.at(-1);
+  axis.innerHTML = coordinates.filter((item) => item === last || (item.index % 3 === 0 && last.x - item.x > 75)).map(({ point, index, x }) => {
     const clock = formatClock(point.start);
     const edge = index === 0 ? "edge-start" : index === points.length - 1 ? "edge-end" : "";
     return `<time class="${edge}" datetime="${escapeHTML(point.date)}" style="--label-x:${(x / 10).toFixed(3)}%">${escapeHTML(clock)}</time>`;
@@ -1169,7 +1209,7 @@ function renderPulseInspector(point) {
   $("#pulseTotal").textContent = formatToken(usageTotal(point.usage));
   $("#pulseTotal").title = modeText(point);
   $("#pulseIO").textContent = formatToken(usageTotal(modesFor(point).fast));
-  $("#pulseCost").textContent = `${estimateDisplay(point.estimate)} · ${formatPercent(point.estimate?.coverage_ratio || 0)}`;
+  $("#pulseCost").textContent = estimateTokens(point.estimate) ? `${estimateDisplay(point.estimate)} · ${formatPercent(point.estimate.coverage_ratio)}` : "—";
 }
 
 function renderOverviewModels(models) {
@@ -1421,9 +1461,9 @@ async function loadBreakdown({ preserve = false } = {}) {
   if (!keep) showMessage("#detailBreakdown", t("dynamic.breakdownLoading", { dimension: dimensionLabel(dimension) }));
   $("#breakdownPanel").setAttribute("aria-busy", "true");
   try {
-    const breakdown = await api(apiURL("/api/v1/breakdown", { ...bounds, dimension, limit: 100 }));
+    const breakdown = await api(apiURL("/api/v1/breakdown", { ...bounds, dimension, limit: LIST_SHOWN }));
     if (serial !== state.requestSerial.breakdown) return;
-    renderBreakdown(breakdown.items || [], dimension);
+    renderBreakdown(breakdown, dimension);
     state.shown.breakdown = true;
   } catch (error) {
     if (serial !== state.requestSerial.breakdown) return;
@@ -1431,6 +1471,7 @@ async function loadBreakdown({ preserve = false } = {}) {
     if (!keep) {
       showMessage("#detailBreakdown", message);
       $("#breakdownMeta").textContent = "—";
+      $("#breakdownNote").hidden = true;
     }
     loadFailed(message);
   } finally {
@@ -1442,7 +1483,7 @@ async function loadSessions({ preserve = false } = {}) {
   const serial = ++state.requestSerial.sessions;
   const keep = keepShown("sessions", preserve);
   const bounds = rangeBounds(state.detailRange);
-  const query = { ...bounds, limit: 100, q: state.sessionSearch };
+  const query = { ...bounds, limit: LIST_SHOWN, q: state.sessionSearch };
   const tree = state.sessionView === "tree";
   const filterKey = JSON.stringify({ query, filters: state.filters });
   if (state.treeFilterKey !== filterKey) {
@@ -1460,6 +1501,7 @@ async function loadSessions({ preserve = false } = {}) {
     state.treeItems = items;
     renderSessions(items, { estimatesPending: !tree && items.length > 0 });
     state.shown.sessions = true;
+    listNote("#sessionsNote", "details.sessionsMore", tree ? 0 : sessions.count, items.length);
     $("#treePagination").hidden = !tree;
     $("#treePrevious").disabled = state.treeOffset === 0;
     $("#treeNext").disabled = state.treeOffset + TREE_PAGE >= Number(sessions.root_count || 0);
@@ -1469,7 +1511,10 @@ async function loadSessions({ preserve = false } = {}) {
     if (serial !== state.requestSerial.sessions) return;
     const message = t("dynamic.sessionsError", { error: error.message });
     if (keep) endSessionEstimates();
-    else showMessage("#sessionRows", message);
+    else {
+      showMessage("#sessionRows", message);
+      $("#sessionsNote").hidden = true;
+    }
     loadFailed(message);
   } finally {
     if (serial === state.requestSerial.sessions) $("#sessionsPanel").removeAttribute("aria-busy");
@@ -1495,10 +1540,16 @@ async function loadSessionEstimates(url, serial, revision) {
 
 const loadDetails = (options) => Promise.all([loadBreakdown(options), loadSessions(options)]);
 
-function renderBreakdown(items, dimension) {
+// Tells under a list that it shows only a part of count items.
+function listNote(selector, key, count, shown) {
+  $(selector).hidden = !(count > shown);
+  $(selector).textContent = count > shown ? t(key, { count: i18n.formatNumber(count), shown: i18n.formatNumber(shown) }) : "";
+}
+
+function renderBreakdown({ items = [], count, total_tokens: total }, dimension) {
   const container = $("#detailBreakdown");
-  const total = items.reduce((sum, item) => sum + usageTotal(item.usage), 0);
-  $("#breakdownMeta").textContent = items.length ? t("dynamic.breakdownMeta", { count: i18n.formatNumber(items.length), tokens: formatToken(total) }) : t("common.noData");
+  $("#breakdownMeta").textContent = items.length ? t("dynamic.breakdownMeta", { count: i18n.formatNumber(count), tokens: formatToken(total) }) : t("common.noData");
+  listNote("#breakdownNote", "details.breakdownMore", count, items.length);
   if (!items.length) {
     container.innerHTML = `<div class="empty-state">${escapeHTML(t("dynamic.breakdownEmpty", { dimension: dimensionLabel(dimension) }))}</div>`;
     return;
@@ -1682,8 +1733,9 @@ async function loadWarnings() {
   const container = $("#warningList");
   container.innerHTML = `<div class="empty-state">${escapeHTML(t("common.loading"))}</div>`;
   try {
-    const payload = await api("/api/v1/warnings?limit=200");
-    const items = payload.items || [];
+    // One more than is shown tells whether there are more.
+    const { items: found } = await api(`/api/v1/warnings?limit=${WARNINGS_SHOWN + 1}`);
+    const items = found.slice(0, WARNINGS_SHOWN);
     container.innerHTML = items.length ? items.map((item) => {
       const occurrences = Number(item.occurrences || 1);
       const firstSeen = item.first_seen || item.created_at;
@@ -1691,7 +1743,7 @@ async function loadWarnings() {
       const key = `warning.${item.kind}`;
       const label = t(key) === key ? item.kind : t(key);
       return `<article class="warning-row"><time>${escapeHTML(t("warning.recent", { time: localTime(item.created_at) }))}<small>${escapeHTML(period)}</small></time><code title="${escapeHTML(item.kind)}">${escapeHTML(label)}</code><details><summary>${escapeHTML(t("warning.raw"))}</summary><p title="${escapeHTML(item.path || "")}">${escapeHTML(serverText(item.detail))}</p></details></article>`;
-    }).join("") : `<div class="empty-state">${escapeHTML(t("warning.none"))}</div>`;
+    }).join("") + (found.length > items.length ? `<p class="list-note">${escapeHTML(t("warning.more", { count: i18n.formatNumber(items.length) }))}</p>` : "") : `<div class="empty-state">${escapeHTML(t("warning.none"))}</div>`;
   } catch (error) {
     container.innerHTML = `<div class="empty-state">${escapeHTML(error.message)}</div>`;
   }
@@ -1998,7 +2050,9 @@ async function pollStatus() {
     if (!state.pendingDataRefresh) return;
     state.pendingDataRefresh = false;
     await loadCurrentView({ preserve: true });
-  } catch {} finally {
+  } catch (error) {
+    loadFailed(t("dynamic.serviceError", { error: error.message }));
+  } finally {
     statusPollRunning = false;
     scheduleStatusPoll();
   }

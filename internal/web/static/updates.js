@@ -31,7 +31,7 @@
     // Only relevant when there is something to install; next to "updated" or
     // "latest already" it would contradict the status line.
     $("#updatePortable").classList.toggle("hidden", status.can_install || !status.available);
-    const phase = status.checking || pending === "check" ? "checking" : busy() || ["rolled_back", "failed"].includes(status.phase) ? status.phase : status.available ? "available" : status.phase === "updated" ? "updated" : status.latest_version ? "latestAlready" : "unchecked";
+    const phase = status.checking || pending === "check" ? "checking" : busy() || ["rolled_back", "failed"].includes(status.phase) ? status.phase : status.available ? "available" : status.phase === "updated" ? "updated" : status.error ? "checkFailed" : status.latest_version ? "latestAlready" : "unchecked";
     $("#updateStatus").textContent = t(`update.${phase}`, { version: status.latest_version });
     $("#updateError").textContent = serverText(status.error) || "";
     $("#updateError").classList.toggle("hidden", !status.error);

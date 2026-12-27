@@ -59,6 +59,12 @@ func (f *fileScan) tokenCount(ctx context.Context, payload eventPayload, at stri
 	cursor.Rewrite.Trimmed, cursor.Rewrite.TrimmedID = nil, ""
 	enterTurn(cursor, payload.TurnID)
 	when, _ := parseTimestamp(at)
+	if total := info.Total.usage(); !total.Equal(f.reported) {
+		f.reported = total
+		if err := f.checkPlace(ctx, when); err != nil {
+			return err
+		}
+	}
 	if err := f.applyThreadTier(ctx, cursor.TurnID, recordTime(cursor, cursor.TurnID, when)); err != nil {
 		return err
 	}
@@ -401,6 +407,12 @@ func (f *fileScan) count(ctx context.Context, snap tokenSnapshot, unverified boo
 	cursor.InheritedBaseline = false
 	if err := f.recordCounted(ctx, snap); err != nil {
 		return err
+	}
+	if continues && snap.request && snap.base.MonotonicFrom(snap.previous) {
+		// All that came before the request was counted with it.
+		if err := f.store.RecordSessionPoint(ctx, cursor.SessionID, snap.base, model.TokenUsage{}); err != nil {
+			return err
+		}
 	}
 	return f.saveProgress(ctx)
 }

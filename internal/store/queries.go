@@ -11,6 +11,7 @@ import (
 
 	"tokenusage/internal/fspath"
 	"tokenusage/internal/model"
+	"tokenusage/internal/pricing"
 	"tokenusage/internal/sqlitedb"
 )
 
@@ -210,7 +211,7 @@ func sessionRowsSQL(where string) string {
 // WalkSessionPricingAggregates emits the pricing view for a bounded set of
 // sessions in one query. It preserves model boundaries so sessions that switch
 // models receive the same estimate as their underlying events.
-func (s *Store) WalkSessionPricingAggregates(ctx context.Context, filter model.Filter, sessionIDs []string, fn func(model.UsageEvent) error) error {
+func (s *Store) WalkSessionPricingAggregates(ctx context.Context, filter model.Filter, sessionIDs []string, fn func(event model.UsageEvent, long bool) error) error {
 	if len(sessionIDs) == 0 {
 		return nil
 	}
@@ -230,15 +231,16 @@ func (s *Store) WalkSessionPricingAggregates(ctx context.Context, filter model.F
 }
 
 // WalkPricingAggregates emits one aggregate per local day and model.
-func (s *Store) WalkPricingAggregates(ctx context.Context, filter model.Filter, fn func(model.UsageEvent) error) error {
+func (s *Store) WalkPricingAggregates(ctx context.Context, filter model.Filter, fn func(event model.UsageEvent, long bool) error) error {
 	where, args := canonicalWhere(filter)
 	return s.walkPricing(ctx, "e.local_date",
 		func(event *model.UsageEvent) any { return &event.LocalDate }, where, args, fn)
 }
 
-// Whether the counts of an event fit together, and how its price is found: by
-// its categories, or not at all with only a total or without one.
-const (
+// Whether the counts of an event fit together, how its price is found: by its
+// categories, or not at all with only a total or without one, and whether it is
+// a request with a long context.
+var (
 	pricingValidSQL = `(e.input_tokens>=0 AND e.cached_input_tokens>=0 AND e.cache_write_input_tokens>=0
 		AND e.output_tokens>=0 AND e.reasoning_output_tokens>=0 AND e.total_tokens>=0
 		AND e.cached_input_tokens+e.cache_write_input_tokens<=e.input_tokens
@@ -249,22 +251,24 @@ const (
 		WHEN e.input_tokens=0 AND e.output_tokens=0 AND e.total_tokens>0 THEN 1
 		WHEN e.total_tokens=0 AND e.input_tokens+e.output_tokens>0 THEN 2
 		ELSE 0 END`
+	longContextSQL = fmt.Sprintf(`(e.input_tokens>%d AND e.input_tokens<=%d)`, pricing.LongContextOver, pricing.MaxRequestInput)
 )
 
 // walkPricing adds events up by a key and their model as far as that prices
 // them the same as one by one: sped up events stay apart, since fractional
 // multipliers round per event, and so do those whose counts do not fit
-// together, which pricing reports.
-func (s *Store) walkPricing(ctx context.Context, key string, keyDest func(*model.UsageEvent) any, where string, args []any, fn func(model.UsageEvent) error) error {
+// together, which pricing reports. fn is told whether they had a long context.
+func (s *Store) walkPricing(ctx context.Context, key string, keyDest func(*model.UsageEvent) any, where string, args []any, fn func(event model.UsageEvent, long bool) error) error {
 	return sqlitedb.Each(ctx, s.reader(), func(rows *sql.Rows) error {
 		var event model.UsageEvent
-		if err := rows.Scan(row(keyDest(&event), &event.Model, &event.ServiceMode.ServiceMode, sqlitedb.Unix(&event.Timestamp), tokenDest(&event.Usage))...); err != nil {
+		var long bool
+		if err := rows.Scan(row(keyDest(&event), &event.Model, &event.ServiceMode.ServiceMode, sqlitedb.Unix(&event.Timestamp), &long, tokenDest(&event.Usage))...); err != nil {
 			return err
 		}
-		return fn(event)
-	}, `SELECT `+key+`,e.model,e.service_mode,COALESCE(MIN(NULLIF(e.usage_at,0)),0),`+tokenSumSQL+`
+		return fn(event, long)
+	}, `SELECT `+key+`,e.model,e.service_mode,COALESCE(MIN(NULLIF(e.usage_at,0)),0),`+longContextSQL+` AS long_context,`+tokenSumSQL+`
 		FROM usage_events e WHERE `+where+`
-		GROUP BY `+key+`,e.model,e.service_mode,`+pricingClassSQL+`,
+		GROUP BY `+key+`,e.model,e.service_mode,long_context,`+pricingClassSQL+`,
 			CASE WHEN `+acceleratedSQL+` OR NOT `+pricingValidSQL+` THEN e.id ELSE '' END`, args...)
 }
 

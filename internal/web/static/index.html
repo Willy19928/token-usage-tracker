@@ -24,7 +24,7 @@
         </button>
         <div class="machine-pill" id="machinePill" aria-live="polite">
           <span class="status-dot neutral" id="sourceDot" aria-hidden="true"></span>
-          <span><small data-i18n="machine.current">目前電腦</small><strong id="machineLabel" data-i18n="common.loading">正在讀取…</strong></span>
+          <span><small id="machineState" data-i18n="machine.current">目前電腦</small><strong id="machineLabel" data-i18n="common.loading">正在讀取…</strong></span>
         </div>
       </div>
 
@@ -218,7 +218,7 @@
           <dl class="provenance-list">
             <div><dt data-i18n="provenance.machineId">機器 ID</dt><dd><code id="machineId">—</code></dd></div>
             <div><dt data-i18n="provenance.lastScan">最後掃描</dt><dd id="lastScan">—</dd></div>
-            <div><dt data-i18n="provenance.source">計數來源</dt><dd id="sourceStatus">—</dd></div>
+            <div><dt data-i18n="provenance.source">計數來源</dt><dd data-i18n="provenance.sourceText">對話 JSONL；Antigravity 另外讀取對話資料庫</dd></div>
             <div><dt data-i18n="provenance.stateRole">狀態資料庫角色</dt><dd><strong data-i18n="provenance.metadataOnly">僅發現與 metadata</strong></dd></div>
           </dl>
         </section>
@@ -294,12 +294,13 @@
       <section class="surface detail-breakdown" id="breakdownPanel" aria-labelledby="breakdownTitle">
         <div class="section-head compact"><h2 id="breakdownTitle" data-i18n="details.breakdownTitle">按模型</h2><span class="section-meta" id="breakdownMeta">—</span></div>
         <div class="breakdown-list" id="detailBreakdown"><div class="empty-state" data-i18n="details.breakdownLoading">正在讀取歸屬資料…</div></div>
+        <p class="list-note" id="breakdownNote" hidden></p>
       </section>
 
       <section class="surface sessions-panel" id="sessionsPanel" aria-labelledby="sessionsTitle">
         <div class="section-head sessions-toolbar">
           <h2 id="sessionsTitle" data-i18n="details.sessionsTitle">Session 明細</h2>
-          <div class="session-view-switch" role="group" aria-label="Session view"><button type="button" class="pressable selected" data-session-view="list" aria-pressed="true" data-i18n="tree.list">列表</button><button type="button" class="pressable" data-session-view="tree" aria-pressed="false" data-i18n="tree.view">任務樹</button></div>
+          <div class="session-view-switch" role="group" aria-label="Session 顯示方式" data-i18n-aria-label="tree.viewAria"><button type="button" class="pressable selected" data-session-view="list" aria-pressed="true" data-i18n="tree.list">列表</button><button type="button" class="pressable" data-session-view="tree" aria-pressed="false" data-i18n="tree.view">任務樹</button></div>
           <div class="session-search" role="search">
             <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="8.5" cy="8.5" r="5.5"></circle><path d="m12.5 12.5 4 4"></path></svg>
             <input id="sessionSearch" type="search" autocomplete="off" aria-label="搜尋 Session" placeholder="搜尋 Thread、Session ID、專案或模型" data-i18n-aria-label="details.searchAria" data-i18n-placeholder="details.searchPlaceholder">
@@ -309,6 +310,7 @@
         <div class="session-head" aria-hidden="true"><span>Thread</span><span data-i18n="details.headerProject">專案</span><span data-i18n="details.headerModelSource">模型 / 來源</span><span>Agent</span><span data-i18n="mode.totalTokens">總 Token</span><span data-i18n="details.headerCost">等價 API 價格</span><span data-i18n="details.headerLastActive">最後活動</span><span></span></div>
         <div class="tree-pagination" id="treePagination" hidden><button type="button" class="pressable" id="treePrevious" data-i18n="tree.previous">上一頁</button><span id="treeCount"></span><button type="button" class="pressable" id="treeNext" data-i18n="tree.next">下一頁</button><small data-i18n="tree.scope">合計包含目前篩選範圍內的子任務</small></div>
         <div class="session-list" id="sessionRows"><div class="empty-state" data-i18n="details.sessionsLoading">正在載入本機 Session…</div></div>
+        <p class="list-note" id="sessionsNote" hidden></p>
       </section>
     </section>
 
@@ -368,7 +370,7 @@
       </div>
     </section>
 
-    <footer><span data-i18n="footer.summary">本機 Session JSONL · API 等價成本並非帳單 · 僅監聽 127.0.0.1</span><div class="footer-updates"><span id="measurementTimezone"></span>
+    <footer><span data-i18n="footer.summary">本機對話紀錄 · API 等價成本並非帳單 · 僅監聽 127.0.0.1</span><div class="footer-updates"><span id="measurementTimezone"></span>
         <span id="versionLabel"></span><button class="text-button pressable" id="updateButton" type="button" aria-haspopup="dialog" aria-controls="updateDialog" data-i18n="update.title">軟體更新</button></div></footer>
   </main>
 

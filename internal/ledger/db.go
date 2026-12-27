@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -112,6 +113,12 @@ type scanInfo struct {
 	// what it read.
 	Issues []string `json:"issues,omitempty"`
 	scanMark
+}
+
+func (s *scanInfo) issue(text string) {
+	if !slices.Contains(s.Issues, text) {
+		s.Issues = append(s.Issues, text)
+	}
 }
 
 // scanMark tells one scan of a ledger from the others, whatever process made it.

@@ -60,6 +60,10 @@ func RegisterUninstallEntry(executable, version string) error {
 // ListedVersion is the version the entry under Installed apps shows of the
 // program, "" when it has none.
 func ListedVersion(executable string) string {
+	executable, err := filepath.Abs(executable)
+	if err != nil {
+		return ""
+	}
 	key, err := registry.OpenKey(registry.CURRENT_USER, uninstallKey, registry.QUERY_VALUE)
 	if err != nil {
 		return ""

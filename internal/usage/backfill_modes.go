@@ -58,24 +58,25 @@ func (f *fileScan) backfillModes(ctx context.Context) (bool, error) {
 	b := &modeBackfill{fileScan: f, turns: map[string]bool{}, known: map[string]bool{}, copies: map[string]model.TokenUsage{}}
 	start := int64(0)
 	if cursor.ForkedFromID != "" {
-		// The fork inspector supplies the physical child boundary; where that
-		// moved, so does what the fork counted.
-		in, err := f.inspect(ctx)
+		in, state, err := f.ownStart(ctx)
 		if err != nil || in.ReplayOffset <= 0 {
 			return false, err
 		}
-		start = in.ReplayOffset
-		if err := f.moveReplayBoundary(ctx, in); err != nil {
-			return false, err
+		if in.persistedReplayOffset() != cursor.ReplayOffset {
+			// An earlier version took other records for the fork's own.
+			f.recount = true
+			return false, nil
 		}
-		cursor.ReplayOffset = in.persistedReplayOffset()
-		b.state.ServiceTier, b.state.SettingsModel = in.settingsBefore(start)
-		b.state.Rewrite.MetaAt = in.MetaAt
+		start, b.state = in.ReplayOffset, state
 	} else {
 		var err error
-		if b.carryTurn, b.carryTier, err = f.store.SessionFileBefore(ctx, cursor.SessionID, f.path); err != nil {
+		if b.carryTurn, b.carryTier, err = f.fileBefore(ctx); err != nil {
 			return false, err
 		}
+	}
+	// Versions before 1.1.22 kept the path a file had moved from.
+	if err := f.store.AdoptEvents(ctx, cursor.SessionID, f.path); err != nil {
+		return false, err
 	}
 	if err := b.read(ctx, start); err != nil {
 		return false, err
@@ -302,7 +303,10 @@ func (b *modeBackfill) count(total, last model.TokenUsage) {
 		id := scopedEventID(session, &b.state, usage)
 		ids = append(ids, id)
 		for _, old := range b.turnsBefore() {
-			b.fix(scopedEventID(session, &store.FileCursor{TurnID: old}, usage), id, old, turn, opened)
+			// Without a turn it can have been counted in any segment.
+			for at := (store.FileCursor{TurnID: old}); at.Segment == 0 || old == "" && at.Segment <= b.cursor.Segment; at.Segment++ {
+				b.fix(scopedEventID(session, &at, usage), id, old, turn, opened)
+			}
 		}
 	}
 	named := []string{stableJSONLEventID(session+"\x00branch", 0, total)}
@@ -350,14 +354,8 @@ func (b *modeBackfill) save(ctx context.Context) error {
 	}
 	b.lastTurnMode = turnTier{}
 	for id, usage := range b.copies {
-		event, found, err := b.countedAs(ctx, id)
-		if err != nil {
+		if err := b.store.DeleteEvent(ctx, id, b.path, usage); err != nil {
 			return err
-		}
-		if found && b.isOwn(event) && event.is(usage) {
-			if err := b.store.SetEventUsage(ctx, id, model.TokenUsage{}); err != nil {
-				return err
-			}
 		}
 	}
 	cursor.ServiceTier, cursor.SettingsModel, cursor.ContextTurn = state.ServiceTier, state.SettingsModel, state.ContextTurn
@@ -367,56 +365,4 @@ func (b *modeBackfill) save(ctx context.Context) error {
 	}
 	cursor.Rewrite.MetaAt, cursor.Rewrite.Flat, cursor.Rewrite.TurnStarts = state.Rewrite.MetaAt, state.Rewrite.Flat, state.Rewrite.TurnStarts
 	return nil
-}
-
-// moveReplayBoundary brings what a fork counted to where its own records
-// begin. Versions before 1.1.26 knew a child's first turn only by a UUIDv7:
-// they skipped the turns with other IDs before it as the parent's, or with no
-// such turn at all, counted the parent's replay as the child's.
-func (f *fileScan) moveReplayBoundary(ctx context.Context, in *rolloutInspection) error {
-	session, before, start := f.cursor.SessionID, f.cursor.ReplayOffset, in.ReplayOffset
-	record := func(state, last model.TokenUsage) error { return f.store.RecordSessionPoint(ctx, session, state, last) }
-	forget := func(state, last model.TokenUsage) error { return f.store.ForgetSessionPoint(ctx, session, state, last) }
-	if before == implicitForkReplayOffset && !in.Implicit {
-		if err := f.store.DeleteTurnEvents(ctx, f.path, session, in.copied); err != nil {
-			return err
-		}
-		// The first request's base is a state of both.
-		if err := eachFilePoint(ctx, f.path, 0, start, forget); err != nil {
-			return err
-		}
-		return eachFilePoint(ctx, f.path, start, f.cursor.Offset, record)
-	}
-	if before <= start || f.cursor.Offset < before {
-		return nil
-	}
-	// Versions before 1.1.26 could note the part they skipped as counted.
-	if err := eachFilePoint(ctx, f.path, start, before, forget); err != nil {
-		return err
-	}
-	return f.readAsFirst(ctx, in, start, before)
-}
-
-// readAsFirst counts the records between two offsets as if they were the first of
-// the file's own. The session's progress is already past them and stays.
-func (f *fileScan) readAsFirst(ctx context.Context, in *rolloutInspection, start, end int64) error {
-	session := f.cursor.SessionID
-	progress, segment, _, err := f.store.GetSessionProgress(ctx, session)
-	if err != nil {
-		return err
-	}
-	accounting, err := f.store.SessionAccounting(ctx, session)
-	if err != nil {
-		return err
-	}
-	after := f.cursor
-	f.cursor.Accounting, f.cursor.Cumulative, f.cursor.InheritedBaseline = store.AccountingState{}, in.Baseline, false
-	f.cursor.TurnID, f.cursor.ContextTurn, f.cursor.LastEventID, f.cursor.Segment = "", "", "", 0
-	f.cursor.Rewrite = store.RolloutRewrite{MetaAt: in.MetaAt}
-	f.cursor.ServiceTier, f.cursor.SettingsModel = in.settingsBefore(start)
-	if _, err := f.readRecords(ctx, start, end); err != nil {
-		return err
-	}
-	f.cursor = after
-	return f.store.PutSessionProgress(ctx, session, segment, progress, accounting)
 }

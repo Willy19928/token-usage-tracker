@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -395,6 +396,51 @@ func TestAntigravitySkipsAnInvalidTranscriptLine(t *testing.T) {
 	}
 }
 
+// A conversation whose database cannot be read is reported and left alone
+// while it stays the same, and tried again after a while or once it changes.
+func TestAntigravityReportsAnUnreadableConversation(t *testing.T) {
+	home := t.TempDir()
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	db := filepath.Join(home, "antigravity", "conversations", "conv-1.db")
+	writeLines(t, db, "not a database")
+	writeLines(t, agTranscriptPath(home, "conv-2"), agPlannerLine(1, "2026-12-01T00:00:00Z", 100, 10))
+	p := openAntigravityHome(t, home)
+	unreadable := []string{antigravityUnreadable}
+	problems := func() []string { return p.Problems(context.Background()) }
+	if s := agScanOnce(t, p, home); s.FilesProcessed != 2 || !slices.Equal(problems(), unreadable) {
+		t.Fatalf("scan = %+v", s)
+	}
+	if s := agScanOnce(t, p, home); s.FilesProcessed != 0 || s.UnchangedSources != 2 || !slices.Equal(problems(), unreadable) {
+		t.Fatalf("scan of the same files = %+v", s)
+	}
+	var fingerprints map[string]agFingerprint
+	if _, err := p.ledger.state(context.Background(), "source-fingerprints", &fingerprints); err != nil {
+		t.Fatal(err)
+	}
+	waiting := fingerprints[db]
+	if waiting.Retry <= time.Now().Unix() {
+		t.Fatalf("fingerprint = %+v", waiting)
+	}
+	waiting.Retry = 1
+	fingerprints[db] = waiting
+	if err := putState(context.Background(), p.ledger.db, "source-fingerprints", fingerprints); err != nil {
+		t.Fatal(err)
+	}
+	if s := agScanOnce(t, p, home); s.FilesProcessed != 1 || !slices.Equal(problems(), unreadable) {
+		t.Fatalf("scan once it is time = %+v", s)
+	}
+	if err := os.Remove(db); err != nil {
+		t.Fatal(err)
+	}
+	writeAntigravityDB(t, db, agTestStep{idx: 2, at: at, model: "gemini-4-neon", genUsage: agTestUsageID(100, 0, 5, 10, "resp-1")})
+	if s := agScanOnce(t, p, home); s.FilesProcessed != 1 || len(problems()) != 0 {
+		t.Fatalf("scan of the mended file = %+v, %v", s, problems())
+	}
+	if got := len(p.Entries()); got != 2 {
+		t.Fatalf("entries = %d", got)
+	}
+}
+
 // A checkpoint without usage made no model call: a planner response before
 // it at the same step index stays the step's latest use.
 func TestAntigravityCheckpointWithoutUsageIsNoUseOfItsStep(t *testing.T) {
@@ -553,7 +599,7 @@ func TestAntigravityWorkerStepLabelIsTheSameEitherWay(t *testing.T) {
 	)
 	labels := func(source agSource) map[int64]string {
 		t.Helper()
-		records, _, _ := parseAntigravityConversation(context.Background(), source)
+		records, _, _, _ := parseAntigravityConversation(context.Background(), source)
 		out := map[int64]string{}
 		for _, r := range records {
 			if r.StepIndex != nil && r.SelectedModel != nil {

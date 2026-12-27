@@ -103,6 +103,9 @@ func TestDashboardAPIAndExport(t *testing.T) {
 		if len(payload) == 0 {
 			t.Fatalf("%s returned an empty body", path)
 		}
+		if got := response.Header.Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("%s may be cached: %q", path, got)
+		}
 	}
 	response, err = http.Get(httpServer.URL + "/api/v1/not-a-route")
 	if err != nil {
@@ -183,6 +186,24 @@ func TestDashboardAPIAndExport(t *testing.T) {
 	response.Body.Close()
 	if len(unpricedSessionPayload.Items) != 1 || unpricedSessionPayload.Items[0].Estimate.UnpricedTokens != 20 {
 		t.Fatalf("unexpected unpriced session estimate: %#v", unpricedSessionPayload.Items)
+	}
+
+	// A part of a list comes with the count, and the usage, of all of it.
+	for path, want := range map[string][3]int64{"breakdown?dimension=model&limit=1": {1, 2, 120}, "sessions?limit=1": {1, 2, 0}} {
+		response, err := http.Get(httpServer.URL + "/api/v1/" + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var part struct {
+			Items []json.RawMessage `json:"items"`
+			Count int64             `json:"count"`
+			Total int64             `json:"total_tokens"`
+		}
+		err = json.NewDecoder(response.Body).Decode(&part)
+		response.Body.Close()
+		if got := [3]int64{int64(len(part.Items)), part.Count, part.Total}; err != nil || got != want {
+			t.Fatalf("%s = %v, %v; want %v", path, got, err, want)
+		}
 	}
 
 	request, _ := http.NewRequest(http.MethodPut, httpServer.URL+"/api/v1/pricing/overrides", strings.NewReader(

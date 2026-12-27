@@ -85,7 +85,7 @@ func (r *claudeRead) findTranscripts(homes []string) (files []string) {
 		_ = fspath.Walk(root, func(path string, d fs.DirEntry, err error) error {
 			switch {
 			case err != nil:
-				r.scan.Issues = []string{claudeFolderUnreadable}
+				r.scan.issue(claudeFolderUnreadable)
 				if d != nil && d.IsDir() {
 					return fs.SkipDir
 				}
