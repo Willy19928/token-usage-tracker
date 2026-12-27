@@ -166,11 +166,13 @@ func (c *ClaudeCollector) Collect(ctx context.Context) error {
 		}
 	}
 	meters := claudeRows(body)
-	if meters == nil {
-		meters = claudeNamedLimits(body)
-	}
 	if len(meters) == 0 {
-		return errors.New("claude usage: no limits")
+		if named := claudeNamedLimits(body); named != nil {
+			meters = named
+		}
+	}
+	if meters == nil {
+		return errors.New("回應沒有說明用量額度")
 	}
 	current := map[string]bool{}
 	for _, meter := range meters {
@@ -189,7 +191,8 @@ func (c *ClaudeCollector) Collect(ctx context.Context) error {
 			return err
 		}
 	}
-	// A reply lists every meter the account has, so one it leaves out is gone.
+	// A reply lists every meter the account has, so one it leaves out is gone,
+	// and so are all when it says there are none.
 	return c.Store.retireLatest(ctx, Claude, c.account.ID, "", current, now)
 }
 
@@ -240,14 +243,18 @@ func claudeMinutes(group, kind string) int {
 	return 0
 }
 
-// claudeRows reads limits[]; nil when the reply has no such list.
+// claudeRows reads limits[]; nil when the reply has no such list, or one that
+// names nothing.
 func claudeRows(body map[string]json.RawMessage) []claudeMeter {
 	raw, ok := body["limits"]
 	var rows []claudeRow
 	if !ok || json.Unmarshal(raw, &rows) != nil || rows == nil {
 		return nil
 	}
-	out := []claudeMeter{}
+	if len(rows) == 0 {
+		return []claudeMeter{}
+	}
+	var out []claudeMeter
 	for _, row := range rows {
 		if row.Kind == "" {
 			continue
@@ -304,16 +311,21 @@ func claudeScope(raw json.RawMessage) (id, label string) {
 }
 
 // claudeNamedLimits reads the endpoint's named fields, for replies that
-// predate limits[].
+// predate limits[]; nil when the reply has none of them.
 func claudeNamedLimits(body map[string]json.RawMessage) []claudeMeter {
 	var out []claudeMeter
 	for _, limit := range claudeLimits {
-		// A limit the account does not have is null.
 		var value *claudeLimit
-		if raw, ok := body[limit.key]; !ok || json.Unmarshal(raw, &value) != nil || value == nil {
+		if raw, ok := body[limit.key]; !ok || json.Unmarshal(raw, &value) != nil {
 			continue
 		}
-		out = append(out, claudeReading(limit.key, limit.key, limit.minutes, value.Utilization, value.ResetsAt))
+		if out == nil {
+			out = []claudeMeter{}
+		}
+		// A limit the account does not have is null.
+		if value != nil {
+			out = append(out, claudeReading(limit.key, limit.key, limit.minutes, value.Utilization, value.ResetsAt))
+		}
 	}
 	return out
 }

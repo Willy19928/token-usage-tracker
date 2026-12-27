@@ -380,19 +380,19 @@ func TestAntigravitySkipsAnInvalidTranscriptLine(t *testing.T) {
 	if s := agScanOnce(t, p, home); s.UnchangedSources != 1 {
 		t.Fatalf("rescan = %+v", s)
 	}
-	file, err := os.OpenFile(transcript, os.O_APPEND|os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := file.WriteString(`{"type":"PLANNER_RESPONSE","step_index":3`); err != nil {
-		t.Fatal(err)
-	}
-	file.Close()
+	appendTo(t, transcript, `{"type":"PLANNER_RESPONSE","step_index":3`)
 	if s := agScanOnce(t, p, home); s.InvalidLines != 1 || s.FilesProcessed != 1 {
 		t.Fatalf("scan with an unfinished line = %+v", s)
 	}
+	if s := agScanOnce(t, p, home); s.FilesProcessed != 0 {
+		t.Fatalf("an unfinished line is left until there is more: %+v", s)
+	}
+	appendTo(t, transcript, `}`+"\n"+agPlannerLine(4, "2026-12-01T00:02:00Z", 300, 30)+"\n")
 	if s := agScanOnce(t, p, home); s.FilesProcessed != 1 {
-		t.Fatalf("an unfinished line is read again: %+v", s)
+		t.Fatalf("scan once the line is whole = %+v", s)
+	}
+	if got := agEntryTotals(t, p); !agSameTotals(got, 110, 220, 330) {
+		t.Fatalf("totals = %v", got)
 	}
 }
 
@@ -438,6 +438,50 @@ func TestAntigravityReportsAnUnreadableConversation(t *testing.T) {
 	}
 	if got := len(p.Entries()); got != 2 {
 		t.Fatalf("entries = %d", got)
+	}
+}
+
+// A conversation with a database that cannot be read and an unfinished last line
+// is left alone too, and one whose empty database goes away has nothing wrong.
+func TestAntigravityEmptyDatabaseBesideAnUnfinishedTranscript(t *testing.T) {
+	home := t.TempDir()
+	transcript, db := agTranscriptPath(home, "conv-1"), filepath.Join(home, "antigravity", "conversations", "conv-1.db")
+	writeLines(t, transcript, agPlannerLine(1, "2026-12-01T00:00:00Z", 100, 10))
+	appendTo(t, transcript, `{"type":"PLANNER_RESPONSE"`)
+	if err := os.MkdirAll(filepath.Dir(db), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(db, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := openAntigravityHome(t, home)
+	for i, processed := range []int{1, 0, 0} {
+		if s := agScanOnce(t, p, home); s.FilesProcessed != processed {
+			t.Fatalf("scan %d = %+v", i+1, s)
+		}
+	}
+	if got := p.Problems(context.Background()); !slices.Equal(got, []string{antigravityUnreadable}) {
+		t.Fatalf("problems = %v", got)
+	}
+	if err := os.Remove(db); err != nil {
+		t.Fatal(err)
+	}
+	agScanOnce(t, p, home)
+	if got := p.Problems(context.Background()); len(got) != 0 {
+		t.Fatalf("problems without the database = %v", got)
+	}
+}
+
+// What the database tells counts also when the transcript cannot be read.
+func TestAntigravityUnreadableTranscriptKeepsTheDatabase(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "conv-1.db")
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	writeAntigravityDB(t, db, agTestStep{idx: 2, at: at, model: "gemini-4-neon", genUsage: agTestUsageID(100, 0, 5, 10, "resp-1")})
+	// A folder in its place cannot be read as a file.
+	source := agSource{ID: "conv-1", Path: db, Transcript: t.TempDir(), DB: db}
+	records, _, readable := parseAntigravityConversation(context.Background(), source)
+	if len(records) != 1 || readable {
+		t.Fatalf("records = %+v, readable = %v", records, readable)
 	}
 }
 
@@ -599,7 +643,7 @@ func TestAntigravityWorkerStepLabelIsTheSameEitherWay(t *testing.T) {
 	)
 	labels := func(source agSource) map[int64]string {
 		t.Helper()
-		records, _, _, _ := parseAntigravityConversation(context.Background(), source)
+		records, _, _ := parseAntigravityConversation(context.Background(), source)
 		out := map[int64]string{}
 		for _, r := range records {
 			if r.StepIndex != nil && r.SelectedModel != nil {

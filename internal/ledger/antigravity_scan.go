@@ -95,24 +95,26 @@ const antigravityParserVersion = 8
 // fingerprint stats the conversation's files; ok is false when one could not
 // be checked.
 func (s agSource) fingerprint() (agFingerprint, bool) {
-	ok := true
+	missing, ok := [2]int64{-1, 0}, true
 	stat := func(path string) [2]int64 {
 		if path == "" {
-			return [2]int64{-1, 0}
+			return missing
 		}
 		st, err := os.Stat(path)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if errors.Is(err, fs.ErrNotExist) {
+			return missing
+		}
+		if err != nil {
 			ok = false
 			return [2]int64{}
-		}
-		// An empty file is as good as none: reading a database can leave an
-		// empty log beside it.
-		if err != nil || st.Size() == 0 {
-			return [2]int64{-1, 0}
 		}
 		return [2]int64{st.Size(), st.ModTime().UnixNano()}
 	}
 	fp := agFingerprint{Parser: antigravityParserVersion, Transcript: stat(s.Transcript), DB: stat(s.DB), WAL: stat(s.DB + "-wal")}
+	if fp.WAL[0] == 0 {
+		// An empty log is as good as none: reading a database can leave one.
+		fp.WAL = missing
+	}
 	return fp, ok
 }
 
@@ -121,21 +123,20 @@ func (s agSource) fingerprint() (agFingerprint, bool) {
 // hold. Those are a conversation run by another agent, which has no
 // transcript, and the start of a long conversation, which Antigravity trims
 // from the transcript. invalid counts the transcript lines that are not
-// JSON. A later read may give better records when readable is false, as a file
-// could not be read, or unfinished is set, as the transcript's last line may
-// still be being written.
-func parseAntigravityConversation(ctx context.Context, source agSource) (records []AntigravityRecord, invalid int, readable, unfinished bool) {
+// JSON. readable is false when a file could not be read, so a later read may
+// give better records.
+func parseAntigravityConversation(ctx context.Context, source agSource) (records []AntigravityRecord, invalid int, readable bool) {
 	session := hashText(source.ID)
 	conv, readable := readConversationDB(ctx, source.DB)
 	fromDB := agDatabaseRecords(conv, session)
 	if source.Transcript == "" {
-		return fromDB, 0, readable, false
+		return fromDB, 0, readable
 	}
 	data, err := os.ReadFile(source.Transcript)
 	if err != nil {
-		return nil, 0, false, false
+		return fromDB, 0, false
 	}
-	events, invalid, unfinished := readAntigravityEvents(data)
+	events, invalid := readAntigravityEvents(data)
 	records = parseAntigravityTranscript(session, conv, events)
 	covered := make(map[string]bool, len(records))
 	for _, record := range records {
@@ -146,7 +147,7 @@ func parseAntigravityConversation(ctx context.Context, source agSource) (records
 			records = append(records, record)
 		}
 	}
-	return records, invalid, readable, unfinished
+	return records, invalid, readable
 }
 
 // scanAntigravity imports the conversations that changed since they were last
@@ -167,7 +168,7 @@ func scanAntigravity(ctx context.Context, db *ledgerDB, geminiHome string) (scan
 		fingerprint, checked := source.fingerprint()
 		last := known[source.Path]
 		fingerprint.Retry = last.Retry
-		if checked && last == fingerprint && (last.Retry == 0 || now.Unix() < last.Retry) {
+		if last == fingerprint && (last.Retry == 0 || now.Unix() < last.Retry) {
 			fingerprints[source.Path] = last
 			scan.UnchangedSources++
 			if last.Retry != 0 {
@@ -175,15 +176,13 @@ func scanAntigravity(ctx context.Context, db *ledgerDB, geminiHome string) (scan
 			}
 			continue
 		}
-		records, invalid, readable, unfinished := parseAntigravityConversation(ctx, source)
+		records, invalid, readable := parseAntigravityConversation(ctx, source)
 		fingerprint.Retry = 0
-		if !readable {
+		if !readable || !checked {
 			fingerprint.Retry = now.Add(antigravityRetry).Unix()
 			scan.issue(antigravityUnreadable)
 		}
-		if checked && !unfinished {
-			fingerprints[source.Path] = fingerprint
-		}
+		fingerprints[source.Path] = fingerprint
 		scan.FilesProcessed++
 		scan.InvalidLines += invalid
 		scan.Observations += len(records)

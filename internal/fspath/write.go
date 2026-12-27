@@ -67,9 +67,10 @@ var heldWait = 5 * time.Second
 // WhileHeld runs action again while Windows refuses it a file that another
 // program holds: one that was just written is often looked through first, for a
 // moment.
-func WhileHeld(action func() error) error { return whileHeld(heldWait, action) }
+func WhileHeld(action func() error) error { return WhileHeldFor(heldWait, action) }
 
-func whileHeld(wait time.Duration, action func() error) error {
+// WhileHeldFor is WhileHeld with a wait of its own.
+func WhileHeldFor(wait time.Duration, action func() error) error {
 	deadline := time.Now().Add(wait)
 	for {
 		err := action()
@@ -99,7 +100,7 @@ const briefWait = 500 * time.Millisecond
 func OpenBriefly(path string) (*os.File, error) { return openHeld(briefWait, path) }
 
 func openHeld(wait time.Duration, path string) (file *os.File, err error) {
-	err = whileHeld(wait, func() error {
+	err = WhileHeldFor(wait, func() error {
 		file, err = os.Open(path)
 		return err
 	})

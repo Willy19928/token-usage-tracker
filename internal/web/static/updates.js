@@ -1,5 +1,6 @@
 (() => {
   let status = null;
+  let answers = true; // whether the service told its status when it was last asked
   let pending = ""; // the action the service is asked for
   let timer;
   let initialVersion;
@@ -8,31 +9,35 @@
   const busy = () => ["downloading", "installing"].includes(status?.phase);
   const dialog = $("#updateDialog");
 
+  function statusText() {
+    if (pending === "check") return t("update.checking");
+    if (!answers) return t(busy() ? "update.reconnecting" : "update.unavailable");
+    if (!status) return "";
+    const phase = status.checking ? "checking" : busy() || ["rolled_back", "failed"].includes(status.phase) ? status.phase : status.available ? "available" : status.error ? "checkFailed" : status.phase === "updated" ? "updated" : status.latest_version ? "latestAlready" : "unchecked";
+    return t(`update.${phase}`, { version: status.latest_version }) + (phase === "failed" && status.backup ? ` ${t("update.backup")}` : "");
+  }
+
   function render() {
-    if (!status) {
-      for (const id of ["#autoCheckUpdates", "#checkUpdates", "#updateDownloadDir", "#saveUpdateDirectory", "#resetUpdateDirectory", "#openUpdateDirectory"]) $(id).disabled = Boolean(pending);
-      return;
-    }
+    const locked = Boolean(pending) || busy();
+    $("#autoCheckUpdates").disabled = Boolean(pending);
+    $("#checkUpdates").disabled = locked || Boolean(status?.checking);
+    $("#installUpdate").disabled = locked || directoryDirty || !status?.available || !status.can_install || status.checking;
+    $("#updateDownloadDir").disabled = $("#resetUpdateDirectory").disabled = locked;
+    $("#saveUpdateDirectory").disabled = locked || !directoryDirty;
+    $("#openUpdateDirectory").disabled = Boolean(pending) || directoryDirty || !status?.can_open_download_dir;
+    $("#copyUpdateDirectory").disabled = directoryDirty || !status?.download_dir;
+    $("#updateStatus").textContent = statusText();
+    if (!status) return;
     $("#updateCurrent").textContent = `v${status.current_version}`;
     $("#updateLatest").textContent = status.latest_version ? `v${status.latest_version}` : "—";
     $("#autoCheckUpdates").checked = status.auto_check;
-    $("#autoCheckUpdates").disabled = pending;
-    $("#checkUpdates").disabled = pending || status.checking || busy();
-    $("#installUpdate").disabled = directoryDirty || pending || status.checking || busy() || !status.available || !status.can_install;
     if (!directoryDirty) $("#updateDownloadDir").value = status.download_dir || "";
-    $("#updateDownloadDir").disabled = pending || busy();
-    $("#saveUpdateDirectory").disabled = pending || busy() || !directoryDirty;
-    $("#resetUpdateDirectory").disabled = pending || busy();
-    $("#openUpdateDirectory").disabled = pending || directoryDirty || !status.can_open_download_dir;
-    $("#copyUpdateDirectory").disabled = !status.download_dir || directoryDirty;
     $("#updateLastDownload").classList.toggle("hidden", !status.last_download);
     $("#updateLastDownload").textContent = status.last_download ? t("update.lastDownload", {path: status.last_download}) : "";
     $("#updateDirectoryHint").textContent = t(directoryDirty ? "update.directoryUnsaved" : "update.directoryHint");
     // Only relevant when there is something to install; next to "updated" or
     // "latest already" it would contradict the status line.
     $("#updatePortable").classList.toggle("hidden", status.can_install || !status.available);
-    const phase = status.checking || pending === "check" ? "checking" : busy() || ["rolled_back", "failed"].includes(status.phase) ? status.phase : status.available ? "available" : status.phase === "updated" ? "updated" : status.error ? "checkFailed" : status.latest_version ? "latestAlready" : "unchecked";
-    $("#updateStatus").textContent = t(`update.${phase}`, { version: status.latest_version });
     $("#updateError").textContent = serverText(status.error) || "";
     $("#updateError").classList.toggle("hidden", !status.error);
     if (/^https:\/\/github\.com\/Willy19928\/token-usage-tracker\/releases(?:\/tag\/v\d+\.\d+\.\d+)?$/.test(status.release_url)) $("#updateReleaseLink").href = status.release_url;
@@ -53,12 +58,14 @@
       const next = await api("/api/v1/updates");
       if (requestGeneration !== generation || pending) return;
       status = next;
+      answers = true;
       initialVersion ||= status.current_version;
       if (initialVersion !== status.current_version && status.phase === "updated") { location.reload(); return; }
       render();
     } catch {
       if (requestGeneration !== generation || pending) return;
-      $("#updateStatus").textContent = t(busy() ? "update.reconnecting" : "update.unavailable");
+      answers = false;
+      render();
     } finally { schedule(); }
   }
 
@@ -70,16 +77,24 @@
     generation++;
     pending = endpoint;
     render();
+    let failed = false;
     try {
       status = await send(`/api/v1/updates/${endpoint}`, body);
+      answers = true;
       if (endpoint === "preferences" && Object.hasOwn(body, "download_dir")) { directoryDirty = false; toast(t("update.directorySaved")); }
     } catch (error) {
+      failed = true;
       if (status && endpoint === "preferences") status.auto_check = previousAutoCheck;
       // Installing stops the service, which can cut the answer off; an answer
       // that refuses starts nothing.
       if (status && endpoint === "install" && !error.status) status.phase = "installing";
       toast(error.message, true);
-    } finally { pending = ""; render(); schedule(); }
+    }
+    pending = "";
+    render();
+    // What went wrong is part of the status too, such as of a check.
+    if (failed) await refresh();
+    else schedule();
   }
 
   ["#updateButton", "#reviewUpdate"].forEach((id) => $(id).addEventListener("click", () => { openDialog(dialog); refresh(); }));

@@ -23,9 +23,9 @@ type Scanner struct {
 	Now   func() time.Time
 	mu    sync.Mutex
 	busy  atomic.Bool
-	// pointsUnreadable are the sessions with a read file found nowhere, and
-	// where that was.
-	pointsUnreadable map[string]string
+	// pointsUnreadable are the sessions with read files found nowhere, and
+	// where those were.
+	pointsUnreadable map[string][]string
 	// refused are the files that need a rebuild, as they were when read.
 	refused map[string]fileVersion
 	// pending are the files that did not show yet where their own records
@@ -78,7 +78,7 @@ func (s *Scanner) Scan(ctx context.Context, homes []string, rebuild bool) (ScanR
 		s.pointsUnreadable, s.refused, s.pending = nil, nil, nil
 	}
 	pass := scanPass{Scanner: s, result: ScanResult{Homes: len(homes)}, homeOf: map[string]string{}, waiting: map[string]bool{},
-		found: map[string]foundRollout{}, order: rolloutOrder{}, recounts: map[string]string{}}
+		found: map[string]foundRollout{}, order: rolloutOrder{}, recounts: map[string]bool{}, grown: map[string]bool{}, results: map[string]fileScanResult{}}
 	var err error
 	for _, home := range homes {
 		if err = pass.scanHome(ctx, home); err != nil {
@@ -97,6 +97,10 @@ func (s *Scanner) Scan(ctx context.Context, homes []string, rebuild bool) (ScanR
 	if err == nil {
 		err = pass.failed
 	}
+	for _, file := range pass.results {
+		pass.result.add(file)
+	}
+	pass.result.EventsInserted = max(0, pass.result.EventsInserted) // Counting again can leave fewer.
 	pass.result.ElapsedMillis = time.Since(started).Milliseconds()
 	return pass.result, err
 }
@@ -110,12 +114,13 @@ type scanPass struct {
 	read   []string          // the homes read so far
 	// putOff are the files to read after others, in any home, and waiting the
 	// sessions they are of.
-	putOff  []putOffRollout
-	waiting map[string]bool
-	found   map[string]foundRollout // the files there are
-	order   rolloutOrder
-	// recounts are the sessions to count again, and the one each was forked from.
-	recounts map[string]string
+	putOff   []putOffRollout
+	waiting  map[string]bool
+	found    map[string]foundRollout // the files there are
+	order    rolloutOrder
+	recounts map[string]bool // the sessions to count again
+	grown    map[string]bool // those with a file something was added to
+	results  map[string]fileScanResult
 }
 
 type putOffRollout struct {
@@ -196,9 +201,7 @@ func (p *scanPass) scanRollout(ctx context.Context, rollout foundRollout, putsOf
 // scanPutOff reads the files put off, each after those of the session it goes on
 // from and after the ones of its own that were written before it.
 func (p *scanPass) scanPutOff(ctx context.Context) error {
-	slices.SortStableFunc(p.putOff, func(a, b putOffRollout) int {
-		return cmp.Compare(rolloutName(a.path), rolloutName(b.path))
-	})
+	p.sortPutOff(ctx)
 	left := map[string]int{} // the files left of a session
 	for _, rollout := range p.putOff {
 		left[rollout.session]++
@@ -220,6 +223,29 @@ func (p *scanPass) scanPutOff(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// sortPutOff puts the files put off of each session in the order they were
+// written. A session with one that cannot be read keeps the order of the names;
+// reading that one tells why.
+func (p *scanPass) sortPutOff(ctx context.Context) {
+	files := map[string][]store.SessionFileCursor{}
+	for _, rollout := range p.putOff {
+		files[rollout.session] = append(files[rollout.session], store.SessionFileCursor{Path: rollout.path})
+	}
+	place := map[string]int{}
+	for _, own := range files {
+		slices.SortStableFunc(own, func(a, b store.SessionFileCursor) int {
+			return strings.Compare(rolloutName(a.Path), rolloutName(b.Path))
+		})
+		_, _ = p.order.sort(ctx, own)
+		for i, file := range own {
+			place[file.Path] = i
+		}
+	}
+	slices.SortStableFunc(p.putOff, func(a, b putOffRollout) int {
+		return cmp.Or(strings.Compare(a.session, b.session), cmp.Compare(place[a.path], place[b.path]))
+	})
 }
 
 // saveSessions keeps what a home's state database tells of its sessions, and

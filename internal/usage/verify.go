@@ -338,7 +338,7 @@ func (f *fileScan) reanchor(ctx context.Context) (bool, error) {
 			f.cursor.Model = firstNonEmpty(state.Model, cursor.Model)
 			f.cursor.ServiceTier, f.cursor.SettingsModel = state.ServiceTier, state.SettingsModel
 			// The rest of what is known of a rewrite is of the part cut away.
-			f.cursor.Rewrite.MetaAt = state.Rewrite.MetaAt
+			f.cursor.Rewrite.MetaAt, f.cursor.Rewrite.Reanchored = state.Rewrite.MetaAt, true
 			return true, nil
 		}
 	}

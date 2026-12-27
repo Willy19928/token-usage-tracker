@@ -296,13 +296,12 @@ func parseClaudeEntry(e jsValue, file string, line int64) ([]ClaudeRecord, error
 
 // readClaudeTranscript returns the records of a transcript's lines and how
 // many usage lines could not be read. ok is false when the file could not be
-// read. A last line without a line end counts once it is whole JSON;
-// otherwise it may still be being written, and unfinished is set so the file
-// is read again even if it does not change.
-func readClaudeTranscript(file string) (records []ClaudeRecord, invalid int, ok, unfinished bool) {
+// read. A last line without a line end counts once it is whole JSON; until
+// then it may still be being written.
+func readClaudeTranscript(file string) (records []ClaudeRecord, invalid int, ok bool) {
 	data, err := os.ReadFile(file)
 	if err != nil {
-		return nil, 0, false, false
+		return nil, 0, false
 	}
 	lines := bytes.Split(data, []byte("\n"))
 	last := len(lines) - 1
@@ -313,9 +312,7 @@ func readClaudeTranscript(file string) (records []ClaudeRecord, invalid int, ok,
 		}
 		value, err := parseJS(text)
 		if err != nil {
-			if index == last {
-				unfinished = true
-			} else {
+			if index != last {
 				invalid++
 			}
 			continue
@@ -327,5 +324,5 @@ func readClaudeTranscript(file string) (records []ClaudeRecord, invalid int, ok,
 		}
 		records = append(records, parsed...)
 	}
-	return records, invalid, true, unfinished
+	return records, invalid, true
 }

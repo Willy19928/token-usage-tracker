@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
@@ -123,7 +124,7 @@ var dimensionColumns = map[string]string{
 	"source":     "e.source",
 	"agent_type": "e.agent_type",
 	"project":    "e.project_path",
-	"thread":     "e.thread_title",
+	"thread":     "e.session_id", // whose names Breakdown looks up
 	"confidence": "e.confidence",
 	"provenance": "e.provenance",
 }
@@ -144,12 +145,50 @@ func (s *Store) Breakdown(ctx context.Context, filter model.Filter, dimension st
 	}
 	column := dimensionColumns[dimension]
 	where, args := canonicalWhere(filter)
-	return sqlitedb.Collect(ctx, s.reader(), func(rows *sql.Rows, item *model.BreakdownItem) error {
+	items, err := sqlitedb.Collect(ctx, s.reader(), func(rows *sql.Rows, item *model.BreakdownItem) error {
 		err := rows.Scan(row(&item.Key, tokenDest(&item.Usage), &item.Events, &item.Sessions, modeDest(&item.Modes))...)
 		item.Modes.Complete(item.Usage)
 		return err
 	}, `SELECT COALESCE(NULLIF(`+column+`,''),'`+model.Unknown+`') AS item,`+tokenSumSQL+`,COUNT(*),COUNT(DISTINCT NULLIF(e.session_id,'')),`+modeSumSQL+`
 		FROM usage_events e WHERE `+where+` GROUP BY item ORDER BY SUM(e.total_tokens) DESC,item`, args...)
+	if err != nil || dimension != "thread" {
+		return items, err
+	}
+	return s.byName(ctx, items)
+}
+
+// byName adds up what was used by conversations of the same name: the one a
+// conversation has now, or had when it was counted if it has none.
+func (s *Store) byName(ctx context.Context, sessions []model.BreakdownItem) ([]model.BreakdownItem, error) {
+	names := map[string]string{}
+	if err := sqlitedb.Each(ctx, s.reader(), func(rows *sql.Rows) error {
+		var id, name string
+		err := rows.Scan(&id, &name)
+		names[id] = name
+		return err
+	}, `SELECT session_id,title FROM sessions WHERE title<>'' UNION ALL
+		SELECT session_id,MAX(thread_title) FROM usage_events
+		WHERE session_id NOT IN (SELECT session_id FROM sessions WHERE title<>'') GROUP BY session_id`); err != nil {
+		return nil, err
+	}
+	var items []model.BreakdownItem
+	place := map[string]int{}
+	for _, session := range sessions {
+		name := cmp.Or(names[session.Key], model.Unknown)
+		i, found := place[name]
+		if !found {
+			i = len(items)
+			place[name] = i
+			items = append(items, model.BreakdownItem{Key: name})
+		}
+		item := &items[i]
+		item.Usage, item.Modes = item.Usage.Add(session.Usage), item.Modes.Plus(session.Modes)
+		item.Events, item.Sessions = item.Events+session.Events, item.Sessions+session.Sessions
+	}
+	slices.SortFunc(items, func(a, b model.BreakdownItem) int {
+		return cmp.Or(cmp.Compare(b.Usage.Total, a.Usage.Total), cmp.Compare(a.Key, b.Key))
+	})
+	return items, nil
 }
 
 // Dimensions returns only distinct filter values. The dashboard uses this
@@ -289,7 +328,8 @@ func (s *Store) WalkEvents(ctx context.Context, filter model.Filter, fn func(mod
 		item.ServiceMode = item.ServiceMode.Normalized()
 		return fn(item)
 	}, `SELECT e.id,e.usage_at,e.local_date,e.local_hour,e.observed_at,e.machine_id,
-		e.session_id,e.turn_id,e.model,e.source,e.agent_type,e.project_path,e.thread_title,
+		e.session_id,e.turn_id,e.model,e.source,e.agent_type,e.project_path,
+		COALESCE(NULLIF((SELECT title FROM sessions WHERE session_id=e.session_id),''),e.thread_title),
 		`+tokenSQL+`,e.provenance,e.confidence,e.codex_home,e.service_mode,e.service_tier,e.mode_source
 		FROM usage_events e WHERE `+where+` ORDER BY e.usage_at DESC,e.observed_at DESC,e.id DESC`, args...)
 }

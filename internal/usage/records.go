@@ -146,15 +146,10 @@ func readSelectiveRecord(reader *bufio.Reader, maxRelevant int) (record []byte, 
 				kept = nil
 			}
 		}
-		if relevant && decided && !tooLarge && len(kept) > maxRelevant {
-			tooLarge = true
-			kept = nil
-		}
 		if err == nil {
-			complete = true
 			record = bytes.TrimSuffix(kept, []byte{'\n'})
 			record = bytes.TrimSuffix(record, []byte{'\r'})
-			return record, consumed, complete, tooLarge, nil
+			return record, consumed, true, tooLarge, nil
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
@@ -171,11 +166,10 @@ func readSelectiveRecord(reader *bufio.Reader, maxRelevant int) (record []byte, 
 			}
 			// JSONL writers can finish a valid final line without '\n'. It is
 			// complete only when the JSON itself is syntactically complete.
-			if relevant && !tooLarge && json.Valid(bytes.TrimSpace(kept)) {
-				complete = true
-				return bytes.TrimSpace(kept), consumed, true, false, io.EOF
+			if last := bytes.TrimSpace(kept); json.Valid(last) {
+				return last, consumed, true, false, io.EOF
 			}
-			return nil, consumed, false, tooLarge, io.EOF
+			return nil, consumed, false, false, io.EOF
 		}
 		return nil, consumed, false, tooLarge, err
 	}

@@ -60,15 +60,19 @@ type fileScan struct {
 	// recount asks for the file's conversation to be counted again, and
 	// recounting is set while it is.
 	recount, recounting bool
-	placed              bool // whether it was checked that no later file was read
-	order               rolloutOrder
-	reported            model.TokenUsage // the counter the file reported last
+	// keeps is set when what was counted stays although the file's rules or
+	// the file itself changed since.
+	keeps    bool
+	placed   bool // whether it was checked that no later file was read
+	order    rolloutOrder
+	reported model.TokenUsage // the counter the file reported last
 
-	turnBaselines    map[string]bool   // turns whose recorded usage the cursor is past
-	pointsReady      map[string]bool   // sessions whose earlier points are recorded
-	pointsUnreadable map[string]string // sessions with a read file found nowhere in this process, and where that was
-	lastPlan         store.TurnPlan    // the turn plan recorded last, to skip repeats
-	lastTurnMode     turnTier          // the turn and tier recorded last, to skip repeats
+	turnBaselines    map[string]bool     // turns whose recorded usage the cursor is past
+	began            map[string]int64    // the starts told by the turns read now
+	pointsReady      map[string]bool     // sessions whose earlier points are recorded
+	pointsUnreadable map[string][]string // sessions with read files found nowhere in this process, and where those were
+	lastPlan         store.TurnPlan      // the turn plan recorded last, to skip repeats
+	lastTurnMode     turnTier            // the turn and tier recorded last, to skip repeats
 }
 
 type turnTier struct{ turn, tier string }
@@ -97,7 +101,7 @@ func (e *putOffError) Error() string {
 
 func (p *scanPass) newFileScan(rollout foundRollout) *fileScan {
 	return &fileScan{now: p.Now, home: rollout.home, path: rollout.path, meta: rollout.meta, order: p.order, turnBaselines: map[string]bool{},
-		pointsReady: map[string]bool{}, pointsUnreadable: map[string]string{}}
+		began: map[string]int64{}, pointsReady: map[string]bool{}, pointsUnreadable: map[string][]string{}}
 }
 
 // scanFile reads what was added to a rollout. With putsOff it can return a
@@ -127,10 +131,11 @@ func (p *scanPass) scanFile(ctx context.Context, rollout foundRollout, putsOff b
 	}
 	// Kept only once the transaction that looked for the files commits.
 	p.pointsUnreadable = f.pointsUnreadable
-	if f.recount && f.cursor.SessionID != "" {
-		p.recounts[f.cursor.SessionID] = f.cursor.ForkedFromID
+	if session := f.cursor.SessionID; session != "" {
+		p.recounts[session] = p.recounts[session] || f.recount
+		p.grown[session] = p.grown[session] || f.result.Records > 0
 	}
-	p.result.add(f.result)
+	p.results[key] = f.result
 	return nil
 }
 
@@ -210,7 +215,7 @@ func (f *fileScan) scan(ctx context.Context) (err error) {
 	if err := f.saveCursor(ctx); err != nil {
 		return err
 	}
-	if !f.exists {
+	if opens {
 		if err := f.store.MarkBackfilled(ctx, f.path, store.BackfillModes); err != nil {
 			return err
 		}

@@ -273,11 +273,11 @@ func TestFilesAreReadAfterTheOnesTheyGoOnFrom(t *testing.T) {
 			l.check(t, "read again", false, c.want)
 			l.check(t, "rebuilt", true, c.want)
 			if name == "gone" {
-				// What it repeated stays, but the next fork finds the parent's.
+				// What it repeats is only told now.
 				l.write(t, 1, "01", historyParent, parent...)
-				l.check(t, "with the parent back", false, c.want+1150)
+				l.check(t, "with the parent back", false, 1250)
 				l.write(t, 0, "05", third, fork(third, historyParent, third, historyCount("05:01", 1150, 150))...)
-				l.check(t, "forked once more", false, c.want+1150)
+				l.check(t, "forked once more", false, 1250)
 			}
 		})
 	}

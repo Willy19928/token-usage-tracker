@@ -302,3 +302,50 @@ func TestTransactionPreservesOrRestoresAllData(t *testing.T) {
 		})
 	}
 }
+
+// Nothing was replaced when the backup cannot be made, so none is left. One that
+// was made stays when it cannot be put back.
+func TestOnlyBackupsWithSomethingToPutBackAreKept(t *testing.T) {
+	for _, c := range []struct {
+		label, failing, step string
+		kept                 bool
+	}{
+		{"the program cannot be backed up", "previous-program", "備份目前的程式", false},
+		{"the data cannot be backed up", "backup-1", "備份資料", false},
+		{"nothing can be put back", "installed", "替換程式", true},
+	} {
+		t.Run(c.label, func(t *testing.T) {
+			dir, run := t.TempDir(), t.TempDir()
+			exe, candidate, config, db := filepath.Join(dir, "installed"), filepath.Join(run, "candidate"), filepath.Join(dir, "config.json"), filepath.Join(dir, "usage.sqlite")
+			for _, path := range []string{exe, candidate, config, db} {
+				if err := os.WriteFile(path, []byte(path), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			digest, err := Digest(candidate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nothing := func() error { return nil }
+			tx := Transaction{Directory: run, Candidate: candidate, Executable: exe, Digest: digest, DataFiles: []string{config, db}, Stop: nothing, Start: nothing, Healthy: nothing,
+				Copy: func(from, to string) error {
+					if filepath.Base(to) == c.failing {
+						return errors.New("disk error")
+					}
+					data, err := os.ReadFile(from)
+					if err != nil {
+						return err
+					}
+					return os.WriteFile(to, data, 0o600)
+				}}
+			phase, err := tx.Run()
+			if phase != "failed" || err == nil || !strings.Contains(err.Error(), c.step) {
+				t.Fatalf("%s, %v", phase, err)
+			}
+			left, err := filepath.Glob(filepath.Join(run, "*"))
+			if err != nil || hasBackup(run) != c.kept || !c.kept && len(left) != 1 {
+				t.Fatalf("left %v, %v", left, err)
+			}
+		})
+	}
+}

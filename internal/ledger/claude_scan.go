@@ -117,12 +117,17 @@ func readClaudeHomes(homes []string, known map[string]claudeFingerprint) claudeR
 			r.scan.UnchangedSources++
 			continue
 		}
-		records, invalid, read, unfinished := readClaudeTranscript(file)
+		records, invalid, read := readClaudeTranscript(file)
 		if !read {
+			// It is tried again with every scan, which has nothing to save
+			// until it can be read.
+			if last, ok := known[hash]; ok {
+				r.fingerprints[hash] = last
+			}
 			continue
 		}
 		r.reread[hash] = true
-		if checked && !unfinished {
+		if checked {
 			r.fingerprints[hash] = fingerprint
 		}
 		r.scan.FilesProcessed++
@@ -157,16 +162,8 @@ func scanClaude(ctx context.Context, db *ledgerDB, homes []string) (scanned, err
 	if _, err := db.state(ctx, "source-fingerprints", &known); err != nil {
 		return scanned{}, err
 	}
-	var issues map[string][]string
-	if _, err := db.state(ctx, claudeIssues, &issues); err != nil {
-		return scanned{}, err
-	}
 	read := readClaudeHomes(homes, known)
 	idle := read.scan.FilesProcessed == 0 && maps.Equal(read.fingerprints, known)
-	for source := range issues {
-		// One not read to its end has no fingerprint to miss once it is gone.
-		idle = idle && read.live[source]
-	}
 	return saveScan(ctx, db, &read.scan, read.fingerprints, idle, func(tx *sql.Tx) error { return read.save(ctx, tx) })
 }
 

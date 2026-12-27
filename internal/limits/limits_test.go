@@ -561,7 +561,7 @@ func TestClaudeCollectorRefreshesAndPreservesLogin(t *testing.T) {
 
 // A reply that names no limit is no reading: the pass fails, and what was read
 // before stays as it was.
-func TestClaudeReplyWithoutLimitsIsAnError(t *testing.T) {
+func TestClaudeReplyThatSaysNothingOfLimitsIsAnError(t *testing.T) {
 	st := openTestStore(t)
 	dir := t.TempDir()
 	now := time.Date(2026, 11, 8, 6, 0, 0, 0, time.UTC)
@@ -585,7 +585,7 @@ func TestClaudeReplyWithoutLimitsIsAnError(t *testing.T) {
 	}
 	before, _ := st.Windows(context.Background(), Claude)
 	now = now.Add(10 * time.Minute)
-	for _, reply = range []string{`{}`, `{"error":{"type":"overloaded_error"}}`, `{"limits":[]}`, `{"five_hour":null,"seven_day":null}`} {
+	for _, reply = range []string{`{}`, `{"error":{"type":"overloaded_error"}}`, `{"limits":null}`, `{"limits":[{"percent":5}]}`} {
 		if err := collector.Collect(context.Background()); err == nil {
 			t.Errorf("%s counted as a reading", reply)
 		}
@@ -594,6 +594,20 @@ func TestClaudeReplyWithoutLimitsIsAnError(t *testing.T) {
 		}
 		if latest, _ := st.Latest(context.Background(), Claude, now); len(latest) != 1 {
 			t.Errorf("%s took the limits away: %+v", reply, latest)
+		}
+	}
+	for _, none := range []string{`{"limits":[]}`, `{"five_hour":null,"seven_day":null}`} {
+		for _, reply = range []string{`{"five_hour":{"utilization":35,"resets_at":"2026-11-08T10:20:00Z"}}`, none} {
+			now = now.Add(10 * time.Minute)
+			if err := collector.Collect(context.Background()); err != nil {
+				t.Fatalf("%s: %v", reply, err)
+			}
+		}
+		if latest, _ := st.Latest(context.Background(), Claude, now); len(latest) != 0 {
+			t.Errorf("%s left limits: %+v", none, latest)
+		}
+		if after, _ := st.Windows(context.Background(), Claude); len(after) != 1 {
+			t.Errorf("%s took the windows away: %+v", none, after)
 		}
 	}
 }

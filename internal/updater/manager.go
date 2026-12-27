@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,7 @@ type Status struct {
 	Phase              string    `json:"phase"`
 	Error              string    `json:"error,omitempty"`
 	Target             string    `json:"target_version,omitempty"`
+	Backup             bool      `json:"backup"` // of an update that failed
 }
 type Result struct {
 	PID     int       `json:"pid"`
@@ -93,7 +95,8 @@ func (m *Manager) save() error {
 	return WriteJSON(m.file(), saved{AutoCheck: m.status.AutoCheck, CheckedAt: m.status.CheckedAt, Release: m.release, DownloadDir: m.status.CustomDownloadDir, LastDownload: m.status.LastDownload})
 }
 
-// WorkDir holds a folder of its own, run-*, for each update.
+// WorkDir holds a folder of its own, run-*, for each update, and as kept-* those
+// with the backup of one that could not be put back.
 func WorkDir(stateDir string) string { return filepath.Join(stateDir, ".token-usage-updates") }
 
 // ResultPath is where the update in progress, or the last one, is recorded.
@@ -135,6 +138,7 @@ func (m *Manager) Status() Status {
 		}
 	}
 	m.status.Phase = s.Phase
+	s.Backup = s.Phase == "failed" && slices.ContainsFunc(foldersIn(WorkDir(m.stateDir), ""), hasBackup)
 	return s
 }
 func busy(phase string) bool { return phase == "downloading" || phase == "installing" }
@@ -159,8 +163,9 @@ func (m *Manager) current(r Result) bool {
 }
 
 // helperStartTimeout bounds the hand-off from this server to the update
-// helper, which records "installing" under its own PID as soon as it starts.
-const helperStartTimeout = 2 * time.Minute
+// helper, which records "installing" under its own PID as soon as it starts:
+// copying it and starting it can each wait for a held file (WhileHeld).
+const helperStartTimeout = 3 * time.Minute
 
 // abandoned reports a hand-off the helper never took over: the result still
 // carries this server's PID long after it started the helper.
@@ -211,6 +216,7 @@ func (m *Manager) checkDue(now time.Time) bool {
 }
 
 func (m *Manager) Run(ctx context.Context) {
+	m.removeOldDownloads()
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
@@ -277,17 +283,26 @@ func (m *Manager) prepare(ctx context.Context, r Release) (err error) {
 	if err != nil {
 		return err
 	}
-	downloadPath := filepath.Join(downloadRun, m.asset)
-	digest, err := download(ctx, m.client, r, m.asset, downloadPath)
-	if err != nil {
+	discard := func() {
 		removeTree(downloadRun)
 		if temporary {
 			removeEmptyDir(downloadDir)
 		}
+	}
+	downloadPath := filepath.Join(downloadRun, m.asset)
+	digest, err := download(ctx, m.client, r, m.asset, downloadPath)
+	if err != nil {
+		discard()
 		return err
+	}
+	if temporary {
+		defer discard()
 	}
 	m.mu.Lock()
 	m.status.LastDownload = downloadPath
+	if temporary {
+		m.status.LastDownload = ""
+	}
 	err = m.save()
 	m.mu.Unlock()
 	if err != nil {
@@ -297,7 +312,8 @@ func (m *Manager) prepare(ctx context.Context, r Release) (err error) {
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return err
 	}
-	removeFinishedRuns(root)
+	keepBackups(root)
+	removeRuns(root, "run-")
 	dir, err := os.MkdirTemp(root, "run-")
 	if err != nil {
 		return err
@@ -312,20 +328,11 @@ func (m *Manager) prepare(ctx context.Context, r Release) (err error) {
 		name += ".exe"
 	}
 	path := filepath.Join(dir, name)
-	err = stageDownload(downloadPath, path, digest)
-	if temporary {
-		removeTree(downloadRun)
-		removeEmptyDir(downloadDir)
-		m.mu.Lock()
-		m.status.LastDownload = ""
-		saveErr := m.save()
-		m.mu.Unlock()
-		if err == nil {
-			err = saveErr
-		}
-	}
-	if err != nil {
+	if err = stageDownload(downloadPath, path, digest); err != nil {
 		return err
+	}
+	if temporary {
+		discard() // The helper stops this program before prepare returns.
 	}
 	version := strings.TrimPrefix(r.Tag, "v")
 	if err = WriteResult(m.stateDir, Result{Phase: "installing", Target: version}); err != nil {

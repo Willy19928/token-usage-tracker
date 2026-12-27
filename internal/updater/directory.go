@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"time"
 
 	"tokenusage/internal/fspath"
 )
@@ -106,18 +107,51 @@ func stageDownload(source, destination, digest string) error {
 	return Verify(destination, digest)
 }
 
-// removeFinishedRuns deletes the working folders of earlier updates, with the
-// backups they kept. No update may be in progress.
-func removeFinishedRuns(root string) {
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return
-	}
+// foldersIn returns the folders in dir whose names start with prefix.
+func foldersIn(dir, prefix string) (folders []string) {
+	entries, _ := os.ReadDir(dir)
 	for _, entry := range entries {
-		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "run-") {
-			continue
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), prefix) {
+			folders = append(folders, filepath.Join(dir, entry.Name()))
 		}
-		removeTree(filepath.Join(root, entry.Name()))
+	}
+	return folders
+}
+
+// removeRuns deletes the working folders of earlier updates whose names start
+// with prefix. No update may be in progress.
+func removeRuns(root, prefix string) {
+	for _, run := range foldersIn(root, prefix) {
+		removeTree(run)
+	}
+}
+
+// hasBackup reports whether an update that failed left its backup in run.
+func hasBackup(run string) bool {
+	_, err := os.Stat(filepath.Join(run, previousProgram))
+	return err == nil
+}
+
+// keepBackups sets the folders of failed updates with a backup apart: it can be
+// the only whole copy until a later update succeeds.
+func keepBackups(root string) {
+	for _, run := range foldersIn(root, "run-") {
+		if hasBackup(run) {
+			_ = os.Rename(run, filepath.Join(root, "kept-"+strings.TrimPrefix(filepath.Base(run), "run-")))
+		}
+	}
+}
+
+// removeOldDownloads deletes what updates that were cut off, and earlier
+// versions, left in the default download folder. An update of another
+// installation can be using it now.
+func (m *Manager) removeOldDownloads() {
+	dir := m.status.DefaultDownloadDir
+	for _, download := range foldersIn(dir, "token-usage-v") {
+		if info, err := os.Stat(download); err == nil && time.Since(info.ModTime()) > time.Hour {
+			removeTree(download)
+			removeEmptyDir(dir)
+		}
 	}
 }
 
@@ -208,14 +242,19 @@ func removeLegacyDownloadDir(dir, name string) {
 // update has finished: the new version is running ("updated") or the old one
 // was restored ("rolled_back"), and the helper that wrote the result has
 // exited. The automatic rollback has happened by then, so the backups have no
-// further use. A failed update keeps them for manual recovery.
+// further use. A failed update keeps them for manual recovery, until a later
+// one has succeeded.
 func (m *Manager) removeFinishedUpdate() {
 	result, ok := readResult(m.stateDir)
 	if !ok || (result.Phase != "updated" && result.Phase != "rolled_back") || processAlive(result.PID) {
 		return
 	}
-	removeFinishedRuns(WorkDir(m.stateDir))
-	removeEmptyDir(WorkDir(m.stateDir))
+	root := WorkDir(m.stateDir)
+	removeRuns(root, "run-")
+	if result.Phase == "updated" {
+		removeRuns(root, "kept-")
+	}
+	removeEmptyDir(root)
 }
 
 // removeEmptyDir removes a folder when it is empty. Synced folders such as

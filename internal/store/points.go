@@ -26,6 +26,23 @@ func pointKey(usage model.TokenUsage) string {
 		usage.Output, usage.ReasoningOutput, usage.Total)
 }
 
+// TurnEvidence and RequestEvidence spell a turn and a request that ended at
+// state as SessionEvidence does.
+func TurnEvidence(turn string) string { return "turn " + turn }
+
+func RequestEvidence(state, last model.TokenUsage) string {
+	return "request " + pointKey(state) + " " + pointKey(last)
+}
+
+// SessionEvidence is what the ledger has of a session that its files tell too:
+// the requests counted, by their token counts and their records, and the turns
+// they were made in.
+func (s *Store) SessionEvidence(ctx context.Context, session string) ([]string, error) {
+	return sqlitedb.Column[string](ctx, s.reader(), `SELECT 'request '||point||' '||last FROM session_points WHERE session_id=?1 AND last<>''
+		UNION SELECT 'response '||response_id FROM response_records WHERE session_id=?1
+		UNION SELECT 'turn '||turn_id FROM usage_events WHERE provenance='session_jsonl' AND session_id=?1 AND turn_id<>''`, session)
+}
+
 // RecordSessionPoint marks state as counted, and the request last that ended
 // there when last is not zero.
 func (s *Store) RecordSessionPoint(ctx context.Context, sessionID string, state, last model.TokenUsage) error {

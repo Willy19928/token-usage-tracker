@@ -32,7 +32,7 @@ func StartUpdateHelper(executable, job, stateDir string, managed bool) error {
 	args = append(args, "--", executable, "_apply-update", job)
 	output, err := exec.Command("systemd-run", args...).CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("啟動更新程式: %w: %s", err, strings.TrimSpace(string(output)))
+		return fmt.Errorf("systemd-run: %w: %s", err, strings.TrimSpace(string(output)))
 	}
 	return nil
 }

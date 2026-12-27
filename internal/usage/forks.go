@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"tokenusage/internal/model"
 )
@@ -44,6 +45,10 @@ type rolloutInspection struct {
 	// and copied holds every turn named before the fork's own records.
 	replayed bool
 	copied   map[string]bool
+	// lastAt is the time of the record read last, and rewritten is set for a
+	// file whose records may all have the time it was written anew.
+	lastAt    time.Time
+	rewritten bool
 }
 
 type ownedSettings struct {
@@ -77,7 +82,8 @@ func (in *rolloutInspection) persistedReplayOffset() int64 {
 // some turns have other IDs, one that started once the fork was open. Some
 // writers omit both explicit boundaries; for those files, the first total-last
 // snapshot establishes an implicit inherited baseline and the first
-// last_token_usage remains child usage.
+// last_token_usage remains child usage, once anything follows the history a fork
+// opens with.
 func inspectRollout(ctx context.Context, path string) (*rolloutInspection, error) {
 	in := &rolloutInspection{}
 	records, err := OpenRecords(ctx, path, 0, -1)
@@ -86,9 +92,14 @@ func inspectRollout(ctx context.Context, path string) (*rolloutInspection, error
 	}
 	defer records.Close()
 	for records.Next() {
-		if env, ok := records.envelope(); ok && in.read(env, records.Start, records.Offset) {
+		env, ok := records.envelope()
+		if !ok {
+			continue
+		}
+		if in.read(env, records.Start, records.Offset) {
 			return in, nil
 		}
+		in.lastAt, _ = parseTimestamp(env.Timestamp)
 	}
 	in.HeaderPending = records.Offset == 0
 	if records.Err == nil && !records.Partial {
@@ -181,6 +192,7 @@ func (in *rolloutInspection) ownFrom(offset int64, turn string) {
 // turnStarted reports whether a turn is the first of the fork's own.
 func (in *rolloutInspection) turnStarted(payload eventPayload, start int64) bool {
 	if rewriteTurn(payload.TurnID) {
+		in.rewritten = true
 		return false
 	}
 	opened, _ := parseTimestamp(in.MetaAt)
@@ -219,10 +231,17 @@ func (in *rolloutInspection) finalize() {
 		// A modern fork may be observed while its replay prefix is still being
 		// written. Keep it pending rather than exposing copied parent usage.
 		in.ReplayOffset, in.Baseline = 0, model.TokenUsage{}
-	case in.ReplayOffset == 0 && in.ForkedFromID != "" && in.implicitCandidate:
+	case in.ReplayOffset == 0 && in.ForkedFromID != "" && in.implicitCandidate && in.wentOn():
 		in.ReplayOffset, in.Baseline = in.implicitOffset, in.implicitBaseline
 		in.Implicit, in.copied = true, nil
 	}
+}
+
+// wentOn reports whether a fork holds more than the history it opened with,
+// which Codex writes at once: a boundary can still follow that.
+func (in *rolloutInspection) wentOn() bool {
+	opened, err := parseTimestamp(in.MetaAt)
+	return err != nil || in.rewritten || in.lastAt.Sub(opened) > time.Second
 }
 
 // copiedTurn notes a turn named before the fork's own records.

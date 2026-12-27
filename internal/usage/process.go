@@ -117,6 +117,7 @@ func (f *fileScan) event(ctx context.Context, env envelope, offset int64) error 
 			return err
 		}
 		enterTurn(cursor, payload.TurnID)
+		f.began[payload.TurnID] = payload.StartedAt
 		at, _ := parseTimestamp(env.Timestamp)
 		return f.applyThreadTier(ctx, payload.TurnID, recordTime(cursor, payload.TurnID, at))
 	case "thread_settings_applied":
@@ -262,6 +263,7 @@ func (f *fileScan) request(ctx context.Context, record responseUsageRecord, at s
 		return &recordError{err}
 	}
 	settleTimes(cursor, at)
+	written := f.written(record.TurnID, when)
 	when = recordTime(cursor, record.TurnID, when)
 	// The record names the turn it belongs to. A turn that opens with a
 	// compaction writes this record and its token_count before its own
@@ -289,6 +291,11 @@ func (f *fileScan) request(ctx context.Context, record responseUsageRecord, at s
 	inserted, err := f.store.RecordResponse(ctx, record.ThreadID, record.TurnID, record.ResponseID, u, total)
 	if err != nil {
 		return err
+	}
+	if inserted {
+		if err := f.checkPlace(ctx, written); err != nil {
+			return err
+		}
 	}
 	if !inserted || delta.IsZero() || (!reconciled && total.Total <= before.Total) {
 		f.result.Duplicates++
@@ -378,7 +385,7 @@ func (f *fileScan) compacted(ctx context.Context, env envelope) error {
 		return nil
 	}
 	if opening && payload.WindowNumber > 1 {
-		cursor.Rewrite.Rewritten = true
+		cursor.Rewrite.Rewritten, cursor.Rewrite.Window = true, payload.WindowNumber
 	}
 	settleTimes(cursor, env.Timestamp)
 	if record == nil || record.ResponseID == "" {

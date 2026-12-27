@@ -100,6 +100,20 @@ func TestPageLimitAccountsKeepTheirLook(t *testing.T) {
 	`)
 }
 
+// The limits of one account are told apart, in the color of the account.
+func TestPageLimitsOfAnAccountLookDifferent(t *testing.T) {
+	runPage(t, pageSource(t, "limitAccountIndex", "limitSeriesId", "drawLimitChart")+pageParts+`
+	const isUnknownAccount = (id) => !id, limitSegments = () => [], limitSeriesName = limitSeriesId, limitPercentValue = Number, limitPercent = String, measurementTimezone = "UTC";
+	const i18n = { formatNumber: String, formatDate: String, formatDateTime: String }, state = { limitsHiddenSeries: new Set() };
+	const series = [["a", "gemini"], ["a", "other"], ["b", "gemini"]].map(([account, key]) => ({ provider: "antigravity", account, key }));
+	const legend = {};
+	$(".limits-plot").addEventListener = () => {};
+	drawLimitChart({}, legend, series, 0, 864e5, { series }, () => {});
+	const looks = [...legend.innerHTML.matchAll(/class="limits-line ([^"]*)"[^>]*?(?:stroke-dasharray="([^"]*)")?>/g)].map((match) => [match[1], match[2] || ""]);
+	check("looks", looks, [["antigravity", ""], ["antigravity", "6 4"], ["antigravity shade-1", "6 4"]]);
+	`)
+}
+
 // A limit that is not running yet has no reset time to tell.
 func TestPageLimitResetText(t *testing.T) {
 	runPage(t, pageSource(t, "validTime", "limitResetText")+`
@@ -209,6 +223,26 @@ func TestPagePricingCards(t *testing.T) {
 	check("four places", [fails(collectLedgerOverrides), fails(collectPricingOverrides)], [null, "pricing.rateInvalid 3"]);
 	fill(cards[0], "0.00001");
 	check("five places", fails(collectLedgerOverrides), "pricing.rateInvalid 4");
+	`)
+}
+
+// A model without a price is saved as such only when the user chose so.
+func TestPageSavesTheUnpricedModelsChosen(t *testing.T) {
+	runPage(t, pageSource(t, "modelKey", "autoTargetOf", "appendOverrideCard", "collectPricingOverrides", "CODEX_RATES")+`
+	const node = () => ({ nodes: {}, on: {}, children: [], dataset: {}, value: "", classList: { toggle() {} },
+		addEventListener(type, handler) { this.on[type] = handler; }, appendChild(child) { this.children.push(child); } });
+	const page = node(), document = { createElement: node };
+	const $ = (id, root = page) => id === ".empty-state" ? null : root.nodes[id] ||= node(), $$ = (_, list) => list.children;
+	const t = (key) => key, escapeHTML = String, fullToken = String, renderAutoMap = () => {}, state = { pricing: {} };
+	appendOverrideCard("seen", undefined, 5);
+	appendOverrideCard("relay/Added", { unpriced: true });
+	appendOverrideCard("had", { unpriced: true }, 5);
+	appendOverrideCard("changed", undefined, 5);
+	appendOverrideCard("codex-auto-review", { unpriced: true });
+	const mode = $("[data-rate-mode]", $("#pricingOverrideList").children[3]);
+	for (const card of $("#pricingOverrideList").children) $("[data-rate-mode]", card).value = "unpriced";
+	mode.on.change();
+	check("saved", collectPricingOverrides(), { "relay/added": { unpriced: true }, had: { unpriced: true }, changed: { unpriced: true } });
 	`)
 }
 
@@ -407,7 +441,13 @@ func TestPageUpdateCheckThatFailed(t *testing.T) {
 		check("latest", await says({ latest_version: "1.0.0" }), "update.latestAlready");
 		check("failed", await says({ latest_version: "1.0.0", error: "offline" }), "update.checkFailed");
 		check("failed the first time", await says({ error: "offline" }), "update.checkFailed");
+		check("failed after an update", await says({ phase: "updated", error: "offline" }), "update.checkFailed");
 		check("known to be there", await says({ latest_version: "2.0.0", available: true, error: "offline" }), "update.available");
+		answer = null; // The service stopped.
+		$("#updateButton").on.click();
+		await new Promise((done) => wait(done, 5));
+		handlers["token-usage-locale-change"]();
+		check("in another language", nodes["#updateStatus"].textContent, "update.unavailable");
 	}, 5);
 	`)
 }
@@ -498,7 +538,9 @@ func TestPageUpdatesBeforeTheFirstAnswer(t *testing.T) {
 		check("while asked", locked(), Array(6).fill(true));
 		$("#checkUpdates").on.click();
 		await new Promise((done) => wait(done, 5));
-		check("one at a time", [posted.length, locked()], [1, Array(6).fill(false)]);
+		check("one at a time", [posted.length, locked()], [1, [false, false, false, true, false, true]]);
+		$("#updateDownloadDir").on.input();
+		check("a folder typed in", $("#saveUpdateDirectory").disabled, false);
 		for (const id of ["checkUpdates", "saveUpdateDirectory", "resetUpdateDirectory", "openUpdateDirectory", "copyUpdateDirectory", "dismissUpdate", "installUpdate"]) {
 			$("#" + id).on.click();
 			await new Promise((done) => wait(done, 5));
@@ -695,7 +737,7 @@ func TestPageViewsThatFailAreNotLoading(t *testing.T) {
 	runPage(t, pageSource(t, "VIEW_REQUESTS", "VIEW_BUSY", "leaveView", "showMessage", "keepShown", "setLoading", "clearOverviewSummary", "clearOverviewCost", "loadOverview",
 		"loadDaily", "loadDailySelection", "clearDayDetail", "loadBreakdown", "loadSessions", "loadSessionEstimates", "endSessionEstimates", "toldFailures", "loadFailed", "LIST_SHOWN", "listNote")+pageParts+`
 	const state = { shown: {}, filters: {}, overviewRange: "7d", detailRange: "7d", detailDimension: "model", sessionView: "list", treeOffset: 0, selectedDate: "2026-12-01", requestSerial };
-	const rangeBounds = () => ({ label: "" }), syncCustomRangeControls = () => {}, loadHourlyUsage = () => {}, i18n = { formatDate: () => "" }, monthBounds = () => ({ since: "2026-12-01" }), hourlyContextTimer = 0;
+	const rangeBounds = () => ({ label: "" }), syncCustomRangeControls = () => {}, loadHourlyUsage = () => {}, i18n = { formatNumber: String, formatDate: () => "" }, monthBounds = () => ({ since: "2026-12-01" }), hourlyContextTimer = 0;
 	const syncDailyNavigator = () => {}, emptyUsage = () => ({}), usageTotal = () => 1, dateKey = () => "", addDays = () => "", dimensionLabel = (name) => name, TREE_PAGE = 50, invalidateDataCache = () => {};
 	const renderPulse = () => { $("#pulseBelt").innerHTML = "drawn"; }, renderOverviewModels = () => { $("#overviewModels").innerHTML = "drawn"; };
 	const renderOverviewSummary = () => { $("#overviewTotal").textContent = "drawn"; $("#overviewTotal").classList.remove("loading"); };
@@ -934,8 +976,8 @@ func TestPageHourlyFollowsTheNewestDay(t *testing.T) {
 		"normalizeHourlyDate", "hourlyWindow", "navigateHourlyDate", "loadHourlyUsage")+pageParts+pageClock+`
 	let measurementTimezone = "Asia/Taipei", hourlyContextTimer = 0;
 	const syncHourlyNavigator = none, setLoading = none;
-	const state = { requestSerial, hourlyDate: "2026-12-20", hourlyPicked: false, hourlyLoaded: true };
-	const shows = () => { loadHourlyUsage({ preserve: true }); return state.hourlyDate; };
+	const state = { requestSerial, hourlyDate: "2026-12-20", hourlyPicked: false, shown: { hourly: "2026-12-20" } };
+	const shows = () => { loadHourlyUsage(); return state.hourlyDate; };
 	check("today", shows(), "2026-12-20");
 	now = new Clock("2026-12-20T16:30:00Z");
 	check("before the first hour is complete", shows(), "2026-12-20");
@@ -991,18 +1033,20 @@ func TestPageFailuresAreRetried(t *testing.T) {
 }
 
 // Another language shows the view once the status is read, which may have told
-// that the data changed.
+// that the data changed. What was told last stays without an answer.
 func TestPageLanguageReadsTheStatusFirst(t *testing.T) {
 	runPage(t, pageSource(t, "localeChanged")+`
 	const done = [], none = () => {}, syncSettingsForm = none, renderFilterOptions = none, renderFilterChips = none, showLimitsRangeError = none, toast = (text) => done.push(text);
+	const state = {}, renderStatus = () => done.push("told");
 	let fails = false;
 	const loadStatus = async () => { await 0; await 0; done.push("status"); if (fails) throw new Error("offline"); };
 	const loadCurrentView = async (options) => done.push(options);
 	(async () => {
 		await localeChanged();
+		state.status = {};
 		fails = true;
 		await localeChanged();
-		check("in order", done, ["status", { preserve: false }, "status", "offline", { preserve: false }]);
+		check("in order", done, ["status", { preserve: true }, "told", "status", "offline", { preserve: true }]);
 	})();
 	`)
 }
@@ -1082,8 +1126,8 @@ func TestPageModelNameIsTypedWithAnInputMethod(t *testing.T) {
 
 // The dot by the machine's name tells whether the service answers.
 func TestPageTellsThatTheServiceStopped(t *testing.T) {
-	runPage(t, pageSource(t, "showService", "loadStatus")+pageParts+`
-	const state = {}, measurementTimezone = "UTC", i18n = { getLocale: () => "en" }, serverText = t, localTime = t, shortId = t, syncCustomRangeControls = () => {};
+	runPage(t, pageSource(t, "showService", "showScanning", "loadStatus", "renderStatus")+pageParts+`
+	const state = { asksScan: false }, measurementTimezone = "UTC", i18n = { getLocale: () => "en" }, serverText = t, localTime = t, shortId = t, syncCustomRangeControls = () => {};
 	const shown = () => [nodes["#sourceDot"].className, nodes["#machineState"].textContent];
 	(async () => {
 		let failure;
@@ -1093,6 +1137,10 @@ func TestPageTellsThatTheServiceStopped(t *testing.T) {
 		loadStatus();
 		await answerAll({});
 		check("back", shown(), ["status-dot live", "machine.current"]);
+		const locked = async (answer) => { loadStatus().catch(() => {}); await answerAll(answer); return $("#scanButton").disabled; };
+		check("a scan runs, and the service stops", [await locked({ scanning: true }), await locked(offline)], [true, false]);
+		state.asksScan = true;
+		check("while one is asked for", await locked({}), true);
 	})();
 	`)
 }
@@ -1101,22 +1149,25 @@ func TestPageTellsThatTheServiceStopped(t *testing.T) {
 // the chart says why it has none, and tells no cost of nothing.
 func TestPageHoursThatFail(t *testing.T) {
 	runPage(t, pageSource(t, "pad2", "dateKey", "dateFromKey", "addDays", "isDateKey", "emptyUsage", "usageTotal", "measuredMinute", "measuredDateKey", "measuredDayStart", "latestCompleteHour",
-		"normalizeHourlyDate", "hourlyWindow", "fillCompleteHours", "loadHourlyUsage", "renderHourlySelection", "renderHourlyContextError", "finishHourlyContextUpdate", "toldFailures", "loadFailed")+
+		"normalizeHourlyDate", "hourlyWindow", "fillCompleteHours", "navigateHourlyDate", "loadHourlyUsage", "renderHourlySelection", "renderHourlyContextError", "finishHourlyContextUpdate", "toldFailures", "loadFailed")+
 		pageSource(t, "renderHourlyLine")+pageParts+pageClock+`
 	let measurementTimezone = "Asia/Taipei", hourlyContextTimer = 0;
 	const syncHourlyNavigator = none, setLoading = none, animateHourlyChart = none, prefetchHourlyNeighbors = none, cancelAnimationFrame = none, i18n = { formatDate: () => "" };
 	const scheduleHourlyContext = () => { $("#hourlyCost").textContent = "$0.00"; };
 	const renderHourlyUsage = (points) => { $("#hourlyPoints").innerHTML = "drawn " + points.length; };
 	for (const id of ["#hourlyTotal", "#hourlyCost", "#hourlyCostNote"]) $(id).removeAttribute = none;
-	const state = { shown: {}, requestSerial, hourlyDate: "2026-12-20", hourlyPicked: true, hourlyLoaded: false, hourlyPoints: [] };
-	const load = async (answer) => { loadHourlyUsage({ preserve: state.hourlyLoaded }); await answerAll(answer); return [$("#hourlyPoints").innerHTML, state.hourlyPoints.length]; };
+	const state = { shown: {}, requestSerial, hourlyDate: "2026-12-20", hourlyPicked: true, hourlyPoints: [] };
+	const load = async (answer) => { loadHourlyUsage(); await answerAll(answer); return [$("#hourlyPoints").innerHTML, state.hourlyPoints.length]; };
 	const failed = ['<div class="empty-state">dynamic.hourlyError offline</div>', 0];
 	(async () => {
 		check("the first time", [await load(offline), $("#hourlyCost").textContent, $("#hourlyCostNote").textContent], [failed, "—", "dynamic.hourlyError offline"]);
 		check("read", await load({ points: [] }), ["drawn 23", 23]);
 		check("the same day again", [await load(offline), said.length > 0], [["drawn 23", 23], true]);
 		state.hourlyDate = "2026-12-19";
-		check("another day", await load(offline), failed);
+		check("another day", [await load(offline), state.hourlyWindow.date], [failed, "2026-12-19"]);
+		navigateHourlyDate("2026-12-19");
+		await answerAll({ points: [] });
+		check("the day that failed, asked for again", $("#hourlyPoints").innerHTML, "drawn 24");
 		await load({ points: [] });
 		state.shown = {}; // Other filters were chosen.
 		check("other filters", await load(offline), failed);

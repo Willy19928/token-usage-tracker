@@ -239,24 +239,14 @@ func TestClaudeIssuesStandUntilTheirTranscriptIsReadAgain(t *testing.T) {
 	}
 }
 
-// What a transcript held whose last line was still being written ends with it,
-// though no fingerprint was kept of it.
+// What a transcript held whose last line was still being written ends with it.
 func TestClaudeIssuesOfAnUnfinishedTranscriptEnd(t *testing.T) {
 	ctx := context.Background()
 	home := t.TempDir()
 	path := filepath.Join(home, "projects", "demo", "session-a.jsonl")
 	request := func(usage string) string { return claudeUsageLine("a", "2026-10-01T00:00:00Z", usage) }
 	writeLines(t, path, request(`{"input_tokens":100,"output_tokens":10}`), request(`{"input_tokens":50,"output_tokens":90}`))
-	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := file.WriteString(`{"type":"assistant","message":{"usage":{"input_tok`); err != nil {
-		t.Fatal(err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
+	appendTo(t, path, `{"type":"assistant","message":{"usage":{"input_tok`)
 	p := openClaudeHome(t, home)
 	for range 2 {
 		scanOK(t, p)
@@ -332,7 +322,7 @@ func TestClaudeFingerprintsFollowLiveTranscripts(t *testing.T) {
 }
 
 // A last line without a line end counts once it is whole: a transcript can
-// stop there for good. One still being written is read again next scan.
+// stop there for good. One still being written is read once there is more of it.
 func TestClaudeLastLineWithoutLineEnd(t *testing.T) {
 	home := t.TempDir()
 	path := filepath.Join(home, "projects", "demo", "session-a.jsonl")

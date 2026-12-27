@@ -441,3 +441,37 @@ func TestWarningsMoveTheRevisionOnlyWhenTheyChange(t *testing.T) {
 		}
 	}
 }
+
+// Usage is told under the name its conversation has now. One no session is
+// known of keeps the name it was counted with.
+func TestUsageIsToldUnderTheNameOfItsConversation(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	want := map[string]string{"named": "now", "renamed": "now", "unnamed": "then", "gone": "then"}
+	for id, title := range map[string]string{"named": "", "renamed": "then", "unnamed": "then", "gone": "then"} {
+		if _, err := st.InsertEvent(ctx, model.UsageEvent{ID: id, SessionID: id, ThreadTitle: title, Timestamp: time.Date(2026, 8, 10, 10, 0, 0, 0, time.UTC),
+			Usage: model.TokenUsage{Input: 10, Total: 10}, Provenance: model.ProvenanceSessionJSONL, Confidence: model.ConfidenceExact}, id+".jsonl"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id, title := range map[string]string{"named": "now", "renamed": "now", "unnamed": ""} {
+		if err := st.UpsertSession(ctx, model.SessionInfo{SessionID: id, Title: title}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	names := map[string]string{}
+	if err := st.WalkEvents(ctx, model.Filter{}, func(event model.UsageEvent) error {
+		names[event.ID] = event.ThreadTitle
+		return nil
+	}); err != nil || !reflect.DeepEqual(names, want) {
+		t.Errorf("events are named %v, %v", names, err)
+	}
+	items, err := st.Breakdown(ctx, model.Filter{}, "thread")
+	if err != nil || len(items) != 2 || items[0].Key != "now" || items[0].Usage.Total != 20 || items[1].Key != "then" || items[1].Usage.Total != 20 {
+		t.Errorf("breakdown = %+v, %v", items, err)
+	}
+}

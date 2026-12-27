@@ -122,8 +122,9 @@ func TestResponseForkOwnershipAndPartialAppend(t *testing.T) {
 
 func TestResponseMissingPrefixAndUnmatchedLegacyAreVisible(t *testing.T) {
 	st, home, path := accountingFixture(t)
-	appendAccounting(t, path, accountingMeta+accountingTurn("one")+responseN("scope-test", "one", "second", 20, 100)+accountingToken(100, 20)+accountingToken(130, 30))
+	appendAccounting(t, path, accountingMeta+accountingTurn("one")+responseN("scope-test", "one", "second", 20, 100)+accountingToken(100, 20)+accountingToken(140, 30)+accountingToken(170, 30))
 	scanResponses(t, st, home)
+	// The first does not fit the counter, so it is not told which part is new.
 	accountingTotal(t, st, 100)
 	ws, _ := st.Warnings(context.Background(), 100)
 	kinds := map[string]bool{}
@@ -138,6 +139,26 @@ func TestResponseMissingPrefixAndUnmatchedLegacyAreVisible(t *testing.T) {
 	appendAccounting(t, path, responseN("scope-test", "one", "third", 30, 130))
 	scanResponses(t, st, home)
 	accountingTotal(t, st, 130)
+}
+
+// A request of a turn with records that has none of its own is counted from its
+// token count, a count of several requests with records is not, and a record
+// that comes later adds nothing.
+func TestRequestWithoutItsRecordIsCounted(t *testing.T) {
+	st, home, path := accountingFixture(t)
+	appendAccounting(t, path, accountingMeta+accountingTurn("zero")+accountingToken(1000, 1000)+accountingTurn("one")+
+		responseN("scope-test", "one", "first", 250, 250)+responseN("scope-test", "one", "second", 100, 350)+accountingToken(1350, 350))
+	scanResponses(t, st, home)
+	accountingTotal(t, st, 1350)
+	appendAccounting(t, path, accountingToken(1400, 50))
+	scanResponses(t, st, home)
+	accountingTotal(t, st, 1400)
+	appendAccounting(t, path, accountingToken(1400, 50)+responseN("scope-test", "one", "third", 50, 400)+accountingToken(1400, 50))
+	scanResponses(t, st, home)
+	accountingTotal(t, st, 1400)
+	if n := countRows(t, st, "warnings"); n != 0 {
+		t.Errorf("%d warnings", n)
+	}
 }
 
 func TestResponseConflictRollsBackAndBadShapeDoesNotOwnTurn(t *testing.T) {

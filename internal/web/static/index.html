@@ -154,7 +154,7 @@
           </div>
           <div class="hourly-summary" aria-live="polite">
             <div class="hourly-total-block">
-              <span data-i18n="hourly.window">統計時段</span>
+              <span data-i18n="hourly.window">選中時段</span>
               <strong id="hourlyWindowLabel">—</strong>
               <b class="loading" id="hourlyTotal">—</b>
             </div>
@@ -172,7 +172,7 @@
             <div class="hourly-cost-block">
               <span data-i18n="hourly.cost">等價API成本</span>
               <strong class="loading" id="hourlyCost">—</strong>
-              <small id="hourlyCostNote" data-i18n="hourly.costNote">Standard API 公開價格參考 · 不是真實帳單</small>
+              <small id="hourlyCostNote" data-i18n="hourly.costNote">含 Fast 與 Ultrafast 額度倍率折算 · 不是真實帳單</small>
             </div>
             <div class="hourly-context-details">
               <div class="hourly-context-group">
@@ -228,7 +228,7 @@
     <section class="view-panel" id="view-daily" role="tabpanel" aria-labelledby="tab-daily" data-view-panel="daily" hidden>
       <div class="view-heading">
         <div><h1 data-i18n="daily.title">每日用量</h1></div>
-        <div class="month-nav" aria-label="月份切換" data-i18n-aria-label="daily.monthNav">
+        <div class="month-nav" aria-label="日曆日期導航" data-i18n-aria-label="daily.monthNav">
           <button class="icon-button pressable" id="previousMonth" type="button" aria-label="上個月" data-i18n-aria-label="daily.previousMonth">←</button>
           <label class="date-picker-shell" for="dailyDatePicker">
             <span class="date-picker-copy" aria-hidden="true"><small id="dailyDateYear">—</small><strong id="dailyDateLabel">—</strong></span>
@@ -288,7 +288,7 @@
         <button class="pressable" type="button" role="tab" aria-selected="false" aria-controls="detailBreakdown" tabindex="-1" data-dimension="source" data-i18n="dimension.source">來源</button>
         <button class="pressable" type="button" role="tab" aria-selected="false" aria-controls="detailBreakdown" tabindex="-1" data-dimension="agent_type">Agent</button>
         <button class="pressable" type="button" role="tab" aria-selected="false" aria-controls="detailBreakdown" tabindex="-1" data-dimension="project" data-i18n="dimension.project">專案</button>
-        <button class="pressable" type="button" role="tab" aria-selected="false" aria-controls="detailBreakdown" tabindex="-1" data-dimension="thread">Thread</button>
+        <button class="pressable" type="button" role="tab" aria-selected="false" aria-controls="detailBreakdown" tabindex="-1" data-dimension="thread" data-i18n="dimension.thread">對話串</button>
       </div>
 
       <section class="surface detail-breakdown" id="breakdownPanel" aria-labelledby="breakdownTitle">
@@ -299,17 +299,17 @@
 
       <section class="surface sessions-panel" id="sessionsPanel" aria-labelledby="sessionsTitle">
         <div class="section-head sessions-toolbar">
-          <h2 id="sessionsTitle" data-i18n="details.sessionsTitle">Session 明細</h2>
+          <h2 id="sessionsTitle" data-i18n="details.sessionsTitle">對話明細</h2>
           <div class="session-view-switch" role="group" aria-label="Session 顯示方式" data-i18n-aria-label="tree.viewAria"><button type="button" class="pressable selected" data-session-view="list" aria-pressed="true" data-i18n="tree.list">列表</button><button type="button" class="pressable" data-session-view="tree" aria-pressed="false" data-i18n="tree.view">任務樹</button></div>
           <div class="session-search" role="search">
             <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="8.5" cy="8.5" r="5.5"></circle><path d="m12.5 12.5 4 4"></path></svg>
-            <input id="sessionSearch" type="search" autocomplete="off" aria-label="搜尋 Session" placeholder="搜尋 Thread、Session ID、專案或模型" data-i18n-aria-label="details.searchAria" data-i18n-placeholder="details.searchPlaceholder">
+            <input id="sessionSearch" type="search" autocomplete="off" aria-label="搜尋對話" placeholder="搜尋對話串、對話 ID、專案或模型" data-i18n-aria-label="details.searchAria" data-i18n-placeholder="details.searchPlaceholder">
             <button class="session-search-clear pressable hidden" id="sessionSearchClear" type="button" aria-label="清空搜尋" data-i18n-aria-label="details.clearSearch">×</button>
           </div>
         </div>
-        <div class="session-head" aria-hidden="true"><span>Thread</span><span data-i18n="details.headerProject">專案</span><span data-i18n="details.headerModelSource">模型 / 來源</span><span>Agent</span><span data-i18n="mode.totalTokens">總 Token</span><span data-i18n="details.headerCost">等價 API 價格</span><span data-i18n="details.headerLastActive">最後活動</span><span></span></div>
-        <div class="tree-pagination" id="treePagination" hidden><button type="button" class="pressable" id="treePrevious" data-i18n="tree.previous">上一頁</button><span id="treeCount"></span><button type="button" class="pressable" id="treeNext" data-i18n="tree.next">下一頁</button><small data-i18n="tree.scope">合計包含目前篩選範圍內的子任務</small></div>
-        <div class="session-list" id="sessionRows"><div class="empty-state" data-i18n="details.sessionsLoading">正在載入本機 Session…</div></div>
+        <div class="session-head" aria-hidden="true"><span data-i18n="dimension.thread">對話串</span><span data-i18n="details.headerProject">專案</span><span data-i18n="details.headerModelSource">模型 / 來源</span><span>Agent</span><span data-i18n="mode.totalTokens">總 Token</span><span data-i18n="details.headerCost">等價 API 價格</span><span data-i18n="details.headerLastActive">最後活動</span><span></span></div>
+        <div class="tree-pagination" id="treePagination" hidden><button type="button" class="pressable" id="treePrevious" data-i18n="tree.previous">上一頁</button><span id="treeCount"></span><button type="button" class="pressable" id="treeNext" data-i18n="tree.next">下一頁</button><small data-i18n="tree.scope">合計包含目前篩選範圍內的子任務；費用列僅計本任務</small></div>
+        <div class="session-list" id="sessionRows"><div class="empty-state" data-i18n="details.sessionsLoading">正在載入本機對話…</div></div>
         <p class="list-note" id="sessionsNote" hidden></p>
       </section>
     </section>
@@ -449,7 +449,7 @@
     <div class="dialog-frame">
       <div class="dialog-head"><h2 id="pricingTitle" data-i18n="pricing.title">API 等價成本定價</h2><button class="dialog-close pressable" type="button" data-close aria-label="關閉定價設定" data-i18n-aria-label="action.closePricing">×</button></div>
       <div class="segmented pricing-tabs" role="tablist" aria-label="定價來源" data-i18n-aria-label="pricing.sourceAria"><button class="pressable" type="button" role="tab" data-pricing-provider="codex">Codex</button><button class="pressable" type="button" role="tab" data-pricing-provider="claude">Claude Code</button><button class="pressable" type="button" role="tab" data-pricing-provider="antigravity">Antigravity</button></div>
-      <p class="dialog-intro" id="pricingIntro" data-i18n="pricing.intro">內建價格隨程式版本儲存，執行時不連網。內部模型保持未定價，除非你明確對映或填寫單價。</p>
+      <p class="dialog-intro" id="pricingIntro" data-i18n="pricing.intro">內建價格隨程式版本儲存，執行時不連網。本軟體將獨立的 codex-auto-review 預設按 $0 估算，保留 Token；這是本軟體計價規則，非公開 API 報價。已有手動覆寫優先，刪除後恢復零價。GPT-6 系列、GPT-5.6 系列、GPT-5.5 與 GPT-5.4 單次輸入（含快取）超過 272,000 Token 時，整筆請求的輸入按 2 倍、輸出按 1.5 倍計價。名稱帶有中轉站前後綴的模型會自動對應到內建模型；其他未知模型仍未定價。</p>
       <ul class="pricing-notes" id="pricingNotes" hidden></ul>
       <div class="pricing-meta" id="pricingMeta" data-i18n="pricing.loading">正在讀取本機定價…</div>
       <div class="override-toolbar"><label for="newOverrideModel" data-i18n="pricing.addOverride">新增模型覆寫</label><div><input id="newOverrideModel" autocomplete="off" placeholder="例如 internal-model" data-i18n-placeholder="pricing.placeholder"><button class="action-button quiet pressable" id="addOverride" type="button" data-i18n="action.add">新增</button></div></div>
@@ -467,12 +467,12 @@
       <div class="update-versions"><span data-i18n="update.current">目前版本</span><strong id="updateCurrent">—</strong><span data-i18n="update.latest">最新穩定版</span><strong id="updateLatest">—</strong></div>
       <p id="updateStatus" role="status"></p>
       <p id="updateError" class="update-error hidden"></p>
-      <p id="updatePortable" class="dialog-intro hidden" data-i18n="update.portable">這份程式無法在這裡自動更新。請從發佈頁下載新版。</p>
+      <p id="updatePortable" class="dialog-intro hidden" data-i18n="update.portable">這份程式無法在這裡自動更新（例如直接從下載資料夾執行的副本）。請從發佈頁下載新版。</p>
       <p><a id="updateReleaseLink" class="text-button" href="https://github.com/Willy19928/token-usage-tracker/releases" target="_blank" rel="noopener noreferrer" data-i18n="update.notes">檢視發佈說明</a></p>
       <div class="update-directory">
         <label for="updateDownloadDir" data-i18n="update.downloadDirectory">更新檔下載資料夾</label>
         <input id="updateDownloadDir" type="text" spellcheck="false" autocomplete="off" aria-describedby="updateDirectoryHint">
-        <p id="updateDirectoryHint" class="dialog-intro" data-i18n="update.directoryHint">請填完整的資料夾路徑。儲存後用於下次下載；已下載的檔案會留在原處。</p>
+        <p id="updateDirectoryHint" class="dialog-intro" data-i18n="update.directoryHint">放在預設資料夾的檔案，裝好後自動刪除。改填其他完整路徑時，下載的檔案會保留在那裡。</p>
         <div class="update-directory-actions">
           <button class="action-button quiet pressable" id="saveUpdateDirectory" type="button" data-i18n="update.saveDirectory">儲存資料夾</button>
           <button class="text-button pressable" id="resetUpdateDirectory" type="button" data-i18n="update.defaultDirectory">恢復預設</button>
@@ -489,7 +489,7 @@
   <dialog class="modal-dialog" id="exportDialog" aria-labelledby="exportTitle">
     <div class="dialog-frame">
       <div class="dialog-head"><h2 id="exportTitle" data-i18n="export.title">匯出目前篩選</h2><button class="dialog-close pressable" type="button" data-close aria-label="關閉匯出" data-i18n-aria-label="action.closeExport">×</button></div>
-      <p class="dialog-intro" data-i18n="export.intro">逐事件匯出包含本機專案路徑與 Thread 標題，不包含任何對話內容。費用估算不會寫入匯出檔案。</p>
+      <p class="dialog-intro" data-i18n="export.intro">逐事件匯出包含本機專案路徑與對話串標題，不包含任何對話內容。費用估算不會寫入匯出檔案。</p>
       <div class="dialog-actions"><a class="action-button quiet pressable" id="exportJson" download data-i18n="export.json">下載 JSON</a><a class="action-button primary pressable" id="exportCsv" download data-i18n="export.csv">下載 CSV</a></div>
     </div>
   </dialog>
@@ -497,7 +497,7 @@
   <dialog class="modal-dialog" id="rebuildDialog" aria-labelledby="rebuildTitle">
     <div class="dialog-frame">
       <div class="dialog-head"><h2 id="rebuildTitle" data-i18n="rebuild.title">需要重建統計資料</h2><button class="dialog-close pressable" type="button" data-close aria-label="關閉重建確認" data-i18n-aria-label="action.closeRebuild">×</button></div>
-      <p class="dialog-intro" data-i18n="rebuild.intro">偵測到本機 JSONL 歷史發生變化。重建會先清空目前衍生統計，再僅從目前仍存在的 JSONL 重新計算；已刪除的 JSONL 資料可能從統計中消失。</p>
+      <p class="dialog-intro" data-i18n="rebuild.intro">計量規則或本機 JSONL 歷史發生變化。請先備份並核對原始檔案：重建會清空目前衍生統計，再僅從仍存在的 JSONL 重新計算；已刪除原始檔案的歷史可能從統計中消失。</p>
       <p class="dialog-intro" id="rebuildDetail"></p>
       <p class="dialog-path" id="rebuildPath"></p>
       <div class="dialog-actions"><button class="action-button quiet pressable" type="button" data-close data-i18n="rebuild.keep">保留現有統計</button><button class="action-button primary pressable" id="confirmRebuild" type="button" data-i18n="rebuild.confirm">同意並重建</button></div>

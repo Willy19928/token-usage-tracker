@@ -62,12 +62,12 @@ func (f *fileScan) backfillModes(ctx context.Context) (bool, error) {
 		if err != nil || in.ReplayOffset <= 0 {
 			return false, err
 		}
-		if in.persistedReplayOffset() != cursor.ReplayOffset {
+		if in.persistedReplayOffset() != cursor.ReplayOffset && !f.keeps {
 			// An earlier version took other records for the fork's own.
 			f.recount = true
 			return false, nil
 		}
-		start, b.state = in.ReplayOffset, state
+		start, b.state = min(in.ReplayOffset, cursor.Offset), state
 	} else {
 		var err error
 		if b.carryTurn, b.carryTier, err = f.fileBefore(ctx); err != nil {
@@ -130,7 +130,7 @@ func (b *modeBackfill) record(env envelope, offset int64) {
 			b.inherited = &base
 			// Versions before 1.1.19 marked this opening a rewrite of the
 			// file's own thread; keep the inherited counter instead.
-			b.cursor.Rewrite = store.RolloutRewrite{Inherited: &base}
+			b.cursor.Rewrite = store.RolloutRewrite{Inherited: &base, Reanchored: b.cursor.Rewrite.Reanchored}
 		}
 		b.opening = false
 		if !foreign {

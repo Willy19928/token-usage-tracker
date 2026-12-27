@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDownloadDirectoryPersistsValidatesAndOpens(t *testing.T) {
@@ -150,6 +151,82 @@ func TestDefaultDownloadIsRemovedAndOldRunsArePruned(t *testing.T) {
 		if _, err := os.Stat(dir); !os.IsNotExist(err) {
 			t.Fatal("folder of an earlier update kept", dir, err)
 		}
+	}
+}
+
+// The backup of an update that could not be put back outlives the next tries,
+// until one of them succeeds.
+func TestBackupOfAFailedUpdateStaysUntilOneSucceeds(t *testing.T) {
+	m, _ := testManager(t, false, func(string, string, string) error { return errors.New("refused") })
+	root := WorkDir(m.stateDir)
+	failed := filepath.Join(root, "run-1")
+	if err := os.MkdirAll(failed, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(failed, previousProgram), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := m.Install("2.5.0"); err != nil {
+			t.Fatal(err)
+		}
+		until(t, func() bool { return m.Status().Phase == "failed" })
+		if !m.Status().Backup {
+			t.Fatal("the backup is not told")
+		}
+	}
+	for _, phase := range []string{"rolled_back", "updated"} {
+		if err := WriteJSON(ResultPath(m.stateDir), Result{Phase: phase, Target: "2.5.0"}); err != nil {
+			t.Fatal(err)
+		}
+		m.removeFinishedUpdate()
+		if kept := len(foldersIn(root, "")) == 1; kept != (phase == "rolled_back") {
+			t.Fatalf("%s: kept %v", phase, kept)
+		}
+	}
+	if m.Status().Backup {
+		t.Fatal("a backup is told that is gone")
+	}
+}
+
+// Whatever stops an update after its download, nothing stays in the temporary
+// folder; what earlier versions left there goes too.
+func TestNothingStaysInTheTemporaryDownloadFolder(t *testing.T) {
+	m, _ := testManager(t, false, func(string, string, string) error { return nil })
+	temp := filepath.Join(t.TempDir(), "token-usage-updates")
+	m.mu.Lock()
+	m.status.DefaultDownloadDir, m.status.DownloadDir, m.status.CustomDownloadDir = temp, temp, ""
+	m.mu.Unlock()
+	if err := m.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// The work folder cannot be made.
+	if err := os.WriteFile(WorkDir(m.stateDir), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Install("2.5.0"); err != nil {
+		t.Fatal(err)
+	}
+	until(t, func() bool { return m.Status().Phase == "failed" })
+	if _, err := os.Stat(temp); !os.IsNotExist(err) {
+		t.Fatal("download left behind", err)
+	}
+	old, now := filepath.Join(temp, "token-usage-v1.0.0-1"), filepath.Join(temp, "token-usage-v1.0.0-2")
+	for _, dir := range []string{old, now} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(old, before, before); err != nil {
+		t.Fatal(err)
+	}
+	m.removeOldDownloads()
+	if left := foldersIn(temp, ""); len(left) != 1 || left[0] != now {
+		t.Fatalf("left %v", left)
 	}
 }
 

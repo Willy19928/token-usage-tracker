@@ -130,6 +130,17 @@ func (s *Store) PutRelationship(ctx context.Context, id, parent, fork string) er
 	return err
 }
 
+// ForkedFrom is the session one was forked from, "" when it was not.
+func (s *Store) ForkedFrom(ctx context.Context, id string) (origin string, err error) {
+	_, err = sqlitedb.Row(ctx, s.reader(), []any{&origin}, `SELECT forked_from_id FROM sessions WHERE session_id=?`, id)
+	return origin, err
+}
+
+// Forks lists the sessions forked from one.
+func (s *Store) Forks(ctx context.Context, id string) ([]string, error) {
+	return sqlitedb.Column[string](ctx, s.reader(), `SELECT session_id FROM sessions WHERE forked_from_id=? ORDER BY session_id`, id)
+}
+
 // SessionRelationships returns the title and the lineage of every session.
 func (s *Store) SessionRelationships(ctx context.Context) (map[string]model.SessionInfo, error) {
 	out := map[string]model.SessionInfo{}

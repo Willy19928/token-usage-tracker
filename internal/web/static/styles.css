@@ -387,7 +387,7 @@ h1, h2, h3 { font-family: var(--display); text-wrap: balance; }
 .section-head { display: flex; align-items: start; justify-content: space-between; gap: 20px; margin-bottom: 20px; }
 .section-head.compact { align-items: center; margin-bottom: 18px; }
 .section-head h2 { margin: 0; font-size: var(--type-section); letter-spacing: -.025em; }
-.section-head > p, .section-meta { margin: 3px 0 0; color: var(--text-faint); font-size: var(--type-small); }
+.section-meta { margin: 3px 0 0; color: var(--text-faint); font-size: var(--type-small); }
 .pulse-scroll { width: 100%; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
 .pulse-belt { height: 170px; min-width: 100%; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(32px, 1fr); align-items: end; gap: clamp(3px, .6vw, 9px); padding: 9px 2px 2px; border-bottom: 1px solid var(--line); }
 .pulse-day { height: 158px; min-width: 28px; display: grid; grid-template-rows: 1fr 25px; gap: 5px; padding: 0; border: 0; border-radius: 6px 6px 0 0; color: var(--text-faint); background: transparent; cursor: pointer; }
@@ -419,7 +419,6 @@ h1, h2, h3 { font-family: var(--display); text-wrap: balance; }
 .provenance-list dt { color: var(--text-faint); font-size: var(--type-small); }
 .provenance-list dd { min-width: 0; margin: 0; display: grid; justify-items: end; text-align: right; font-size: var(--type-ui); }
 .provenance-list code { max-width: 100%; overflow: hidden; text-overflow: ellipsis; color: var(--teal-strong); font-size: var(--type-small); }
-.provenance-list small { margin-top: 2px; color: var(--text-faint); font-size: var(--type-micro); }
 
 .month-nav .icon-button { width: 42px; height: 50px; border: 0; border-radius: 10px; background: transparent; font-size: 1.15rem; }
 .month-nav .icon-button:hover, .month-today-button:hover { color: var(--text); background: var(--surface-raised); }
@@ -555,7 +554,6 @@ select:focus, input:focus { border-color: var(--teal); box-shadow: 0 0 0 3px col
 .settings-form { display: grid; gap: 23px; margin-top: 24px; }
 .settings-group { min-width: 0; margin: 0; padding: 0; border: 0; }
 .settings-group legend { margin: 0; padding: 0; color: var(--text); font-family: var(--display); font-size: var(--type-body); font-weight: 670; }
-.settings-group > p { margin: 4px 0 10px; color: var(--text-faint); font-size: var(--type-caption); line-height: 1.5; }
 .setting-options { display: grid; gap: 8px; }
 .setting-options.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .setting-options.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -684,7 +682,6 @@ select:focus, input:focus { border-color: var(--teal); box-shadow: 0 0 0 3px col
   .hourly-chart { min-width: 660px; }
   .hourly-context-details { grid-template-columns: 1fr; }
   .hourly-coverage-group { padding: 13px 0 0; border-top: 1px solid var(--line); border-left: 0; }
-  .section-head > p { display: none; }
   .pulse-belt { grid-auto-columns: 32px; }
   .pulse-inspector { grid-template-columns: 1fr 1fr; }
   .provenance-list > div { grid-template-columns: 100px minmax(0, 1fr); }
@@ -752,7 +749,6 @@ select:focus, input:focus { border-color: var(--teal); box-shadow: 0 0 0 3px col
 .breakdown-value .mode-fast { display: block; font-size: .7rem; }
 
 .mode-token-breakdown { margin: 10px 0 6px; color: var(--text-soft); font-size: .8rem; line-height: 1.7; font-variant-numeric: tabular-nums; }
-.mode-token-breakdown b, .mode-detail b { font-weight: inherit; }
 
 /* Task hierarchy uses the existing ledger typography and surfaces. */
 .session-view-switch {display:flex;gap:4px;border:1px solid var(--line);border-radius:8px;padding:3px;}

@@ -107,7 +107,8 @@ const state = {
   detailRange: "30d",
   detailDimension: "model",
   filters: {},
-  hourlyLoaded: false,
+  scanning: false, // what the service told last of a scan
+  asksScan: false, // whether the page waits for one
   hourlyDate: "",
   // The day and the hour of the hourly chart, and the day of the calendar, move
   // on with the clock unless they were picked.
@@ -369,8 +370,13 @@ async function api(path, options = {}) {
     if (inflightRequests.has(key)) return inflightRequests.get(key);
   }
   const request = (async () => {
-    const response = await fetch(path, { cache: "no-store", ...options });
-    const body = await response.text();
+    let response, body;
+    try {
+      response = await fetch(path, { cache: "no-store", ...options });
+      body = await response.text();
+    } catch {
+      throw new Error(t("machine.noService"));
+    }
     let payload = null;
     if (body) {
       try { payload = JSON.parse(body); } catch { payload = body; }
@@ -548,22 +554,32 @@ function showService(answers) {
   $("#machineState").textContent = t(answers ? "machine.current" : "machine.noService");
 }
 
+// A scan is asked for once at a time, whoever asked for the one that runs.
+function showScanning() {
+  const scanning = state.asksScan || state.scanning;
+  $("#scanButton").disabled = $("#confirmRebuild").disabled = scanning;
+  $(".scan-icon").classList.toggle("spin", scanning);
+}
+
 async function loadStatus() {
   let payload;
   try {
     payload = await api("/api/v1/status");
   } catch (error) {
     showService(false);
+    state.scanning = false;
+    showScanning();
     throw error;
   }
   showService(true);
+  state.scanning = Boolean(payload.scanning);
+  showScanning();
   const status = payload.status || {};
   if (status.accounting_timezone && status.accounting_timezone !== measurementTimezone) {
     measurementTimezone = status.accounting_timezone;
     if (state.dailyInitialSelection) state.monthCursor = currentMonth();
   }
   syncCustomRangeControls();
-  $("#measurementTimezone").textContent = t("time.measurement", {zone:measurementTimezone});
   const revision = status.data_revision == null ? null : String(status.data_revision);
   const changed = (state.dataRevision !== null && revision !== null && revision !== state.dataRevision) || (state.pricingRevision != null && payload.pricing_revision != null && state.pricingRevision !== payload.pricing_revision);
   state.pricingRevision = payload.pricing_revision;
@@ -572,6 +588,15 @@ async function loadStatus() {
     state.filterOptions = null;
   }
   state.dataRevision = revision;
+  state.status = payload;
+  renderStatus();
+  return changed;
+}
+
+// Shows what the service told last of itself.
+function renderStatus() {
+  const { status = {}, version, ledgers } = state.status;
+  $("#measurementTimezone").textContent = t("time.measurement", {zone:measurementTimezone});
   const machine = status.machine || {};
   const machineName = machine.label || machine.hostname || t("common.localMachine");
   $("#machineLabel").textContent = machineName;
@@ -580,28 +605,25 @@ async function loadStatus() {
   $("#machineId").textContent = shortId(machine.id || "");
   $("#machineId").title = machine.id || "";
   $("#lastScan").textContent = localTime(status.last_scan);
-  $("#versionLabel").textContent = `v${payload.version || "—"}`;
-  $("#scanButton").disabled = Boolean(payload.scanning);
-  $(".scan-icon").classList.toggle("spin", Boolean(payload.scanning));
+  $("#versionLabel").textContent = `v${version || "—"}`;
 
   const notes = [];
   if (status.warning_count) notes.push(t("dynamic.warningCount", { count: i18n.formatNumber(status.warning_count) }));
   for (const home of status.codex_homes || []) {
     if (home.warning) notes.push(serverText(home.warning));
   }
-  for (const { label, problems } of payload.ledgers || []) {
+  for (const { label, problems } of ledgers || []) {
     for (const problem of problems || []) notes.push(t("dynamic.sourceProblem", { source: label, problem: serverText(problem) }));
   }
   $("#coverageBanner").classList.toggle("hidden", !notes.length);
   $("#coverageText").textContent = [...new Set(notes)].join(i18n.getLocale() === "en" ? "; " : "；");
-  return changed;
 }
 
 // Sets a field of the filter form. A list that does not hold the value, or was
 // not loaded yet, takes it in: it could not be kept otherwise.
 function setField(field, value) {
   field.value = value;
-  if (field.value === value) return;
+  if (field.value === value || !field.options) return;
   field.add(new Option(value, value));
   field.value = value;
 }
@@ -762,7 +784,7 @@ async function loadOverview({ preserve = false } = {}) {
     setLoading($("#overviewTotal"));
     setLoading($("#overviewCost"));
   }
-  loadHourlyUsage({ preserve: state.hourlyLoaded });
+  loadHourlyUsage();
   $("#view-overview").setAttribute("aria-busy", "true");
   let failure = "";
   const ask = async (url, render, clear) => {
@@ -790,7 +812,8 @@ async function loadOverview({ preserve = false } = {}) {
   syncCustomRangeControls();
 }
 
-async function loadHourlyUsage({ preserve = false } = {}) {
+// The hours on screen, of whatever day, stay until those asked for are there.
+async function loadHourlyUsage() {
   const serial = ++state.requestSerial.hourly;
   clearTimeout(hourlyContextTimer);
   state.requestSerial.hourlyContext += 1;
@@ -802,7 +825,7 @@ async function loadHourlyUsage({ preserve = false } = {}) {
   const chart = $("#hourlyChart");
   const summary = $(".hourly-summary");
   const context = $("#hourlyContext");
-  if (!preserve) {
+  if (!state.shown.hourly) {
     setLoading($("#hourlyTotal"));
     $("#hourlyLedger").innerHTML = `<span class="hourly-placeholder">${escapeHTML(t("common.loading"))}</span>`;
     setLoading($("#hourlyCost"));
@@ -829,7 +852,6 @@ async function loadHourlyUsage({ preserve = false } = {}) {
     state.hourlyWindow = windows;
     syncHourlyNavigator(windows);
     state.hourlyPoints = fillCompleteHours(series.points || [], windows);
-    state.hourlyLoaded = true;
     state.shown.hourly = windows.date;
     renderHourlyUsage(state.hourlyPoints, windows);
     animateHourlyChart(state.hourlyNavigationDirection);
@@ -845,6 +867,7 @@ async function loadHourlyUsage({ preserve = false } = {}) {
         finishHourlyContextUpdate();
       } else {
         state.shown.hourly = "";
+        state.hourlyWindow = windows;
         state.hourlyPoints = [];
         renderHourlyLine([], message);
       }
@@ -893,7 +916,7 @@ function animateHourlyChart(direction) {
 function navigateHourlyDate(value, direction = 0) {
   const next = normalizeHourlyDate(value);
   state.hourlyPicked = true;
-  if (next === state.hourlyDate && state.hourlyLoaded) {
+  if (next === state.hourlyDate && state.shown.hourly === next) {
     syncHourlyNavigator(hourlyWindow(next));
     return;
   }
@@ -901,7 +924,7 @@ function navigateHourlyDate(value, direction = 0) {
   state.hourlyDate = next;
   state.hourlyPointDate = "";
   syncHourlyNavigator(hourlyWindow(next));
-  loadHourlyUsage({ preserve: state.hourlyLoaded });
+  loadHourlyUsage();
 }
 
 // Without a point, note is why there is none.
@@ -1505,7 +1528,7 @@ async function loadSessions({ preserve = false } = {}) {
     $("#treePagination").hidden = !tree;
     $("#treePrevious").disabled = state.treeOffset === 0;
     $("#treeNext").disabled = state.treeOffset + TREE_PAGE >= Number(sessions.root_count || 0);
-    $("#treeCount").textContent = t("tree.roots", { count: sessions.root_count || 0 });
+    $("#treeCount").textContent = t("tree.roots", { count: i18n.formatNumber(sessions.root_count || 0) });
     if (!tree && items.length) loadSessionEstimates(estimatesURL, serial, sessions.data_revision);
   } catch (error) {
     if (serial !== state.requestSerial.sessions) return;
@@ -1958,11 +1981,8 @@ function setupEvents() {
   $("#warningButton").addEventListener("click", () => { openDialog($("#warningsDialog")); loadWarnings(); });
   $("#exportButton").addEventListener("click", () => { setExportLinks(); openDialog($("#exportDialog")); });
   const runScan = async (rebuild = false) => {
-    const button = $("#scanButton");
-    const rebuildButton = $("#confirmRebuild");
-    button.disabled = true;
-    rebuildButton.disabled = true;
-    $(".scan-icon").classList.add("spin");
+    state.asksScan = true;
+    showScanning();
     try {
       const refreshFilterOptions = Boolean(state.filterOptions);
       const result = await send("/api/v1/rescan", { rebuild });
@@ -1979,10 +1999,11 @@ function setupEvents() {
       } else {
         toast(error.message, true);
       }
+      // Another scan may run, or the service may have stopped.
+      if (await loadStatus().catch(() => false)) state.pendingDataRefresh = true;
     } finally {
-      button.disabled = false;
-      rebuildButton.disabled = false;
-      $(".scan-icon").classList.remove("spin");
+      state.asksScan = false;
+      showScanning();
     }
   };
   $("#scanButton").addEventListener("click", () => runScan(false));
@@ -2008,9 +2029,10 @@ async function localeChanged() {
   renderFilterOptions();
   renderFilterChips();
   showLimitsRangeError("");
+  if (state.status) renderStatus();
   // The status may tell that what the view shows has changed.
   await loadStatus().catch((error) => toast(error.message, true));
-  await loadCurrentView({ preserve: false });
+  await loadCurrentView({ preserve: true });
 }
 
 function scheduleStatusPoll(delay = document.visibilityState === "visible" ? VISIBLE_STATUS_POLL_MS : HIDDEN_STATUS_POLL_MS) {

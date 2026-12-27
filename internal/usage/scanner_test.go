@@ -797,6 +797,48 @@ func TestSingleMetadataForkFixturesUseImplicitFirstSnapshotBaseline(t *testing.T
 	}
 }
 
+// What a fork opens with is written at once. A scan in the middle of that waits
+// for what follows, which tells where the fork's own records begin.
+func TestForkReadWhileItOpensWaits(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, "sessions")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	parent := []string{`{"timestamp":"2026-07-30T01:00:00Z","type":"session_meta","payload":{"id":"parent","cwd":"/parent"}}`,
+		tokenLine("2026-07-30T01:00:01Z", usage(120, 20, 0, 30, 3, 150), usage(120, 20, 0, 30, 3, 150))}
+	writeRollout(t, dir, rolloutFile{"parent.jsonl", parent}, len(parent))
+	for name, at := range map[string]string{"with the times of the copy": "2026-07-30T02:00:00.100Z", "with those of the parent": "2026-07-30T01:00:01Z"} {
+		t.Run(name, func(t *testing.T) {
+			child := []string{
+				`{"timestamp":"2026-07-30T02:00:00Z","type":"session_meta","payload":{"id":"019fb0bf-fd00-7000-8000-000000000001","forked_from_id":"parent","cwd":"/child"}}`,
+				tokenLine(at, usage(120, 20, 0, 30, 3, 150), usage(120, 20, 0, 30, 3, 150)),
+				taskStarted("2026-07-30T02:00:00.200Z", "019fb0bf-fdc8-7000-8000-000000000002"),
+				tokenLine("2026-07-30T02:00:07Z", usage(145, 25, 0, 35, 4, 180), usage(25, 5, 0, 5, 1, 30)),
+			}
+			st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			scanner := &Scanner{Store: st}
+			for _, written := range []int{1, 2, 4} {
+				writeRollout(t, dir, rolloutFile{"child.jsonl", child}, written)
+				if result, err := scanner.Scan(context.Background(), []string{home}, false); err != nil || result.Warnings != 0 {
+					t.Fatalf("%d lines: %+v, %v", written, result, err)
+				}
+				want := int64(150)
+				if written == 4 {
+					want = 180
+				}
+				if summary, err := st.Summary(context.Background(), model.Filter{}); err != nil || summary.GrandTotal != want {
+					t.Errorf("%d lines count %d, want %d: %v", written, summary.GrandTotal, want, err)
+				}
+			}
+		})
+	}
+}
+
 func TestImplicitForkWaitsForApprovalIfExplicitParentBoundaryArrivesLater(t *testing.T) {
 	root := t.TempDir()
 	home := filepath.Join(root, ".codex")
@@ -814,7 +856,7 @@ func TestImplicitForkWaitsForApprovalIfExplicitParentBoundaryArrivesLater(t *tes
 	childPath := filepath.Join(dir, "a-staged-child.jsonl")
 	staged := strings.Join([]string{
 		`{"timestamp":"2026-07-30T02:00:00Z","type":"session_meta","payload":{"id":"staged-child","forked_from_id":"staged-parent","cwd":"/child"}}`,
-		tokenLine("2026-07-30T01:00:01Z", usage(120, 20, 0, 30, 3, 150), usage(120, 20, 0, 30, 3, 150)),
+		tokenLine("2026-07-30T02:00:05Z", usage(120, 20, 0, 30, 3, 150), usage(120, 20, 0, 30, 3, 150)),
 	}, "\n") + "\n"
 	if err := os.WriteFile(childPath, []byte(staged), 0o600); err != nil {
 		t.Fatal(err)
@@ -840,8 +882,8 @@ func TestImplicitForkWaitsForApprovalIfExplicitParentBoundaryArrivesLater(t *tes
 	}
 	continuation := strings.Join([]string{
 		`{"timestamp":"2026-07-30T01:00:00Z","type":"session_meta","payload":{"id":"staged-parent","cwd":"/parent"}}`,
-		`{"timestamp":"2026-07-30T02:00:01Z","type":"turn_context","payload":{"turn_id":"child-turn","cwd":"/child","model":"gpt-test"}}`,
-		tokenLine("2026-07-30T02:00:02Z", usage(145, 25, 0, 35, 4, 180), usage(25, 5, 0, 5, 1, 30)),
+		`{"timestamp":"2026-07-30T02:00:06Z","type":"turn_context","payload":{"turn_id":"child-turn","cwd":"/child","model":"gpt-test"}}`,
+		tokenLine("2026-07-30T02:00:07Z", usage(145, 25, 0, 35, 4, 180), usage(25, 5, 0, 5, 1, 30)),
 	}, "\n") + "\n"
 	_, writeErr := file.WriteString(continuation)
 	closeErr := file.Close()

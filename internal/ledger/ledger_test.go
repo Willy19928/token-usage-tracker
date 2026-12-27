@@ -23,6 +23,20 @@ func writeLines(t *testing.T, path string, lines ...string) {
 	}
 }
 
+func appendTo(t *testing.T, path, text string) {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(text); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func openClaudeFixture(t *testing.T, lines ...string) *Provider {
 	t.Helper()
 	home := t.TempDir()
@@ -603,7 +617,7 @@ func TestClaudeWebSearchCount(t *testing.T) {
 		line := strings.Replace(claudeLine("a", "req_a", "2026-10-01T00:00:00Z", ""), `"output_tokens":50,`, `"output_tokens":50,"server_tool_use":{"web_search_requests":`+value+`},`, 1)
 		path := filepath.Join(t.TempDir(), "session.jsonl")
 		writeLines(t, path, line)
-		records, invalid, read, _ := readClaudeTranscript(path)
+		records, invalid, read := readClaudeTranscript(path)
 		if len(records) != 1 || invalid != 0 || !read || records[0].WebSearch != want {
 			t.Fatalf("%s: %+v, %d invalid", value, records, invalid)
 		}

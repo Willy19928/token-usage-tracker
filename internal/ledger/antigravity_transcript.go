@@ -60,9 +60,9 @@ type agEvent struct {
 }
 
 // readAntigravityEvents reads a transcript's events. A line that is not JSON
-// is skipped and counted in invalid; unfinished is set when that line is the
-// last one and has no line end yet, so it may still be being written.
-func readAntigravityEvents(data []byte) (events []agEvent, invalid int, unfinished bool) {
+// is skipped, and counted in invalid unless it is the last one without a line
+// end, which may still be being written.
+func readAntigravityEvents(data []byte) (events []agEvent, invalid int) {
 	lines := bytes.Split(data, []byte("\n"))
 	line := int64(0)
 	for i, text := range lines {
@@ -74,13 +74,11 @@ func readAntigravityEvents(data []byte) (events []agEvent, invalid int, unfinish
 		switch value, err := parseJS([]byte(text)); {
 		case err == nil:
 			events = append(events, agEvent{value, line})
-		case i == len(lines)-1:
-			unfinished = true
-		default:
+		case i < len(lines)-1:
 			invalid++
 		}
 	}
-	return events, invalid, unfinished
+	return events, invalid
 }
 
 // selectionChoices finds the model choices a transcript records, on the line

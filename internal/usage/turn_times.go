@@ -46,6 +46,22 @@ func recordTime(cursor *store.FileCursor, turn string, at time.Time) time.Time {
 	return at
 }
 
+// written is when a record of a turn with the outer time at was written, as far
+// as it tells: a rewritten rollout does by the turn's start, and not at all when
+// that was not read now.
+func (f *fileScan) written(turn string, at time.Time) time.Time {
+	if !f.cursor.Rewrite.Flat {
+		return at
+	}
+	if flat, err := parseTimestamp(f.cursor.Rewrite.MetaAt); err != nil || !at.Equal(flat) {
+		return at
+	}
+	if started := f.began[turn]; started > 0 {
+		return time.Unix(started, 0).UTC()
+	}
+	return time.Time{}
+}
+
 // withTurnStart returns starts with the turn's start, or without the turn at 0.
 // The map given stays as it is: a record that fails takes its cursor back.
 func withTurnStart(starts map[string]int64, turn string, at int64) map[string]int64 {

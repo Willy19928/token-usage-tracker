@@ -282,7 +282,7 @@ function limitCard(payload, window, { inRow = false } = {}) {
       </div>
       ${limitMeter(title, reading)}
       <div class="limit-card-foot">
-        <time datetime="${escapeHTML(window.resets_at || "")}">${escapeHTML(reading.resetText)}</time>
+        <time${validTime(window.resets_at) ? ` datetime="${escapeHTML(window.resets_at)}"` : ""}>${escapeHTML(reading.resetText)}</time>
         ${reading.countdown ? `<strong>${escapeHTML(reading.countdown)}</strong>` : ""}
       </div>
       ${limitTokensLine(window)}
@@ -589,8 +589,10 @@ function drawLimitChart(body, legend, series, since, until, payloads, redraw) {
   const hidden = state.limitsHiddenSeries;
   const visible = series.filter((item) => !hidden.has(limitSeriesId(item)));
   // Within one chart the window length is fixed, so a shade of the tool's
-  // color and a dash tell its accounts apart.
-  const dashFor = (item) => ["", "6 4", "2 4", "10 3 2 3"][limitAccountIndex(item, payloads.series) % 4];
+  // color and a dash tell its accounts apart, and the next dashes the limits
+  // of one account.
+  const limitIndex = (item) => series.filter((other) => other.provider === item.provider && other.account === item.account).indexOf(item);
+  const dashFor = (item) => ["", "6 4", "2 4", "10 3 2 3"][(limitAccountIndex(item, payloads.series) + limitIndex(item)) % 4];
   const toneFor = (item) => `${item.provider}${["", " shade-1", " shade-2"][limitAccountIndex(item, payloads.series) % 3]}`;
   const paths = visible.map((item) => limitSegments(item, until).map((segment) => {
     let d = "";

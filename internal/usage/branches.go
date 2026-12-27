@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"slices"
 
 	"tokenusage/internal/model"
 	"tokenusage/internal/store"
@@ -124,8 +125,8 @@ func (f *fileScan) ensureSessionPoints(ctx context.Context, session string) erro
 	if err != nil {
 		return err
 	}
-	missing, waits := f.pointsUnreadable[session]
-	if !done && !(waits && rolloutGone(missing)) {
+	missing := f.pointsUnreadable[session]
+	if !done && (len(missing) == 0 || slices.ContainsFunc(missing, func(path string) bool { return !rolloutGone(path) })) {
 		files, err := f.store.SessionFileCursors(ctx, session)
 		if err != nil {
 			return err
@@ -133,7 +134,7 @@ func (f *fileScan) ensureSessionPoints(ctx context.Context, session string) erro
 		if missing, err = f.backfillSessionPoints(ctx, session, files); err != nil {
 			return err
 		}
-		if missing != "" {
+		if len(missing) > 0 {
 			f.pointsUnreadable[session] = missing
 		} else {
 			delete(f.pointsUnreadable, session)
@@ -150,9 +151,9 @@ func (f *fileScan) ensureSessionPoints(ctx context.Context, session string) erro
 }
 
 // backfillSessionPoints records the snapshots of the session's files read before
-// as far as they were counted. It returns the path of a file found nowhere,
-// which leaves the session open for when it turns up.
-func (f *fileScan) backfillSessionPoints(ctx context.Context, session string, files []store.SessionFileCursor) (missing string, err error) {
+// as far as they were counted. It returns the paths of files found nowhere,
+// which leave the session open for when they turn up.
+func (f *fileScan) backfillSessionPoints(ctx context.Context, session string, files []store.SessionFileCursor) (missing []string, err error) {
 	for _, file := range files {
 		read := func(path string) error {
 			from := file.ReplayOffset
@@ -171,16 +172,16 @@ func (f *fileScan) backfillSessionPoints(ctx context.Context, session string, fi
 			// The file may have moved.
 			moved, findErr := f.home.movedTo(file)
 			if findErr != nil {
-				return "", findErr
+				return nil, findErr
 			}
 			if moved != "" {
 				err = read(moved)
 			}
 		}
 		if errors.Is(err, fs.ErrNotExist) {
-			missing = file.Path
+			missing = append(missing, file.Path)
 		} else if err != nil {
-			return "", err
+			return nil, err
 		}
 	}
 	return missing, nil

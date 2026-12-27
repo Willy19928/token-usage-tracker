@@ -33,15 +33,20 @@ func newUpdater(paths config.Paths) *updater.Manager {
 		apply = func(candidate, version, digest string) error {
 			dir := filepath.Dir(candidate)
 			helper := filepath.Join(dir, programName("update-helper"))
-			if err := copyExecutable(executable, helper); err != nil {
-				return err
+			if err := updater.WhileHeld(func() error { return copyExecutable(executable, helper) }); err != nil {
+				return fmt.Errorf("複製更新程式: %w", err)
 			}
 			job := updateJob{Version: version, Digest: digest, Managed: platform.ManagedUpdateService(), Executable: paths.InstalledEXE}
 			path := filepath.Join(dir, "job.json")
 			if err := updater.WriteJSON(path, job); err != nil {
 				return err
 			}
-			return platform.StartUpdateHelper(helper, path, paths.StateDir, job.Managed)
+			if err := updater.WhileHeld(func() error {
+				return platform.StartUpdateHelper(helper, path, paths.StateDir, job.Managed)
+			}); err != nil {
+				return fmt.Errorf("啟動更新程式: %w", err)
+			}
+			return nil
 		}
 	}
 	m := updater.New(paths.StateDir, Version, runtime.GOOS, runtime.GOARCH, apply)
@@ -124,6 +129,11 @@ func installUpdate(paths config.Paths, path, helper string, job updateJob) (stri
 	if !updater.Newer(job.Version, Version) {
 		return "failed", fmt.Errorf("只能更新到較新的穩定版")
 	}
+	defer func() { _ = os.Remove(path) }() // A completed job cannot be replayed.
+	// Recorded under this helper's PID, so the server notices if it dies.
+	if err := updater.WriteResult(paths.StateDir, updater.Result{Phase: "installing", Target: job.Version}); err != nil {
+		return "failed", err
+	}
 	if job.Executable != "" {
 		// The server offers an update only when it runs as the install target
 		// (newUpdater), and copied itself here as the helper; so the target
@@ -133,18 +143,13 @@ func installUpdate(paths config.Paths, path, helper string, job updateJob) (stri
 		}
 		same, err := sameContent(job.Executable, helper)
 		if err != nil {
-			return "failed", err
+			return "failed", fmt.Errorf("讀取目前的程式: %w", err)
 		}
 		if !same {
 			return "failed", fmt.Errorf("更新目標不是本程式")
 		}
 		paths.InstalledEXE = filepath.Clean(job.Executable)
 		paths.InstallDir = filepath.Dir(paths.InstalledEXE)
-	}
-	defer func() { _ = os.Remove(path) }() // A completed job cannot be replayed.
-	// Recorded under this helper's PID, so the server notices if it dies.
-	if err := updater.WriteResult(paths.StateDir, updater.Result{Phase: "installing", Target: job.Version}); err != nil {
-		return "failed", err
 	}
 	return runUpdate(paths, filepath.Dir(path), job)
 }
@@ -240,10 +245,10 @@ func runUpdate(paths config.Paths, dir string, job updateJob) (string, error) {
 	if err := updater.Verify(candidate, job.Digest); err != nil {
 		return "failed", err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 	var output []byte
-	err := fspath.WhileHeld(func() (err error) {
+	err := updater.WhileHeld(func() (err error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
 		output, err = platform.UnseenCommand(ctx, candidate, "--version").Output()
 		return err
 	})
@@ -260,8 +265,10 @@ func runUpdate(paths config.Paths, dir string, job updateJob) (string, error) {
 		DataFiles: updateDataFiles(paths),
 		Copy:      copyUpdateFile,
 		Stop:      func() error { return platform.StopForUpdate(paths.InstalledEXE, paths.StateDir, job.Managed) },
-		Start:     func() error { return platform.StartAfterUpdate(paths.InstalledEXE, job.Managed) },
-		Healthy:   func() error { return waitUpdateHealth(url, job.Version) },
+		Start: func() error {
+			return updater.WhileHeld(func() error { return platform.StartAfterUpdate(paths.InstalledEXE, job.Managed) })
+		},
+		Healthy: func() error { return waitUpdateHealth(url, job.Version) },
 	}
 	phase, err := t.Run()
 	if phase == "rolled_back" {
@@ -277,7 +284,7 @@ func copyUpdateFile(source, destination string) error {
 	if err != nil {
 		return err
 	}
-	return copyFile(source, destination, info.Mode().Perm())
+	return updater.WhileHeld(func() error { return copyFile(source, destination, info.Mode().Perm()) })
 }
 
 func waitUpdateHealth(url, version string) error {

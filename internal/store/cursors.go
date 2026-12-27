@@ -56,6 +56,8 @@ type AccountingState struct {
 	LastTurnID string `json:"last_turn_id,omitempty"`
 	// OneRequest is set while the counter holds just one request.
 	OneRequest bool `json:"one_request,omitempty"`
+	// Opened is the counter that LastTurnID began with, where that is known.
+	Opened *model.TokenUsage `json:"opened,omitempty"`
 }
 
 // RolloutRewrite follows a rollout that Codex rewrote. Such a file repeats the
@@ -73,8 +75,13 @@ type RolloutRewrite struct {
 	TurnStarts map[string]int64 `json:"turn_starts,omitempty"`
 	// Opening is set while nothing but metadata has been read.
 	Opening bool `json:"opening,omitempty"`
-	// Rewritten marks a file that opened with a later compaction window.
-	Rewritten bool `json:"rewritten,omitempty"`
+	// Rewritten marks a file that opened with a later compaction window, and
+	// Window is which one, unless an earlier version read it.
+	Rewritten bool  `json:"rewritten,omitempty"`
+	Window    int64 `json:"window,omitempty"`
+	// Reanchored marks a file read on from another place, as the part read
+	// before was changed since.
+	Reanchored bool `json:"reanchored,omitempty"`
 	// Trimmed is the thread usage before that compaction, waiting for the
 	// first token count, and TrimmedID the compaction's response.
 	Trimmed   *model.TokenUsage `json:"trimmed,omitempty"`

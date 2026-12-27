@@ -1,10 +1,8 @@
 package store
 
 import (
-	"cmp"
 	"context"
 	"errors"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -39,7 +37,7 @@ func (s *Store) InsertEvent(ctx context.Context, event model.UsageEvent, originP
 		id,usage_at,local_date,local_hour,hour_start,segment,observed_at,machine_id,session_id,turn_id,model,source,agent_type,
 		project_path,thread_title,provenance,confidence,codex_home,origin_path,service_mode,service_tier,mode_source,
 		`+strings.Join(tokenColumns, ",")+`) VALUES(?`+strings.Repeat(",?", 27)+`)`,
-		row(event.ID, sqlitedb.Seconds(event.Timestamp), cmp.Or(event.LocalDate, date), cmp.Or(event.LocalHour, hour), start,
+		row(event.ID, sqlitedb.Seconds(event.Timestamp), date, hour, start,
 			event.Segment, sqlitedb.Seconds(event.ObservedAt), event.MachineID, event.SessionID, event.TurnID, event.Model,
 			event.Source, defaultAgent(event.AgentType), fspath.Project(event.ProjectPath), event.ThreadTitle, event.Provenance,
 			event.Confidence, event.CodexHome, originPath, event.ServiceMode.ServiceMode, event.ServiceTier, event.ModeSource,
@@ -62,6 +60,12 @@ func (s *Store) EventPaths(ctx context.Context, session string) ([]string, error
 		WHERE provenance='session_jsonl' AND session_id=?`, session)
 }
 
+// EventCount is how many events were counted from a session's rollouts.
+func (s *Store) EventCount(ctx context.Context, session string) (n int64, err error) {
+	err = s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_events WHERE provenance='session_jsonl' AND session_id=?`, session).Scan(&n)
+	return n, err
+}
+
 // DeleteEvent removes an event counted from path when it holds exactly usage.
 func (s *Store) DeleteEvent(ctx context.Context, id, path string, usage model.TokenUsage) error {
 	_, err := s.writer().ExecContext(ctx, `DELETE FROM usage_events WHERE id=? AND origin_path=? AND `+strings.Join(tokenColumns, "=? AND ")+`=?`,
@@ -72,10 +76,10 @@ func (s *Store) DeleteEvent(ctx context.Context, id, path string, usage model.To
 // AdoptEvents gives the events that a session counted from a rollout, when that
 // was at a path now unknown, the path of the file with the same name.
 func (s *Store) AdoptEvents(ctx context.Context, session, path string) error {
-	name := string(filepath.Separator) + filepath.Base(path)
+	name := path[strings.LastIndexAny(path, `/\`)+1:]
 	_, err := s.writer().ExecContext(ctx, `UPDATE usage_events SET origin_path=?1 WHERE provenance='session_jsonl' AND session_id=?2 AND origin_path<>?1
-		AND origin_path LIKE ?3 ESCAPE '~' AND NOT EXISTS (SELECT 1 FROM file_cursors c WHERE c.path=origin_path)`,
-		path, session, "%"+likeEscaper.Replace(name))
+		AND (origin_path LIKE '%/'||?3 ESCAPE '~' OR origin_path LIKE '%\'||?3 ESCAPE '~') AND NOT EXISTS (SELECT 1 FROM file_cursors c WHERE c.path=origin_path)`,
+		path, session, likeEscaper.Replace(name))
 	return err
 }
 
