@@ -1,7 +1,6 @@
 package usage
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -80,7 +79,12 @@ func (f *fileScan) tokenCount(ctx context.Context, payload eventPayload, at stri
 		return f.countedByRequests(ctx, f.snapshot(info, at, offset))
 	}
 	if opens {
-		if err := cmp.Or(f.openOnHistory(ctx, info), f.resumeRestartedCounter(ctx, info)); err != nil {
+		if err := f.resumeRestartedCounter(ctx, info); err != nil {
+			return err
+		}
+	}
+	if opens && cursor.Cumulative.IsZero() {
+		if err := f.openOnHistory(ctx, info); err != nil {
 			return err
 		}
 	}
@@ -168,34 +172,34 @@ func (f *fileScan) inheritTurnProgress(ctx context.Context) error {
 
 // openOnHistory starts the counter of a file that goes on from another one from
 // where that one's was: before the request its first token count reports or,
-// when the thread it was forked from counted that one already, as at a usage
-// limit, after it.
+// when that one was counted already, as at a usage limit, after it.
 func (f *fileScan) openOnHistory(ctx context.Context, info tokenInfo) error {
 	in, err := f.inspect(ctx)
 	if err != nil || !in.Owner.historyElsewhere() {
 		return err
 	}
-	base, err := f.historyBefore(ctx, in.ForkedFromID, info)
+	base, err := f.historyBefore(ctx, firstNonEmpty(in.ForkedFromID, f.cursor.SessionID), info)
 	f.cursor.Cumulative, f.cursor.InheritedBaseline = base, !base.IsZero()
 	return err
 }
 
 // historyBefore is the state of the counter that the first token count of a
-// file going on from another one adds to, given the thread it was forked from.
-func (f *fileScan) historyBefore(ctx context.Context, parent string, info tokenInfo) (model.TokenUsage, error) {
+// file adds to that goes on from one of session's. Another session's files are to
+// be read before.
+func (f *fileScan) historyBefore(ctx context.Context, session string, info tokenInfo) (model.TokenUsage, error) {
 	total, last := info.Total.usage(), info.Last.usage()
 	base, request := requestOf(total, last)
 	if !request {
 		// Nothing tells that any of it is new.
 		return total, nil
 	}
-	if parent == "" {
-		return base, nil
+	if session != f.cursor.SessionID && f.putsOff {
+		return base, &putOffError{f.cursor.SessionID, session}
 	}
-	if err := f.ensureSessionPoints(ctx, parent); err != nil {
+	if err := f.ensureSessionPoints(ctx, session); err != nil {
 		return base, err
 	}
-	if known, err := f.store.SessionSnapshotKnown(ctx, parent, total, last); err != nil || !known {
+	if known, err := f.store.SessionSnapshotKnown(ctx, session, total, last); err != nil || !known {
 		return base, err
 	}
 	return total, nil
@@ -298,7 +302,7 @@ func (f *fileScan) countedByRequests(ctx context.Context, snap tokenSnapshot) er
 	if err := f.recordCounted(ctx, snap); err != nil {
 		return err
 	}
-	if snap.request && sessionScoped(cursor) {
+	if snap.request {
 		if err := f.store.RecordSessionPoint(ctx, cursor.SessionID, snap.base, model.TokenUsage{}); err != nil {
 			return err
 		}

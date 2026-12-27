@@ -79,10 +79,11 @@ func TestReadStateThreadsPrefersTheGivenName(t *testing.T) {
 	}
 	defer db.Close()
 	if _, err := db.Exec(`CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, name TEXT);
-		INSERT INTO threads VALUES('named','a','made','given'),('listed','b','made',NULL),('blank','c','made','  '),('cleared','d','made','')`); err != nil {
+		INSERT INTO threads VALUES('named','a','made','given'),('listed','b','made',NULL),('blank','c','made','  '),('cleared','d','made',''),('listed-first','e','made',NULL)`); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(home, "session_index.jsonl"), []byte(`{"id":"named","thread_name":"older"}
+	if err := os.WriteFile(filepath.Join(home, "session_index.jsonl"), []byte("\ufeff"+`{"id":"listed-first","thread_name":"given"}
+{"id":"named","thread_name":"older"}
 {"id":"listed","thread_name":"first"}
 {"id":"cleared","thread_name":"first"}
 damaged
@@ -96,7 +97,7 @@ damaged
 		t.Fatal(err)
 	}
 	for _, item := range items {
-		if want := map[string]string{"named": "given", "listed": "second", "blank": "made", "cleared": "made"}[item.SessionID]; item.Title != want {
+		if want := map[string]string{"named": "given", "listed": "second", "blank": "made", "cleared": "made", "listed-first": "given"}[item.SessionID]; item.Title != want {
 			t.Errorf("%s is called %q, want %q", item.SessionID, item.Title, want)
 		}
 	}

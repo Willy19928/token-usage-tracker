@@ -370,7 +370,7 @@ function setupPricing() {
     tab.addEventListener("click", () => { if (tab.dataset.pricingProvider !== state.pricingProvider) loadPricing(tab.dataset.pricingProvider); });
   }
   $("#newOverrideModel").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") { event.preventDefault(); $("#addOverride").click(); }
+    if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); $("#addOverride").click(); }
   });
   $("#savePricing").addEventListener("click", savePricing);
 }

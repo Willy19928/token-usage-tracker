@@ -28,7 +28,7 @@ func (p *Provider) Select(filter model.Filter, loc *time.Location) []Entry {
 		needle := strings.ToLower(filter.Search)
 		sessions = map[string]bool{}
 		for _, e := range entries {
-			if strings.Contains(e.Session, needle) || strings.Contains(strings.ToLower(e.Model), needle) ||
+			if strings.Contains(strings.ToLower(e.Session), needle) || strings.Contains(strings.ToLower(e.Model), needle) ||
 				strings.Contains(strings.ToLower(p.Label), needle) {
 				sessions[e.Session] = true
 			}

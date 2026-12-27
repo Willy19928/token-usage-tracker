@@ -409,6 +409,22 @@ func TestParseSince(t *testing.T) {
 	}
 }
 
+// A value no usage can have is an error, not a filter that finds nothing.
+func TestParseFilterRefusesUnknownKinds(t *testing.T) {
+	for name, values := range map[string][]string{
+		"agent_type": {"main", "subagent", "guardian", "memory", ""}, "confidence": {"exact", "gap_fallback", "estimated", ""},
+	} {
+		for _, value := range values {
+			if _, err := parseFilter(url.Values{name: {value}}, time.UTC); err != nil {
+				t.Errorf("%s=%s: %v", name, value, err)
+			}
+		}
+		if _, err := parseFilter(url.Values{name: {"other"}}, time.UTC); err == nil {
+			t.Errorf("%s=other passes", name)
+		}
+	}
+}
+
 func TestParseFilterDateUsesOneLocalNaturalDay(t *testing.T) {
 	previousLocal := time.Local
 	time.Local = time.FixedZone("test", 8*60*60)

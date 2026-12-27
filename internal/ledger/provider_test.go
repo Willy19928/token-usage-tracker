@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"tokenusage/internal/sqlitedb"
@@ -134,6 +135,32 @@ func TestLedgerOfAReleasedVersionTakesNewRecords(t *testing.T) {
 // A scan that finds every source as the last one left it saves only when it
 // was made, and the view stays. One made by another process in between is seen
 // all the same, as are custom rates set there.
+// Other processes tell by the time of the latest scan that there was one.
+func TestScansAtOnceHaveTimesOfTheirOwn(t *testing.T) {
+	directory, home := t.TempDir(), t.TempDir()
+	synctest.Test(t, func(t *testing.T) { // the clock stands still
+		var providers [2]*Provider
+		for i := range providers {
+			p, err := OpenClaude(directory, []string{home})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			providers[i] = p
+			scanOK(t, p)
+		}
+		p, other := providers[0], providers[1]
+		for n := range 4 {
+			scanOK(t, p)
+			writeLines(t, filepath.Join(home, "projects", "p", fmt.Sprintf("s%d.jsonl", n)), claudeLine(fmt.Sprint("m", n), fmt.Sprint("r", n), fmt.Sprintf("2026-10-01T00:00:%02dZ", n), ""))
+			scanOK(t, other)
+			if scanOK(t, p); len(p.Entries()) != n+1 {
+				t.Fatalf("%d entries, want %d", len(p.Entries()), n+1)
+			}
+		}
+	})
+}
+
 func TestIdleScanSavesOnlyItsTime(t *testing.T) {
 	ctx := context.Background()
 	for name, open := range map[string]func(t *testing.T) (p, other *Provider, add func(n int)){

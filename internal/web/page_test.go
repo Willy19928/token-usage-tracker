@@ -197,7 +197,8 @@ func TestPagePricingCards(t *testing.T) {
 // leaving it, and the form starts from the range on screen.
 func TestPageLeavingTheOverviewDropsTheRangeAskedFor(t *testing.T) {
 	runPage(t, pageSource(t, "markChosen", "openLimitsRange", "chooseLimitsRange", "leaveLimitsOverview", "showLimitsRangeError", "loadLimitsOverview")+`
-	const nodes = {}, $ = (id) => nodes[id] ||= { focus() {} }, $$ = () => [], t = (key, values) => values?.error || key, escapeHTML = t, toast = t;
+	const nodes = {}, $ = (id) => nodes[id] ||= { focus() {} }, $$ = () => [], t = (key, values) => values?.error || key, escapeHTML = t;
+	const said = [], loadFailed = (message) => said.push(message);
 	const state = { limitsDays: "7", limitsCustom: { since: "3", until: "4" }, limitsRequested: null, requestSerial: { limits: 0 } };
 	const measurementTimezone = "UTC", LIMIT_PROVIDERS = [], scheduleLimitsRefresh = () => {}, renderLimitsSummary = () => {}, measuredMinute = (date) => Math.round((Date.now() - date) / 86400_000);
 	const drawn = [], renderLimitsChart = (data) => drawn.push(data);
@@ -223,7 +224,7 @@ func TestPageLeavingTheOverviewDropsTheRangeAskedFor(t *testing.T) {
 		check("shown again before anything was", nodes["#limitsChart"].innerHTML.includes("common.loading"), true);
 		answer(new Error("offline"));
 		await back;
-		check("a failure with nothing on screen", nodes["#limitsChart"].innerHTML.includes("offline"), true);
+		check("a failure with nothing on screen", [nodes["#limitsChart"].innerHTML.includes("offline"), said], [true, ["offline"]]);
 		const again = loadLimitsOverview({ preserve: true });
 		answer();
 		await again;
@@ -231,7 +232,7 @@ func TestPageLeavingTheOverviewDropsTheRangeAskedFor(t *testing.T) {
 		const refreshed = loadLimitsOverview({ preserve: true });
 		answer(new Error("offline"));
 		await refreshed;
-		check("a failure keeps what is on screen", [drawn, nodes["#limitsChart"].innerHTML], [["days=7"], "chart"]);
+		check("a failure keeps what is on screen", [drawn, nodes["#limitsChart"].innerHTML, said.length], [["days=7"], "chart", 1]);
 		chooseLimitsRange("custom");
 		openLimitsRange();
 		check("the form over a custom range", form(), [false, "3", "4"]);
@@ -684,9 +685,10 @@ func TestPageMonthIsOfTheSourceOnScreen(t *testing.T) {
 }
 
 // The limits left while they are read, and failing when they are shown again,
-// say so. What is asked for on their page is not shown on another.
+// say so and are asked for again. What is asked for on their page is not shown on another.
 func TestPageLimitsThatFailAreNotLoading(t *testing.T) {
-	runPage(t, pageSource(t, "loadLimits", "loadLimitsOverview", "leaveLimitsOverview", "showLimitsRangeError", "setClaudeLimits", "bindLimitHide")+pageParts+`
+	runPage(t, pageSource(t, "loadLimits", "loadLimitsOverview", "leaveLimitsOverview", "showLimitsRangeError", "setClaudeLimits", "bindLimitHide",
+		"toldFailures", "loadFailed")+pageParts+`
 	const state = { provider: "codex", view: "limits", limits: null, limitsOverviewShown: false, limitsRequested: null, limitsDays: "7", requestSerial };
 	const limitsRefreshTimer = 0, LIMIT_PROVIDERS = ["codex"], measurementTimezone = "UTC", scheduled = [], scheduleLimitsRefresh = (delay) => scheduled.push(delay), renderLimitsNote = () => {};
 	const renderLimits = () => { $("#limitsCurrent").innerHTML = $("#limitsStatus").innerHTML = $("#limitsHistory").innerHTML = "drawn"; }, limitAccountLabel = () => "";
@@ -706,7 +708,8 @@ func TestPageLimitsThatFailAreNotLoading(t *testing.T) {
 			await answerAll({ provider });
 			loadLimits({ preserve: true });
 			await answerAll(offline);
-			check(provider + " left while read, then failed", shows(), "limits.loadError offline");
+			check(provider + " left while read, then failed", [shows(), state.pendingDataRefresh], ["limits.loadError offline", true]);
+			state.pendingDataRefresh = false;
 			loadLimits({ preserve: true });
 			await answerAll({ provider });
 			loadLimits({ preserve: true });
@@ -839,9 +842,9 @@ func TestPageHourlyFollowsTheNewestDay(t *testing.T) {
 // What could not be read is asked for again, and told once.
 func TestPageFailuresAreRetried(t *testing.T) {
 	runPage(t, pageSource(t, "toldFailures", "loadFailed", "pollStatus")+pageClock+`
-	const said = [], toast = (text) => said.push(text), document = { visibilityState: "visible" }, followClock = none, loadStatus = async () => false;
+	const said = [], toast = (text) => said.push(text), document = { visibilityState: "visible" }, followClock = none, loadStatus = async () => changed;
 	const state = { pendingDataRefresh: false };
-	let fails = true, loads = 0;
+	let fails = true, loads = 0, changed = false;
 	const loadCurrentView = async () => { loads += 1; if (fails) loadFailed("offline"); };
 	(async () => {
 		await loadCurrentView();
@@ -855,6 +858,16 @@ func TestPageFailuresAreRetried(t *testing.T) {
 		fails = true;
 		await loadCurrentView();
 		check("the next failure", said, ["offline", "offline"]);
+		// The same while the data goes on changing.
+		changed = true;
+		await pollStatus();
+		check("still the same failure", said.length, 2);
+		fails = false;
+		await pollStatus();
+		await pollStatus();
+		fails = true;
+		await pollStatus();
+		check("a failure after all was there", said.length, 3);
 	})();
 	`)
 }
@@ -934,11 +947,26 @@ func TestPageAlmostAllIsNotAll(t *testing.T) {
 	`)
 }
 
+// The Enter that picks a word of an input method adds no model.
+func TestPageModelNameIsTypedWithAnInputMethod(t *testing.T) {
+	runPage(t, pageSource(t, "setupPricing")+`
+	const nodes = {}, $ = (id) => nodes[id] ||= { on: {}, addEventListener(kind, act) { this.on[kind] = act; }, click() { added += 1; } }, $$ = () => [];
+	const openPricingDialog = null, savePricing = null;
+	let added = 0;
+	setupPricing();
+	const enter = (isComposing) => nodes["#newOverrideModel"].on.keydown({ key: "Enter", isComposing, preventDefault() {} });
+	enter(true);
+	check("picking a word", added, 0);
+	enter(false);
+	check("done", added, 1);
+	`)
+}
+
 // The export holds what the view on screen lists.
 func TestPageExportsWhatWasSearchedFor(t *testing.T) {
 	runPage(t, pageSource(t, "filterQuery", "apiURL", "setExportLinks")+`
-	const nodes = {}, $ = (id) => nodes[id] ||= {}, currentBounds = () => ({ since: "2026-12-01" });
-	const state = { provider: "codex", view: "details", sessionSearch: "a b", filters: { model: "m" } };
+	const nodes = { "#sessionSearch": { value: " a b " } }, $ = (id) => nodes[id] ||= {}, currentBounds = () => ({ since: "2026-12-01" });
+	const state = { provider: "codex", view: "details", sessionSearch: "a", filters: { model: "m" } }; // the list still waits for the last letters
 	setExportLinks();
 	check("a search", nodes["#exportCsv"].href, "/api/v1/export?model=m&since=2026-12-01&q=a+b&format=csv&provider=codex");
 	state.view = "overview";

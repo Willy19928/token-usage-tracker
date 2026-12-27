@@ -1,7 +1,7 @@
 name: Release
 
-# A version tag builds the release files and leaves them in a draft release.
-# The draft is published by hand once its files have been tested.
+# A version tag tests, builds and publishes the release files, with that version's
+# section of ACCEPTANCE.md as the release notes.
 on:
   push:
     tags: ["v*"]
@@ -27,20 +27,30 @@ jobs:
       - name: Check that the tag names the program's version
         run: grep -qF "\"${GITHUB_REF_NAME#v}\"" <(grep -E '^\s*(var )?Version\s*=' internal/app/app.go)
 
+      - name: Read the release notes
+        run: |
+          awk -v heading="## $GITHUB_REF_NAME" '
+            /^## / { found = ($0 == heading || index($0, heading "（") == 1); next }
+            found' ACCEPTANCE.md > "$RUNNER_TEMP/section.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/section.md" || { echo "::error::ACCEPTANCE.md has no section for $GITHUB_REF_NAME"; exit 1; }
+          { echo '## 變更'; cat "$RUNNER_TEMP/section.md"; } > "$RUNNER_TEMP/notes.md"
+
       - name: Look for data races
         run: go test -race -timeout 25m ./...
 
       - name: Test and build
         run: bash scripts/build.sh
 
-      - name: Put the files in a draft release
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft || echo none)"
           case "$draft" in
-            none) gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Token Usage ${GITHUB_REF_NAME#v}" --notes "" dist/* ;;
-            true) gh release upload "$GITHUB_REF_NAME" --clobber dist/* ;;
+            none) gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Token Usage ${GITHUB_REF_NAME#v}" --notes "" ;;
+            true) ;; # left by a run that stopped before publishing
             *) echo "::error::$GITHUB_REF_NAME is already published"; exit 1 ;;
           esac
+          gh release upload "$GITHUB_REF_NAME" --clobber dist/*
+          gh release edit "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" --draft=false --latest

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,12 +75,18 @@ func (s *Scanner) Scan(ctx context.Context, homes []string, rebuild bool) (ScanR
 		// Everything is read again from the start.
 		s.pointsUnreadable, s.refused, s.pending = nil, nil, nil
 	}
-	pass := scanPass{Scanner: s, result: ScanResult{Homes: len(homes)}, homeOf: map[string]string{}}
+	pass := scanPass{Scanner: s, result: ScanResult{Homes: len(homes)}, homeOf: map[string]string{}, waiting: map[string]bool{}}
 	var err error
 	for _, home := range homes {
 		if err = pass.scanHome(ctx, home); err != nil {
 			break
 		}
+	}
+	if err == nil {
+		err = pass.scanPutOff(ctx)
+	}
+	for _, home := range pass.read {
+		s.scanDiagnosticModes(ctx, home)
 	}
 	if err == nil {
 		err = pass.failed
@@ -94,6 +101,16 @@ type scanPass struct {
 	result ScanResult
 	homeOf map[string]string // the home each session was first seen in
 	failed error             // the first file that could not be counted
+	read   []string          // the homes read so far
+	// putOff are the files to read after those of another session, in any home,
+	// and waiting the sessions they are of.
+	putOff  []putOffRollout
+	waiting map[string]bool
+}
+
+type putOffRollout struct {
+	foundRollout
+	putOffError
 }
 
 func (p *scanPass) warn(ctx context.Context, kind, path, detail string) {
@@ -135,20 +152,63 @@ func (p *scanPass) scanHome(ctx context.Context, named string) error {
 			continue
 		}
 		files++
-		result, err := p.scanFile(ctx, home, rollout, sessions[fspath.Key(rollout)])
-		p.result.add(result)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err != nil {
-			p.fail(ctx, rollout, err)
+		if err := p.scanRollout(ctx, foundRollout{home, rollout, sessions[fspath.Key(rollout)]}, true); err != nil {
+			return err
 		}
 	}
 	p.result.Files += files
 	if err := p.Store.UpdateScanState(ctx, path, discovery.StateDB, files, discovery.WarningKind, discovery.Warning); err != nil {
 		return err
 	}
-	p.scanDiagnosticModes(ctx, path)
+	p.read = append(p.read, path)
+	return nil
+}
+
+// scanRollout reads a rollout, or with putsOff leaves one for later that is to be
+// read after another. Only an end of ctx is an error.
+func (p *scanPass) scanRollout(ctx context.Context, rollout foundRollout, putsOff bool) error {
+	var waiting map[string]bool
+	if putsOff {
+		waiting = p.waiting
+	}
+	result, err := p.scanFile(ctx, rollout, putsOff, waiting)
+	p.result.add(result)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var later *putOffError
+	if errors.As(err, &later) {
+		p.putOff = append(p.putOff, putOffRollout{rollout, *later})
+		p.waiting[later.session] = true
+	} else if err != nil {
+		p.fail(ctx, rollout.path, err)
+	}
+	return nil
+}
+
+// scanPutOff reads the files put off, each after those of the session it goes on
+// from and after the ones of its own that come before it.
+func (p *scanPass) scanPutOff(ctx context.Context) error {
+	left := map[string]int{} // the files left of a session
+	for _, rollout := range p.putOff {
+		left[rollout.session]++
+	}
+	for len(p.putOff) > 0 {
+		passed := map[string]bool{}
+		next := slices.IndexFunc(p.putOff, func(rollout putOffRollout) bool {
+			ready := !passed[rollout.session] && (rollout.after == rollout.session || left[rollout.after] == 0)
+			passed[rollout.session] = true
+			return ready
+		})
+		// Those that go on from each other are read as they come.
+		next = max(next, 0)
+		rollout := p.putOff[next]
+		p.putOff = slices.Delete(p.putOff, next, next+1)
+		left[rollout.session]--
+		if err := p.scanRollout(ctx, rollout.foundRollout, false); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

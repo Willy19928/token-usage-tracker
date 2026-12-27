@@ -84,7 +84,7 @@ func threadNames(home string) map[string]string {
 		return nil
 	}
 	names := map[string]string{}
-	for line := range bytes.Lines(data) {
+	for line := range bytes.Lines(bytes.TrimPrefix(data, []byte("\ufeff"))) {
 		var thread struct {
 			ID   string `json:"id"`
 			Name string `json:"thread_name"`

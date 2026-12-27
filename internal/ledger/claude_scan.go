@@ -22,7 +22,7 @@ type claudeFingerprint struct {
 
 // claudeParserVersion must change whenever the same transcript would give
 // different records, so every transcript is read again once.
-const claudeParserVersion = 2
+const claudeParserVersion = 3
 
 // claudeFingerprintOf stats a transcript; ok is false when it could not be
 // checked.
@@ -43,7 +43,10 @@ type claudeRead struct {
 	// records are what the transcripts read hold, in the order in which
 	// conversations own them.
 	records []ClaudeRecord
-	scan    scanInfo
+	// issues are what the transcripts read hold that may need a look, by the
+	// hash of each.
+	issues map[string][]string
+	scan   scanInfo
 }
 
 // claudeSource is a transcript that changed since it was last read.
@@ -63,9 +66,9 @@ const (
 	claudeCountsFell       = "來源請求計數小於已儲存值，保留帳本待核對"
 )
 
-func (s *scanInfo) issue(text string) {
-	if !slices.Contains(s.Issues, text) {
-		s.Issues = append(s.Issues, text)
+func (r *claudeRead) issue(source, text string) {
+	if !slices.Contains(r.issues[source], text) {
+		r.issues[source] = append(r.issues[source], text)
 	}
 }
 
@@ -81,7 +84,7 @@ func (r *claudeRead) findTranscripts(homes []string) (files []string) {
 		_ = fspath.Walk(root, func(path string, d fs.DirEntry, err error) error {
 			switch {
 			case err != nil:
-				r.scan.issue(claudeFolderUnreadable)
+				r.scan.Issues = []string{claudeFolderUnreadable}
 				if d != nil && d.IsDir() {
 					return fs.SkipDir
 				}
@@ -98,7 +101,7 @@ func (r *claudeRead) findTranscripts(homes []string) (files []string) {
 // readClaudeHomes reads the transcripts that no longer match the fingerprint
 // they were last read with.
 func readClaudeHomes(homes []string, known map[string]claudeFingerprint) claudeRead {
-	r := claudeRead{live: map[string]bool{}, reread: map[string]bool{}, fingerprints: map[string]claudeFingerprint{}}
+	r := claudeRead{live: map[string]bool{}, reread: map[string]bool{}, fingerprints: map[string]claudeFingerprint{}, issues: map[string][]string{}}
 	files := r.findTranscripts(homes)
 	r.scan.SourceFiles = len(files)
 	var changed []claudeSource
@@ -237,11 +240,31 @@ func (r *claudeRead) save(ctx context.Context, tx *sql.Tx) error {
 			return err
 		}
 	}
-	return nil
+	return r.keepIssues(ctx, tx)
+}
+
+// claudeIssues is the state that holds what each transcript was last read with
+// that may need a look.
+const claudeIssues = "source-issues"
+
+// keepIssues saves the issues found. Those of a transcript that was not read
+// again stand as long as it is there.
+func (r *claudeRead) keepIssues(ctx context.Context, tx *sql.Tx) error {
+	var known map[string][]string
+	if _, err := state(ctx, tx, claudeIssues, &known); err != nil {
+		return err
+	}
+	for source, issues := range known {
+		if r.live[source] && !r.reread[source] {
+			r.issues[source] = issues
+		}
+	}
+	return putState(ctx, tx, claudeIssues, r.issues)
 }
 
 // follow is what a saved request becomes now that record was read of it.
 func (r *claudeRead) follow(before, record ClaudeRecord) ClaudeRecord {
+	source := record.Source
 	switch {
 	case before.Excluded != "":
 	case !r.reread[before.Source]:
@@ -260,7 +283,7 @@ func (r *claudeRead) follow(before, record ClaudeRecord) ClaudeRecord {
 		record = record.readWith(before)
 	}
 	if before.Totals.Total > record.Totals.Total {
-		r.scan.issue(claudeCountsFell)
+		r.issue(source, claudeCountsFell)
 		if before.IsSidechain && !record.IsSidechain {
 			before.IsSidechain, before.Excluded = false, ""
 		}
@@ -272,7 +295,7 @@ func (r *claudeRead) follow(before, record ClaudeRecord) ClaudeRecord {
 func (r *claudeRead) mergeCopies(prior, record ClaudeRecord) ClaudeRecord {
 	kept, ok := mergeClaudeCopies(prior, record)
 	if !ok {
-		r.scan.issue(claudeCopiesConflict)
+		r.issue(record.Source, claudeCopiesConflict)
 	}
 	return kept
 }

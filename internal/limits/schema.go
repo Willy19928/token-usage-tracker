@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS antigravity_copies (
 	bucket TEXT NOT NULL,
 	server TEXT NOT NULL,
 	resets_at INTEGER NOT NULL,
+	window_resets_at INTEGER NOT NULL DEFAULT 0,
 	used_percent REAL NOT NULL,
 	round INTEGER NOT NULL,
 	height REAL NOT NULL DEFAULT 0,
@@ -160,6 +161,7 @@ func migrateColumns(ctx context.Context, tx *sql.Tx) error {
 	const number, text = `INTEGER NOT NULL DEFAULT 0`, `TEXT NOT NULL DEFAULT ''`
 	for _, column := range []struct{ table, name, definition string }{
 		{"windows", "reset_early", number}, {"latest", "reported_at", number}, {"antigravity_copies", "height", `REAL NOT NULL DEFAULT 0`},
+		{"antigravity_copies", "window_resets_at", number},
 		{"file_cursors", "boundary", text}, {"file_cursors", "modified", number}, {"file_cursors", "flat", number},
 		{"file_cursors", "counter_input", number}, {"file_cursors", "counter_output", number}, {"file_cursors", "counter_told", number},
 		{"file_cursors", "copied_input", number}, {"file_cursors", "copied_output", number},

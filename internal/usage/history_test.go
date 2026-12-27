@@ -123,6 +123,215 @@ func TestFilesThatGoOnFromAnotherCountOnlyTheirOwn(t *testing.T) {
 	}
 }
 
+// historyLedger is a home of Codex and its ledger, with the files of a
+// conversation, historyParent, and of those that go on from it.
+type historyLedger struct {
+	homes []string
+	st    *store.Store
+}
+
+func newHistoryLedger(t *testing.T, homes int) *historyLedger {
+	t.Helper()
+	root := t.TempDir()
+	l := &historyLedger{st: openLedger(t, filepath.Join(root, "usage.sqlite"))}
+	for i := range homes {
+		home := filepath.Join(root, fmt.Sprint(i), ".codex")
+		if err := os.MkdirAll(filepath.Join(home, "sessions"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		l.homes = append(l.homes, home)
+	}
+	return l
+}
+
+func (l *historyLedger) write(t *testing.T, home int, hour, name string, lines ...string) string {
+	t.Helper()
+	return writeRollout(t, filepath.Join(l.homes[home], "sessions"), rolloutFile{"rollout-2026-11-20T" + hour + "-00-00-" + name + ".jsonl", lines}, len(lines))
+}
+
+func (l *historyLedger) check(t *testing.T, when string, rebuild bool, want int64) {
+	t.Helper()
+	if _, err := (&Scanner{Store: l.st}).Scan(context.Background(), l.homes, rebuild); err != nil {
+		t.Fatal(when, err)
+	}
+	if got := accountingSum(t, l.st); got != want {
+		t.Errorf("%s: counted %d, want %d", when, got, want)
+	}
+}
+
+// book adds an event an earlier version booked for a token count of session's in
+// turn, and has the files read again as that version left them.
+func (l *historyLedger) book(t *testing.T, session, turn string, total, booked int64) {
+	t.Helper()
+	usage := func(v vec) model.TokenUsage {
+		return model.TokenUsage{Input: v.in, CachedInput: v.cached, Output: v.out, ReasoningOutput: v.reasoning, Total: v.total}
+	}
+	id, counted := scopedEventID(session, &store.FileCursor{TurnID: turn}, usage(state(total))), usage(state(booked))
+	execLedger(t, l.st, fmt.Sprintf(`INSERT INTO usage_events(id,usage_at,observed_at,machine_id,session_id,turn_id,provenance,confidence,
+		input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,total_tokens) VALUES('%s',1795000000,0,'m','%s','%s','session_jsonl','exact',%d,%d,%d,%d,%d)`,
+		id, session, turn, counted.Input, counted.CachedInput, counted.Output, counted.ReasoningOutput, counted.Total))
+	execLedger(t, l.st, `DELETE FROM history_backfills`)
+	execLedger(t, l.st, `DELETE FROM session_points`)
+	execLedger(t, l.st, `DELETE FROM session_point_backfills`)
+}
+
+func historyCount(at string, total, last int64) string {
+	return snapshot("2026-11-20T"+at+":00Z", state(total), state(last))
+}
+
+// A counter that restarts with a turn is gone on from as well: by another file
+// of the conversation and by a fork, whichever of its requests they repeat.
+func TestFilesThatGoOnFromARestartedCounter(t *testing.T) {
+	first := []string{historyMeta("2026-11-20T01:00:00Z", historyParent, "", ""),
+		taskStarted("2026-11-20T01:00:01Z", "turn-1"), historyCount("01:01", 1000, 1000),
+		taskStarted("2026-11-20T01:02:00Z", "turn-2"), historyCount("01:03", 150, 150), historyCount("01:04", 400, 250), historyCount("01:05", 700, 300)}
+	for _, c := range []struct {
+		label             string
+		session, forked   string
+		total, last, want int64
+		repeats           bool
+	}{
+		{"the conversation repeats its last request", historyParent, "", 700, 300, 1700, true},
+		{"the conversation repeats one before", historyParent, "", 400, 250, 1700, true},
+		{"the conversation goes on", historyParent, "", 800, 100, 1800, false},
+		{"a fork repeats the last request", historyChild, historyParent, 700, 300, 1700, true},
+		{"a fork repeats one before", historyChild, historyParent, 400, 250, 1700, true},
+		{"a fork goes on", historyChild, historyParent, 800, 100, 1800, false},
+	} {
+		t.Run(c.label, func(t *testing.T) {
+			l := newHistoryLedger(t, 1)
+			l.write(t, 0, "01", historyParent, first...)
+			name := historyParent + "_" + historySecond
+			if c.forked != "" {
+				name = historyChild
+			}
+			next := []string{historyMeta("2026-11-20T02:00:00Z", c.session, c.forked, historyParent), taskStarted("2026-11-20T02:00:01Z", historyTurn), historyCount("02:01", c.total, c.last)}
+			l.write(t, 0, "02", name, next...)
+			l.check(t, "read", false, c.want)
+			if c.repeats {
+				l.book(t, c.session, historyTurn, c.total, c.last)
+				l.check(t, "after an upgrade", false, c.want)
+			}
+			next = append(next, taskStarted("2026-11-20T03:00:01Z", "turn-4"), historyCount("03:01", c.total+50, 50))
+			l.write(t, 0, "02", name, next...)
+			l.check(t, "with a later turn", false, c.want+50)
+			l.check(t, "rebuilt", true, c.want+50)
+			if n := countRows(t, l.st, "warnings"); n != 0 {
+				t.Errorf("%d warnings", n)
+			}
+		})
+	}
+}
+
+// Files are read after those they go on from, in whatever home they are and
+// however they are named, and the later files of one after it.
+func TestFilesAreReadAfterTheOnesTheyGoOnFrom(t *testing.T) {
+	const third = "01a0b400-0000-7000-8000-000000000005"
+	parent := []string{historyMeta("2026-11-20T01:00:00Z", historyParent, "", ""), historyCount("01:01", 1000, 1000), historyCount("01:02", 1150, 150)}
+	fork := func(id, forked, turn string, counts ...string) []string {
+		return append([]string{historyMeta("2026-11-20T02:00:00Z", id, forked, forked), taskStarted("2026-11-20T02:00:01Z", turn)}, counts...)
+	}
+	child := fork(historyChild, historyParent, historyTurn, historyCount("02:01", 1150, 150), historyCount("02:02", 1250, 100))
+	for name, c := range map[string]struct {
+		write func(t *testing.T, l *historyLedger)
+		want  int64
+	}{
+		"in another home": {func(t *testing.T, l *historyLedger) {
+			l.write(t, 0, "02", historyChild, child...)
+			l.write(t, 1, "01", historyParent, parent...)
+		}, 1250},
+		"named earlier": {func(t *testing.T, l *historyLedger) {
+			l.write(t, 0, "00", historyChild, child...)
+			l.write(t, 0, "01", historyParent, parent...)
+		}, 1250},
+		"in two files": {func(t *testing.T, l *historyLedger) {
+			l.write(t, 0, "02", historyChild, child...)
+			l.write(t, 1, "01", historyParent, parent[:2]...)
+			l.write(t, 1, "03", historyParent+"_"+historySecond, historyMeta("2026-11-20T03:00:00Z", historyParent, "", historyParent), parent[2])
+		}, 1250},
+		"forked again": {func(t *testing.T, l *historyLedger) {
+			l.write(t, 0, "00", third, fork(third, historyChild, third, historyCount("04:01", 1250, 100), historyCount("04:02", 1300, 50))...)
+			l.write(t, 0, "02", historyChild, child...)
+			l.write(t, 1, "01", historyParent, parent...)
+		}, 1300},
+		"with a later file of its own": {func(t *testing.T, l *historyLedger) {
+			l.write(t, 0, "02", historyChild, child...)
+			l.write(t, 0, "03", historyChild+"_"+historySecond, historyMeta("2026-11-20T03:00:00Z", historyChild, "", historyChild), historyCount("03:01", 1250, 100), historyCount("03:02", 1310, 60))
+			l.write(t, 1, "01", historyParent, parent...)
+		}, 1310},
+		"in a circle": {func(t *testing.T, l *historyLedger) {
+			l.write(t, 0, "01", historyParent, fork(historyParent, historyChild, historyTurn, historyCount("01:01", 1100, 100))...)
+			l.write(t, 0, "02", historyChild, fork(historyChild, historyParent, historyTurn, historyCount("02:01", 1250, 50))...)
+		}, 150},
+		"gone": {func(t *testing.T, l *historyLedger) { l.write(t, 0, "02", historyChild, child...) }, 250},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newHistoryLedger(t, 2)
+			c.write(t, l)
+			l.check(t, "read", false, c.want)
+			l.check(t, "read again", false, c.want)
+			l.check(t, "rebuilt", true, c.want)
+			if name == "gone" {
+				// What it repeated stays, but the next fork finds the parent's.
+				l.write(t, 1, "01", historyParent, parent...)
+				l.check(t, "with the parent back", false, c.want+1150)
+				l.write(t, 0, "05", third, fork(third, historyParent, third, historyCount("05:01", 1150, 150))...)
+				l.check(t, "forked once more", false, c.want+1150)
+			}
+		})
+	}
+}
+
+// Version 1.2.5 counted the first request of a fork that names no turn of its
+// own, also when its parent had counted it.
+func TestUpgradeTakesBackARepeatedRequest(t *testing.T) {
+	l := newHistoryLedger(t, 1)
+	l.write(t, 0, "01", historyParent, historyMeta("2026-11-20T01:00:00Z", historyParent, "", ""), historyCount("01:01", 1000, 1000), historyCount("01:02", 1150, 150))
+	l.write(t, 0, "02", historyChild, historyMeta("2026-11-20T02:00:00Z", historyChild, historyParent, historyParent), historyCount("02:01", 1150, 150))
+	l.check(t, "read", false, 1150)
+	l.book(t, historyChild, "", 1150, 150)
+	l.check(t, "after an upgrade", false, 1150)
+}
+
+// Nothing was counted of a file whose own records did not begin yet, so it can
+// turn into another one.
+func TestUnreadFileCanBeRewritten(t *testing.T) {
+	head := []string{historyMeta("2026-11-20T02:00:00Z", historyChild, historyParent, ""), filler("2026-11-20T02:00:00Z")}
+	for _, own := range [][]string{nil, {taskStarted("2026-11-20T02:00:01Z", historyTurn), historyCount("02:01", 500, 500)}} {
+		l := newHistoryLedger(t, 1)
+		l.write(t, 0, "02", historyChild, head...)
+		l.check(t, "unread", false, 0)
+		l.write(t, 0, "02", historyChild, append([]string{strings.Replace(head[0], historyChild, historySecond, 1), head[1]}, own...)...)
+		l.check(t, "rewritten", false, int64(len(own)/2*500))
+	}
+}
+
+// A fork without a boundary of its own is told once its file ends, also in a
+// line without a line break unless that can still be a record.
+func TestForkEndsInALineWithoutALineBreak(t *testing.T) {
+	for name, c := range map[string]struct {
+		tail string
+		want int64
+	}{
+		"blank":            {"  ", 150},
+		"whole":            {filler("2026-11-20T02:03:00Z"), 150},
+		"long, not whole":  {`{"type":"response_item","payload":"` + strings.Repeat("x", recordProbeLimit), 150},
+		"not whole":        {`{"timestamp":"2026-11-20T02:03:00Z","type":"ev`, 0},
+		"a record, broken": {strings.TrimSuffix(taskStarted("2026-11-20T02:03:00Z", historyTurn), "}"), 0},
+	} {
+		l := newHistoryLedger(t, 1)
+		path := l.write(t, 0, "02", historyChild, historyMeta("2026-11-20T02:00:00Z", historyChild, historyParent, ""), historyCount("02:01", 1150, 150))
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, append(content, c.tail...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		l.check(t, name, false, c.want)
+	}
+}
+
 func accountingSum(t *testing.T, st *store.Store) int64 {
 	t.Helper()
 	summary, err := st.Summary(context.Background(), model.Filter{})

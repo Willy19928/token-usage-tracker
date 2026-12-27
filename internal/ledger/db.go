@@ -109,7 +109,8 @@ type scanInfo struct {
 	Observations int `json:"observations"`
 	Inserted     int `json:"inserted"`
 	Updated      int `json:"updated"`
-	// Issues are what a scan came across that may need a look.
+	// Issues are what a scan came across that may need a look, other than in
+	// what it read.
 	Issues   []string `json:"issues,omitempty"`
 	LastScan string   `json:"lastScan"`
 }
@@ -131,7 +132,11 @@ func saveScan[F comparable](ctx context.Context, db *ledgerDB, scan *scanInfo, k
 		if _, err := state(ctx, tx, "scan", &last); err != nil {
 			return err
 		}
-		scan.LastScan = jsISOTime(time.Now())
+		now := time.Now()
+		if scan.LastScan = jsISOTime(now); scan.LastScan == last.LastScan {
+			// Other processes tell by the time that there was a scan.
+			scan.LastScan = jsISOTime(now.Add(time.Millisecond))
+		}
 		s.at, s.before = scan.LastScan, last.LastScan
 		if !s.idle {
 			if err := save(tx); err != nil {

@@ -113,6 +113,9 @@ func parseFilter(query url.Values, loc *time.Location) (model.Filter, error) {
 	filter.Model = query.Get("model")
 	filter.Source = query.Get("source")
 	filter.AgentType = query.Get("agent_type")
+	if filter.AgentType != "" && !slices.Contains(model.AgentTypes, filter.AgentType) {
+		return filter, fmt.Errorf("agent_type: 不支援的 Agent 類型 %q", filter.AgentType)
+	}
 	filter.Billing = query.Get("billing")
 	if filter.Billing != "" && filter.Billing != "subscription" && filter.Billing != "api" {
 		return filter, fmt.Errorf("billing: 不支援的計費方式 %q", filter.Billing)
@@ -124,6 +127,9 @@ func parseFilter(query url.Values, loc *time.Location) (model.Filter, error) {
 		return filter, fmt.Errorf("q: 搜尋詞最多 200 個字元")
 	}
 	filter.Confidence = query.Get("confidence")
+	if !slices.Contains([]string{"", model.ConfidenceExact, model.ConfidenceGapFallback, model.ConfidenceEstimated}, filter.Confidence) {
+		return filter, fmt.Errorf("confidence: 不支援的精確度 %q", filter.Confidence)
+	}
 	return filter, nil
 }
 

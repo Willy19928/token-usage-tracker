@@ -23,7 +23,7 @@ Local token usage and API-equivalent cost for **Codex**, **Claude Code** and **A
 
 | Source | Local data read | Recorded |
 |---|---|---|
-| Codex | JSONL under `sessions/` and `archived_sessions/` in `CODEX_HOME` (default `~/.codex`), including rollouts Codex compressed to `.jsonl.zst`, plus paths and titles from the Codex state database | Token categories, model, source, project, thread, agent, Fast mode |
+| Codex | JSONL under `sessions/` and `archived_sessions/` in `CODEX_HOME` (default `~/.codex`), including rollouts Codex compressed to `.jsonl.zst`, plus paths and titles from the Codex state database | Token categories, model, source, project, thread, agent, Fast and Ultrafast mode |
 | Claude Code | JSONL under `~/.claude/projects` and `~/.config/claude/projects` (including subagents and SSH sessions synced locally) | Token categories, model, 5-minute / 1-hour cache writes, thinking tokens, speed and inference region |
 | Antigravity | `~/.gemini/antigravity*/brain/*/.system_generated/logs/transcript.jsonl` and the matching `conversations/*.db` | Token categories, model, thinking tokens, model selections |
 
@@ -215,7 +215,7 @@ All three ledgers are append-only: once usage is recorded it stays, even after t
 - The service binds to `127.0.0.1` only and refuses any other address; mutating API calls must come from a local origin.
 - The page loads no external resources and ships a strict Content-Security-Policy.
 - No usage data is uploaded, no telemetry.
-- By default the only network access is **Software updates**: it asks GitHub for the latest version number every 6 hours (you can turn this off under Software updates in the page footer). A new version is downloaded only when you choose Download and update; it is verified against the release SHA256SUMS, the program, all three ledgers and the limit records are backed up, and the previous version is restored automatically if the new one does not start. Downloads go to the system temporary folder by default and are deleted once installed; once the update has finished (the new version is running, or the old one was restored) the program and ledger backups are deleted too, and a failed update keeps them for manual recovery.
+- By default the only network access is **Software updates**: it asks GitHub for the latest version number every 6 hours (you can turn this off under Software updates in the page footer). A new version is downloaded only when you choose Download and update; it is verified against the release SHA256SUMS, the program, all three ledgers and the limit records are backed up, and the previous version is restored automatically if the new one does not start. Downloads go to the system temporary folder by default (on Linux, to `downloads` in the data folder) and are deleted once installed; once the update has finished (the new version is running, or the old one was restored) the program and ledger backups are deleted too, and a failed update keeps them for manual recovery.
 - Anthropic's official endpoints are contacted only after you turn on Claude Code limits (see "Limits"); while it is off, nothing is sent.
 - Antigravity limits are read only from Antigravity's own language server on `127.0.0.1`; nothing goes off the machine.
 - Prices are built into the program; nothing is fetched at runtime.
@@ -224,7 +224,7 @@ All three ledgers are append-only: once usage is recorded it stays, even after t
 
 Amounts are equivalents at each vendor's public **Standard API prices**. They are **not** your subscription charges or bill:
 
-- Codex uses the built-in OpenAI price table; usage explicitly marked Fast is weighted by the Codex quota multiplier.
+- Codex uses the built-in OpenAI price table; usage explicitly marked Fast or Ultrafast is weighted by the Codex quota multiplier.
 - Claude Code uses Anthropic's official dated rates with separate 5-minute and 1-hour cache-write prices; fast mode and the US inference region use the official multipliers.
 - Antigravity uses dated rates per model; long-context Gemini 3.1 Pro requests use the higher tier.
 

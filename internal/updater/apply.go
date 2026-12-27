@@ -45,6 +45,50 @@ func Verify(path, digest string) error {
 	return nil
 }
 
+// Backup keeps files as they were while the program that writes them was
+// stopped. The zero Backup keeps none.
+type Backup struct {
+	directory string
+	files     []string
+	present   []bool
+	copy      func(string, string) error
+}
+
+// TakeBackup copies files, those of them that exist, into directory.
+func TakeBackup(directory string, files []string, copy func(string, string) error) (Backup, error) {
+	b := Backup{directory: directory, files: files, present: make([]bool, len(files)), copy: copy}
+	for i, path := range files {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return Backup{}, err
+		}
+		if err := copy(path, b.path(i)); err != nil {
+			return Backup{}, err
+		}
+		b.present[i] = true
+	}
+	return b, nil
+}
+
+func (b Backup) path(i int) string { return filepath.Join(b.directory, fmt.Sprintf("backup-%d", i)) }
+
+// Restore puts the files back, and removes those that did not exist. The
+// program must be stopped again: a database and its WAL belong together.
+func (b Backup) Restore() error {
+	for i, path := range b.files {
+		if err := fspath.WhileHeld(func() error { return os.Remove(path) }); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if b.present[i] {
+			if err := b.copy(b.path(i), path); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (t Transaction) Run() (string, error) {
 	if err := Verify(t.Candidate, t.Digest); err != nil {
 		return "failed", err
@@ -62,19 +106,11 @@ func (t Transaction) Run() (string, error) {
 	if err := t.Copy(t.Executable, backupExe); err != nil {
 		return restart(err)
 	}
-	present := make([]bool, len(t.DataFiles))
-	for i, path := range t.DataFiles {
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			continue
-		} else if err != nil {
-			return restart(err)
-		}
-		if err := t.Copy(path, filepath.Join(t.Directory, fmt.Sprintf("backup-%d", i))); err != nil {
-			return restart(err)
-		}
-		present[i] = true
+	data, err := TakeBackup(t.Directory, t.DataFiles, t.Copy)
+	if err != nil {
+		return restart(err)
 	}
-	err := t.Copy(t.Candidate, t.Executable)
+	err = t.Copy(t.Candidate, t.Executable)
 	if err == nil {
 		err = t.Start()
 	}
@@ -84,23 +120,15 @@ func (t Transaction) Run() (string, error) {
 	if err == nil {
 		return "updated", nil
 	}
-	// The new version may have migrated the database; restore both its main file
-	// and WAL from the same stopped-process snapshot before starting the old binary.
+	// The new version may have migrated the databases, so they go back with it.
 	if stopErr := t.Stop(); stopErr != nil {
 		return "failed", fmt.Errorf("%v；無法停止更新失敗的新版: %w", err, stopErr)
 	}
 	if restoreErr := t.Copy(backupExe, t.Executable); restoreErr != nil {
 		return "failed", fmt.Errorf("%v；還原執行檔失敗: %w", err, restoreErr)
 	}
-	for i, path := range t.DataFiles {
-		if removeErr := fspath.WhileHeld(func() error { return os.Remove(path) }); removeErr != nil && !os.IsNotExist(removeErr) {
-			return "failed", fmt.Errorf("%v；還原資料失敗: %w", err, removeErr)
-		}
-		if present[i] {
-			if restoreErr := t.Copy(filepath.Join(t.Directory, fmt.Sprintf("backup-%d", i)), path); restoreErr != nil {
-				return "failed", fmt.Errorf("%v；還原資料失敗: %w", err, restoreErr)
-			}
-		}
+	if restoreErr := data.Restore(); restoreErr != nil {
+		return "failed", fmt.Errorf("%v；還原資料失敗: %w", err, restoreErr)
 	}
 	if startErr := t.Start(); startErr != nil {
 		return "failed", fmt.Errorf("%v；重新啟動舊版失敗: %w", err, startErr)

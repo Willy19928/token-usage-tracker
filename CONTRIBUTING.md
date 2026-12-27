@@ -22,7 +22,7 @@
 | `internal/web/static` | 網頁（HTML、CSS、JavaScript、圖示） |
 | `cmd/token-usage/winres` | Windows 程式圖示（`icon.ico`）；`rsrc_windows_*.syso` 由它產生 |
 | `scripts/winicon` | 把 `icon.ico` 轉成 Go 連結時嵌入的 Windows 圖示資源 |
-| `.github/workflows/release.yml` | 推送版本標籤時編譯發布檔案 |
+| `.github/workflows/release.yml` | 推送版本標籤時測試、編譯並公開發布 |
 
 ## 常用指令
 
@@ -51,9 +51,8 @@ go run ./scripts/winicon -ico cmd/token-usage/winres/icon.ico -out cmd/token-usa
 
 ## 發布
 
-1. 更新 `internal/app/app.go` 的版本，並在本機完成測試。
-2. 提交後推送同版本的標籤，例如 `v1.2.3`。GitHub Actions 會執行測試、編譯各平台檔案，並建立草稿發布。
-3. 下載草稿裡的檔案實測，補上發布說明後再公開。
+1. 更新 `internal/app/app.go` 的版本，在 `ACCEPTANCE.md` 加上該版本的段落（會成為發布說明），並在本機編譯、安裝實測。
+2. 提交後推送同版本的標籤，例如 `v1.2.3`。GitHub Actions 會執行測試、編譯各平台檔案並公開發布；任何一步失敗就不會發布。
 
 ## 修改原則
 

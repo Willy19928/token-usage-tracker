@@ -306,12 +306,12 @@ type aggregate struct {
 }
 
 func (a *aggregate) add(e evaluated) error {
-	nano := &a.regularNano
+	nano, ultrafast := &a.regularNano, int64(0)
 	if model.Accelerated(e.mode) {
 		nano = &a.fastNano
 	}
 	if e.mode == model.ModeUltrafast {
-		a.ultrafastNano += e.nano
+		ultrafast = e.nano
 	}
 	for _, sum := range []struct {
 		to    *int64
@@ -320,7 +320,7 @@ func (a *aggregate) add(e evaluated) error {
 		{&a.usage.Input, e.usage.Input}, {&a.usage.CachedInput, e.usage.CachedInput},
 		{&a.usage.CacheWriteInput, e.usage.CacheWriteInput}, {&a.usage.Output, e.usage.Output},
 		{&a.usage.ReasoningOutput, e.usage.ReasoningOutput}, {&a.usage.Total, e.usage.Total},
-		{nano, e.nano}, {&a.priced, e.priced}, {&a.unpriced, e.unpriced},
+		{nano, e.nano}, {&a.ultrafastNano, ultrafast}, {&a.priced, e.priced}, {&a.unpriced, e.unpriced},
 	} {
 		var err error
 		if *sum.to, err = checkedAdd(*sum.to, sum.value); err != nil {

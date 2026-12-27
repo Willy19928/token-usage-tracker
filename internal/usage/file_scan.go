@@ -53,6 +53,10 @@ type fileScan struct {
 	// records begin.
 	pending   bool
 	inspected *rolloutInspection
+	// putsOff is set when the file is put off if it needs another session's
+	// files read before, and waiting are the sessions with a file put off.
+	putsOff bool
+	waiting map[string]bool
 
 	turnBaselines    map[string]bool // turns whose recorded usage the cursor is past
 	pointsReady      map[string]bool // sessions whose earlier points are recorded
@@ -69,8 +73,28 @@ type scannedHome struct {
 	rollouts map[string][]string
 }
 
-func (s *Scanner) scanFile(ctx context.Context, home scannedHome, path string, meta model.SessionInfo) (fileScanResult, error) {
-	f := &fileScan{now: s.Now, home: home, path: path, meta: meta, turnBaselines: map[string]bool{},
+// foundRollout is a rollout to read, with what its home's state database tells of
+// its session.
+type foundRollout struct {
+	home scannedHome
+	path string
+	meta model.SessionInfo
+}
+
+// putOffError is a file of session that is to be read once those of the session
+// it goes on from are.
+type putOffError struct{ session, after string }
+
+func (e *putOffError) Error() string {
+	return fmt.Sprintf("session %s is read after %s", e.session, e.after)
+}
+
+// scanFile reads what was added to a rollout. With putsOff it can return a
+// putOffError instead, for one that goes on from another session or belongs to one
+// of waiting.
+func (s *Scanner) scanFile(ctx context.Context, rollout foundRollout, putsOff bool, waiting map[string]bool) (fileScanResult, error) {
+	path := rollout.path
+	f := &fileScan{now: s.Now, home: rollout.home, path: path, meta: rollout.meta, putsOff: putsOff, waiting: waiting, turnBaselines: map[string]bool{},
 		pointsReady: map[string]bool{}, pointsUnreadable: map[string]bool{}}
 	maps.Copy(f.pointsUnreadable, s.pointsUnreadable)
 	key := fspath.Key(path)
@@ -123,19 +147,23 @@ func (f *fileScan) scan(ctx context.Context) (err error) {
 		}
 	}
 	f.unread = f.exists && f.cursor.Offset == 0 && f.cursor.ReplayOffset == 0
+	opens := !f.exists || f.unread
+	if opens && f.pending {
+		return nil
+	}
 	if f.exists {
-		done, err := f.checkRead(ctx)
-		if err != nil {
-			return err
+		done := false
+		// Nothing was counted of an unread file that a change could belie.
+		if !f.unread {
+			if done, err = f.checkRead(ctx); err != nil {
+				return err
+			}
 		}
 		if err := f.backfill(ctx); err != nil || done {
 			return err
 		}
 	}
-	if !f.exists || f.unread {
-		if f.pending {
-			return nil
-		}
+	if opens {
 		if f.pending, err = f.open(ctx); err != nil || f.pending {
 			return err
 		}
@@ -144,6 +172,9 @@ func (f *fileScan) scan(ctx context.Context) (err error) {
 		if _, err := f.backfillModes(ctx); err != nil {
 			return err
 		}
+	}
+	if f.waiting[f.cursor.SessionID] {
+		return &putOffError{f.cursor.SessionID, f.cursor.SessionID}
 	}
 	if err := f.inheritSessionProgress(ctx); err != nil {
 		return err

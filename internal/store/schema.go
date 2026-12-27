@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -187,9 +188,23 @@ var repairs = []struct {
 	key        string
 	statements []string
 }{
-	// Until 1.2.5 a project went by each spelling of its drive letter.
-	{"project_drives", eachTable(`UPDATE $ SET project_path=upper(substr(project_path,1,1))||substr(project_path,2)
-		WHERE project_path GLOB '[a-z]:[\/]*'`, "usage_events", "sessions")},
+	// Events without a time had an hour far in the past.
+	{"timeless_hours", []string{`UPDATE usage_events SET hour_start=0 WHERE usage_at=0 AND hour_start<>0`}},
+	// Sessions had the path of the compressed copy of their rollout, and the
+	// extended-length prefix, where Codex's state database has them.
+	{"rollout_paths", []string{
+		`UPDATE sessions SET rollout_path=substr(rollout_path,1,length(rollout_path)-4) WHERE rollout_path LIKE '%.jsonl.zst'`,
+		`UPDATE sessions SET rollout_path='\\'||substr(rollout_path,9) WHERE rollout_path LIKE '\\?\UNC\%'`,
+		`UPDATE sessions SET rollout_path=substr(rollout_path,5) WHERE rollout_path LIKE '\\?\%'`,
+	}},
+	// A project went by each spelling of its folder.
+	{"project_paths", slices.Concat(
+		eachTable(`UPDATE $ SET project_path='\\'||substr(project_path,9) WHERE project_path LIKE '\\?\UNC\%'`, "usage_events", "sessions"),
+		eachTable(`UPDATE $ SET project_path=substr(project_path,5) WHERE project_path LIKE '\\?\%'`, "usage_events", "sessions"),
+		eachTable(`UPDATE $ SET project_path=upper(substr(project_path,1,1))||substr(project_path,2)
+			WHERE project_path GLOB '[a-z]:[\/]*'`, "usage_events", "sessions"))},
+	// Conversations whose files were not all found passed for read.
+	{"session_points_complete", []string{`DELETE FROM session_point_backfills`}},
 	// Until 1.2.5 the tier of Ultrafast was not known.
 	{"ultrafast_mode", eachTable(`UPDATE $ SET service_mode='ultrafast'
 		WHERE service_mode='unknown' AND lower(trim(service_tier))='ultrafast'`, "usage_events", "turn_service_modes")},
@@ -280,23 +295,10 @@ func (s *Store) migrate(ctx context.Context) error {
 				return err
 			}
 		}
-		for _, backfill := range []Backfill{BackfillModes, BackfillProviders, BackfillPlans} {
+		for _, backfill := range []Backfill{BackfillModes, BackfillProviders, BackfillPlans, BackfillHistories} {
 			if err := backfill.reset(ctx, tx); err != nil {
 				return err
 			}
-		}
-		if err := run([]string{
-			// Earlier versions gave events without a time an hour far in the past.
-			`UPDATE usage_events SET hour_start=0 WHERE usage_at=0 AND hour_start<>0`,
-			// They kept the paths of Codex's state database as it writes them: of
-			// a rollout's compressed copy, and with the extended-length prefix.
-			`UPDATE sessions SET rollout_path=substr(rollout_path,1,length(rollout_path)-4) WHERE rollout_path LIKE '%.jsonl.zst'`,
-			`UPDATE sessions SET rollout_path='\\'||substr(rollout_path,9) WHERE rollout_path LIKE '\\?\UNC\%'`,
-			`UPDATE sessions SET rollout_path=substr(rollout_path,5) WHERE rollout_path LIKE '\\?\%'`,
-			`UPDATE sessions SET project_path='\\'||substr(project_path,9) WHERE project_path LIKE '\\?\UNC\%'`,
-			`UPDATE sessions SET project_path=substr(project_path,5) WHERE project_path LIKE '\\?\%'`,
-		}); err != nil {
-			return err
 		}
 		for _, repair := range repairs {
 			if done, err := sqlitedb.Meta(ctx, tx, repair.key); err != nil {
@@ -308,13 +310,8 @@ func (s *Store) migrate(ctx context.Context) error {
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO meta VALUES('data_revision','1')`); err != nil {
-			return err
-		}
-		if err := sqlitedb.SetMeta(ctx, tx, "schema_version", strconv.Itoa(schemaVersion)); err != nil {
-			return err
-		}
-		return nil
+		_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO meta VALUES('data_revision','1'),('schema_version',?)`, strconv.Itoa(schemaVersion))
+		return err
 	})
 }
 

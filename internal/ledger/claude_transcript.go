@@ -233,7 +233,7 @@ func parseClaudeEntry(e jsValue, file string, line int64) ([]ClaudeRecord, error
 		}
 		reported := claudeCanonical(modelName)
 		selected := reported
-		if suffix == "" && hasRequested && requested != "" && claudeFamily.MatchString(requested) {
+		if suffix == "" && hasRequested && requested != "" && claudeFamily.MatchString(claudeCanonical(requested)) {
 			selected = claudeCanonical(requested)
 		}
 		messageID := jsString(uuid, hasUUID)

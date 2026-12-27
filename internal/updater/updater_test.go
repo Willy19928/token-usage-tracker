@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -109,6 +110,34 @@ func TestChecksNeverDownloadAndConsentSelectsVersion(t *testing.T) {
 	}
 	if downloads.Load() != 2 {
 		t.Fatal(downloads.Load())
+	}
+}
+
+// A check that failed is made again soon, also after a restart; one that was
+// answered, in six hours.
+func TestFailedCheckIsMadeAgainSoon(t *testing.T) {
+	m, _ := testManager(t, false, nil)
+	answers := m.client
+	m.client = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("offline") })}
+	now := time.Now()
+	if !m.checkDue(now) {
+		t.Fatal("the first check is not due")
+	}
+	if err := m.Check(context.Background()); err == nil || m.Status().Error == "" || !m.Status().CheckedAt.IsZero() {
+		t.Fatalf("%v, %+v", err, m.Status())
+	}
+	if m.checkDue(now.Add(time.Minute)) || !m.checkDue(now.Add(11*time.Minute)) {
+		t.Fatal("not made again after ten minutes")
+	}
+	if !New(m.stateDir, "2.4.1", "windows", "amd64", nil).checkDue(now) {
+		t.Fatal("not made again after a restart")
+	}
+	m.client = answers
+	if err := m.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if m.checkDue(now.Add(5*time.Hour)) || !m.checkDue(now.Add(7*time.Hour)) {
+		t.Fatal("not made again after six hours")
 	}
 }
 func TestBadChecksumNeverAppliesAndCanRetry(t *testing.T) {

@@ -764,7 +764,7 @@ async function loadLimitsOverview({ preserve = false } = {}) {
     if (keepVisible) return;
     $("#limitsChart").innerHTML = `<div class="empty-state">${escapeHTML(t("limits.loadError", { error: error.message }))}</div>`;
     $("#limitsSummary").innerHTML = "";
-    toast(t("limits.loadError", { error: error.message }), true);
+    loadFailed(t("limits.loadError", { error: error.message }));
   } finally {
     if (serial === state.requestSerial.limits) scheduleLimitsRefresh();
   }
@@ -804,7 +804,7 @@ async function loadLimits({ preserve = false } = {}) {
       $("#limitsStatus").innerHTML = message;
       $("#limitsCurrent").innerHTML = "";
       $("#limitsHistory").innerHTML = "";
-      toast(t("limits.loadError", { error: error.message }), true);
+      loadFailed(t("limits.loadError", { error: error.message }));
     }
   } finally {
     if (serial === state.requestSerial.limits) scheduleLimitsRefresh();

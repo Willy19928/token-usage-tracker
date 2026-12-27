@@ -1231,6 +1231,8 @@
     [/無效日期 (.+)/, "invalid date $1"],
     [/不支援的模式 (.+)/, "unsupported mode $1"],
     [/不支援的計費方式 (.+)/, "unsupported billing $1"],
+    [/不支援的 Agent 類型 (.+)/, "unsupported agent type $1"],
+    [/不支援的精確度 (.+)/, "unsupported confidence $1"],
     [/搜尋詞最多 200 個字元/, "search text is limited to 200 characters"],
     [/days 只能是 1 到 90/, "days must be from 1 to 90"],
     [/區間最長 366 天/, "A range can span at most 366 days"],

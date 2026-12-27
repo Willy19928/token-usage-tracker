@@ -48,6 +48,7 @@ type Manager struct {
 	status                   Status
 	release                  Release
 	openDirectory            func(string) error
+	retryAt                  time.Time // when a check that failed is made again
 }
 type saved struct {
 	DownloadDir  string    `json:"download_dir,omitempty"`
@@ -182,26 +183,39 @@ func (m *Manager) Check(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.status.Checking = false
-	m.status.CheckedAt = time.Now().UTC()
 	if err != nil {
 		m.status.Error = err.Error()
-	} else {
-		m.release = r
-		m.setRelease()
-		m.status.Error = ""
+		m.retryAt = time.Now().Add(checkRetry)
+		return err
 	}
-	if saveErr := m.save(); err == nil {
-		err = saveErr
-	}
-	return err
+	m.status.CheckedAt = time.Now().UTC()
+	m.release = r
+	m.setRelease()
+	m.status.Error = ""
+	return m.save()
 }
+
+// The latest version is asked for every checkInterval, and again after
+// checkRetry when that failed.
+const (
+	checkInterval = 6 * time.Hour
+	checkRetry    = 10 * time.Minute
+)
+
+// checkDue reports whether it is time for the next automatic check.
+func (m *Manager) checkDue(now time.Time) bool {
+	s := m.Status()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return s.AutoCheck && !s.Checking && !busy(s.Phase) && now.Sub(s.CheckedAt) >= checkInterval && !now.Before(m.retryAt)
+}
+
 func (m *Manager) Run(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
 		m.removeFinishedUpdate()
-		s := m.Status()
-		if s.AutoCheck && !s.Checking && !busy(s.Phase) && (s.CheckedAt.IsZero() || time.Since(s.CheckedAt) >= 6*time.Hour) {
+		if m.checkDue(time.Now()) {
 			_ = m.Check(ctx)
 		}
 		select {
@@ -251,7 +265,7 @@ func (m *Manager) Install(version string) error {
 	}()
 	return nil
 }
-func (m *Manager) prepare(ctx context.Context, r Release) error {
+func (m *Manager) prepare(ctx context.Context, r Release) (err error) {
 	m.mu.Lock()
 	downloadDir := m.status.DownloadDir
 	temporary := downloadDir != "" && fspath.Same(downloadDir, m.status.DefaultDownloadDir)
@@ -288,6 +302,11 @@ func (m *Manager) prepare(ctx context.Context, r Release) error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if err != nil {
+			removeTree(dir) // No helper took over.
+		}
+	}()
 	name := "candidate"
 	if strings.HasSuffix(m.asset, ".exe") {
 		name += ".exe"

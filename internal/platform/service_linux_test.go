@@ -1,6 +1,8 @@
 package platform
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -95,6 +97,33 @@ func TestUninstallStopsAServiceOfAnyName(t *testing.T) {
 	case <-other:
 		t.Fatal("stopped another program")
 	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// The unit goes only once the service has ended: one that does not stop is
+// left as it was installed.
+func TestUninstallStopsTheServiceBeforeItsUnitGoes(t *testing.T) {
+	state, tools, home := t.TempDir(), t.TempDir(), t.TempDir()
+	executable, done := startNamed(t, state, "token-usage")
+	pid, _ := ReadPID(state)
+	calls := filepath.Join(tools, "calls")
+	script := fmt.Sprintf("#!/bin/sh\nif [ -e /proc/%d/exe ]; then runs=' while it runs'; fi\necho \"$2$runs\" >> '%s'\n", pid, calls)
+	unit := filepath.Join(home, "systemd", "user", "token-usage.service")
+	if err := errors.Join(os.WriteFile(filepath.Join(tools, "systemctl"), []byte(script), 0o700),
+		os.MkdirAll(filepath.Dir(unit), 0o700), os.WriteFile(unit, nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", tools)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	if err := UninstallService(executable, state); err != nil {
+		t.Fatal(err)
+	}
+	ended(t, done)
+	if got, _ := os.ReadFile(calls); string(got) != "stop while it runs\ndisable\ndaemon-reload\n" {
+		t.Fatalf("called %q", got)
+	}
+	if _, err := os.Stat(unit); !os.IsNotExist(err) {
+		t.Fatal("the unit is still there", err)
 	}
 }
 

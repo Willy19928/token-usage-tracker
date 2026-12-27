@@ -25,7 +25,8 @@ type Records struct {
 	// Start is where that record starts. Offset is where the complete lines
 	// read end, those not used included.
 	Start, Offset int64
-	// Partial is set when what is left is a last line still being written.
+	// Partial is set when what is left is a last line still being written that
+	// can become one of these records.
 	Partial bool
 	// Err is why reading failed, if it did.
 	Err error
@@ -91,6 +92,7 @@ func (r *Records) envelope() (env envelope, ok bool) {
 // readSelectiveRecord streams a JSONL record. It keeps only a small probe for
 // irrelevant records and never allocates an entire prompt/reply/tool-output
 // line. Relevant metadata, task-boundary, and token records are capped separately.
+// A last line that is not whole consumes nothing when it will not be used either.
 func readSelectiveRecord(reader *bufio.Reader, maxRelevant int) (record []byte, consumed int64, complete, tooLarge bool, finalErr error) {
 	var probe []byte
 	var kept []byte
@@ -159,6 +161,9 @@ func readSelectiveRecord(reader *bufio.Reader, maxRelevant int) (record []byte, 
 		}
 		if errors.Is(err, io.EOF) {
 			if !relevant {
+				if unusedTail(probe) {
+					consumed = 0
+				}
 				return nil, consumed, false, false, io.EOF
 			}
 			if tooLarge {
@@ -174,6 +179,14 @@ func readSelectiveRecord(reader *bufio.Reader, maxRelevant int) (record []byte, 
 		}
 		return nil, consumed, false, tooLarge, err
 	}
+}
+
+// unusedTail reports whether a last line without a line break, which names no
+// record the scanner uses in its probe, does not come to name one either: it is
+// blank, whole, or longer than the probe.
+func unusedTail(probe []byte) bool {
+	line := bytes.TrimSpace(probe)
+	return len(probe) >= recordProbeLimit || len(line) == 0 || json.Valid(line)
 }
 
 // readCompactedRecord streams the rest of a compacted line and returns only

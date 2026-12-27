@@ -370,6 +370,16 @@ func TestSelectFiltersBySourceAndDate(t *testing.T) {
 	}
 }
 
+// A search finds a conversation by its ID however either is spelled.
+func TestSearchIgnoresCase(t *testing.T) {
+	p := &Provider{Label: "Antigravity", entries: []Entry{{ID: "a", Session: "Conv-AB12"}, {ID: "b", Session: "other"}}}
+	for _, search := range []string{"conv-ab", "CONV-AB", "Conv-AB12"} {
+		if got := p.Select(model.Filter{Search: search}, time.UTC); len(got) != 1 || got[0].ID != "a" {
+			t.Errorf("%s finds %+v", search, got)
+		}
+	}
+}
+
 func TestAntigravityOrchestratorPricesEachStepAsItsModel(t *testing.T) {
 	p := openAntigravityFixture(t,
 		"{\"type\":\"USER_SETTINGS_CHANGE\",\"content\":\"The user changed setting `Model Selection` from A to Orchestrator (Argon).\",\"created_at\":\"2026-11-14T00:00:00Z\"}",

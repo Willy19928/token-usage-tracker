@@ -80,21 +80,22 @@ func InstallService(executable, stateDir string) (ServiceResult, error) {
 }
 
 func UninstallService(executable, stateDir string) error {
-	if _, err := exec.LookPath("systemctl"); err == nil {
-		_, _ = exec.Command("systemctl", "--user", "disable", "--now", "token-usage.service").CombinedOutput()
+	systemctl := func(args ...string) {
+		_ = exec.Command("systemctl", append([]string{"--user"}, args...)...).Run()
 	}
-	if unitPath, err := systemdUnitPath(); err == nil {
-		_ = os.Remove(unitPath)
-	}
-	if _, err := exec.LookPath("systemctl"); err == nil {
-		_, _ = exec.Command("systemctl", "--user", "daemon-reload").CombinedOutput()
-	}
+	systemctl("stop", "token-usage.service")
 	pid, _ := ReadPID(stateDir)
 	if running, live := runningExecutable(pid); live && (runs(running, executable) || filepath.Base(running) == "token-usage") {
 		if err := stopProcess(pid, running); err != nil {
 			return err
 		}
 	}
+	// One that could not be stopped still starts at the next login.
+	systemctl("disable", "token-usage.service")
+	if unitPath, err := systemdUnitPath(); err == nil {
+		_ = os.Remove(unitPath)
+	}
+	systemctl("daemon-reload")
 	_ = os.Remove(pidPath(stateDir))
 	return nil
 }

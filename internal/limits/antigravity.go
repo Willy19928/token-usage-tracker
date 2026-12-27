@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -261,7 +263,7 @@ func (c *AntigravityCollector) summary(ctx context.Context, hub antigravityHub, 
 				}
 				read = append(read, antigravityReading{label: group.DisplayName, bucket: bucket, resets: resets})
 				copies = append(copies, serverCopy{server: candidate.serverID(), bucket: bucket.BucketID,
-					resets: resets.Unix(), used: antigravityUsed(bucket.RemainingFraction)})
+					resets: resets.Unix(), window: resets.Unix(), used: antigravityUsed(bucket.RemainingFraction)})
 			}
 		}
 	}
@@ -275,7 +277,8 @@ func (c *AntigravityCollector) summary(ctx context.Context, hub antigravityHub, 
 	buckets := make([]antigravityReading, len(names))
 	for i, name := range names {
 		if of, ok := latest[name]; ok {
-			buckets[i] = read[of]
+			buckets[i] = read[of.index]
+			buckets[i].resets = of.resets
 		} else {
 			buckets[i] = antigravityReading{bucket: antigravityBucket{BucketID: name}, unread: true}
 		}
@@ -358,7 +361,8 @@ func antigravityUsed(remaining *float64) float64 {
 }
 
 // query calls one language server method. A discovery file outlives the server
-// that wrote it; one that does not answer is ErrAntigravityClosed.
+// that wrote it: one that takes no connection is ErrAntigravityClosed. One whose
+// connection fails otherwise is errAntigravitySilent as well.
 func (c *AntigravityCollector) query(ctx context.Context, hub antigravityHub, path string, out any) error {
 	body := []byte(`{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}`)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
@@ -370,10 +374,10 @@ func (c *AntigravityCollector) query(ctx context.Context, hub antigravityHub, pa
 	req.Header.Set("Connect-Protocol-Version", "1")
 	req.Header.Set("X-Codeium-Csrf-Token", hub.CSRFToken)
 	res, err := c.client().Do(req)
-	if errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("%w: %w", ErrAntigravityClosed, errAntigravitySilent)
-	}
 	if err != nil {
+		if connectionFailed(err) {
+			return fmt.Errorf("%w: %w", ErrAntigravityClosed, errAntigravitySilent)
+		}
 		return ErrAntigravityClosed
 	}
 	defer res.Body.Close()
@@ -385,10 +389,24 @@ func (c *AntigravityCollector) query(ctx context.Context, hub antigravityHub, pa
 	if res.StatusCode >= http.StatusInternalServerError {
 		return fmt.Errorf("%w: %s: HTTP %d", errAntigravitySilent, path[strings.LastIndex(path, "/")+1:], res.StatusCode)
 	}
-	if res.StatusCode != http.StatusOK || err != nil {
+	if res.StatusCode != http.StatusOK {
 		return fmt.Errorf("antigravity %s: HTTP %d", path[strings.LastIndex(path, "/")+1:], res.StatusCode)
 	}
+	if err != nil {
+		return fmt.Errorf("%w: %s: %w", errAntigravitySilent, path[strings.LastIndex(path, "/")+1:], err)
+	}
 	return json.Unmarshal(data, out)
+}
+
+// connectionFailed reports whether a server that may be there gave no answer:
+// the connection was not refused, and what answered is no other kind of server.
+func connectionFailed(err error) bool {
+	const refusedOnWindows = syscall.Errno(10061)
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, refusedOnWindows) {
+		return false
+	}
+	var network *net.OpError
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &network)
 }
 
 // hubs lists the language servers Antigravity started, newest first.

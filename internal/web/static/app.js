@@ -1698,7 +1698,7 @@ async function loadWarnings() {
 }
 
 function setExportLinks() {
-  const query = { ...currentBounds(), q: state.view === "details" ? state.sessionSearch : "" };
+  const query = { ...currentBounds(), q: state.view === "details" ? $("#sessionSearch").value.trim() : "" };
   $("#exportCsv").href = apiURL("/api/v1/export", { ...query, format: "csv" });
   $("#exportJson").href = apiURL("/api/v1/export", { ...query, format: "json" });
 }
@@ -1989,10 +1989,13 @@ async function pollStatus() {
   if (statusPollRunning) return scheduleStatusPoll();
   statusPollRunning = true;
   try {
+    const waiting = state.pendingDataRefresh;
     if (await loadStatus()) state.pendingDataRefresh = true;
     if (document.visibilityState !== "visible") return;
     followClock();
-    if (!state.pendingDataRefresh) return toldFailures.clear();
+    // All asked for last time is there, whatever is new since.
+    if (!waiting) toldFailures.clear();
+    if (!state.pendingDataRefresh) return;
     state.pendingDataRefresh = false;
     await loadCurrentView({ preserve: true });
   } catch {} finally {

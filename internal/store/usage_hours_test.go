@@ -131,7 +131,7 @@ func TestEventWithoutATimeHasNoHour(t *testing.T) {
 	if got := hour(); got != 0 {
 		t.Fatalf("hour = %d", got)
 	}
-	if _, err := st.db.Exec(`UPDATE usage_events SET hour_start=-62135596800`); err != nil {
+	if _, err := st.db.Exec(`UPDATE usage_events SET hour_start=-62135596800; DELETE FROM meta WHERE key='timeless_hours'`); err != nil {
 		t.Fatal(err)
 	}
 	st.Close()

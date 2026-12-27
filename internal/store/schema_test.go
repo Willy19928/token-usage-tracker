@@ -84,30 +84,44 @@ func TestDatabaseOfAnotherSchemaIsRefusedUnchanged(t *testing.T) {
 	}
 }
 
-// Sessions an earlier version saved with the paths as Codex's state database
-// writes them take their usual names.
+// Sessions and usage an earlier version saved with the paths as Codex writes
+// them take their usual names.
 func TestSessionPathsAreRepaired(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "usage.sqlite")
+	path := legacyDatabase(t, schemaVersion)
 	rows := map[string][4]string{
 		"compressed": {`C:\home\rollout-a.jsonl.zst`, `\\?\C:\work`, `C:\home\rollout-a.jsonl`, `C:\work`},
 		"share":      {`C:\home\rollout-b.jsonl`, `\\?\UNC\server\work`, `C:\home\rollout-b.jsonl`, `\\server\work`},
-		"extended":   {`\\?\C:\home\rollout-c.jsonl.zst`, `C:\work`, `C:\home\rollout-c.jsonl`, `C:\work`},
+		"extended":   {`\\?\C:\home\rollout-c.jsonl.zst`, `\\?\c:\work`, `C:\home\rollout-c.jsonl`, `C:\work`},
 		"shared":     {`\\?\UNC\server\home\rollout-d.jsonl`, `C:\work`, `\\server\home\rollout-d.jsonl`, `C:\work`},
 	}
-	for i := range 3 {
+	db, err := sqlitedb.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, row := range rows {
+		if _, err := db.Exec(`INSERT INTO sessions(session_id,rollout_path,project_path,archived) VALUES(?,?,?,1)`, id, row[0], row[1]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO usage_events(id,session_id,project_path,observed_at,machine_id,provenance,confidence)
+			VALUES(?1,?1,?2,0,'machine','session_jsonl','exact')`, id, row[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
 		st, err := Open(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for id, row := range rows {
-			if i == 0 {
-				if _, err := st.db.Exec(`INSERT INTO sessions(session_id,rollout_path,project_path,archived) VALUES(?,?,?,1)`, id, row[0], row[1]); err != nil {
-					t.Fatal(err)
-				}
-				continue
-			}
 			if got, err := st.Session(context.Background(), id); err != nil || got.RolloutPath != row[2] || got.ProjectPath != row[3] || !got.Archived {
 				t.Fatalf("session %+v, %v", got, err)
+			}
+			var project string
+			if err := st.db.QueryRow(`SELECT project_path FROM usage_events WHERE id=?`, id).Scan(&project); err != nil || project != row[3] {
+				t.Fatalf("usage of %s in %q, %v", id, project, err)
 			}
 		}
 		if err := st.Close(); err != nil {
@@ -180,7 +194,7 @@ func TestEarlierRecordsAreRepaired(t *testing.T) {
 	for _, statement := range append(eachTable(`UPDATE $ SET service_mode='unknown'`, "usage_events", "turn_service_modes"),
 		`UPDATE usage_events SET project_path='c:\work'`,
 		`INSERT INTO sessions(session_id,project_path) VALUES('s','d:/work'),('unix','/c:/work'),('share','\\server\work')`,
-		`DELETE FROM meta WHERE key IN ('project_drives','ultrafast_mode')`) {
+		`DELETE FROM meta WHERE key IN ('project_paths','ultrafast_mode')`) {
 		if _, err := st.db.Exec(statement); err != nil {
 			t.Fatal(err)
 		}

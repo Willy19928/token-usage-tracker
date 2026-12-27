@@ -61,7 +61,10 @@ var (
 
 	// BackfillHistories takes back the history that versions before 1.3.0
 	// counted again in a file that goes on from another one.
-	BackfillHistories = Backfill{table: "history_backfills"}
+	//   2: also the request that the file repeats when only that was counted,
+	//      when the counter it repeats restarted, and when its file was read
+	//      before the one it goes on from.
+	BackfillHistories = Backfill{"history_backfills", "history_backfill_version", "2"}
 
 	backfills = []Backfill{BackfillRelationships, BackfillProviders, BackfillPlans, BackfillModes, BackfillHistories}
 )

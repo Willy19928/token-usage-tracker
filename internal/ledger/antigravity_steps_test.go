@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -219,6 +220,43 @@ func TestAntigravityKeepsTheEarlierUseOfAStepInADatabaseOnlyConversation(t *test
 	}
 	if got := agEntryTotals(t, p); !agSameTotals(got, 115, 220) {
 		t.Fatalf("totals after a rescan = %v", got)
+	}
+}
+
+// A step read from the database alone, whose index is used again before its
+// transcript is read, counts once: the transcript tells it by whole seconds.
+func TestAntigravityEarlierUseToldTwiceCountsOnce(t *testing.T) {
+	first := time.Date(2026, 12, 1, 0, 0, 0, 250_000_000, time.UTC)
+	for name, told := range map[string]struct {
+		id    string
+		lines []string
+		want  []int64
+	}{
+		"without counters":      {"resp-1", []string{`{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-01T00:00:00Z","content":"ok"}`}, []int64{115, 220}},
+		"without a response":    {"", []string{agPlannerLine(1, "2026-12-01T00:00:00Z", 100, 15)}, []int64{115, 220}},
+		"another use before it": {"", []string{agPlannerLine(1, "2026-11-30T23:59:59Z", 7, 1), agPlannerLine(1, "2026-12-01T00:00:00Z", 100, 15)}, []int64{8, 115, 220}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			db := filepath.Join(home, "antigravity", "conversations", "conv-1.db")
+			usage := func(id string, input, thinking, output uint64) []byte {
+				if id == "" {
+					return agTestUsage(input, 0, thinking, output)
+				}
+				return agTestUsageID(input, 0, thinking, output, id)
+			}
+			writeAntigravityDB(t, db, agTestStep{idx: 1, at: first, model: "gemini-4-neon", genUsage: usage(told.id, 100, 5, 10)})
+			p := openAntigravityHome(t, home)
+			agScanOnce(t, p, home)
+			if err := os.Remove(db); err != nil {
+				t.Fatal(err)
+			}
+			writeAntigravityDB(t, db, agTestStep{idx: 1, at: first.Add(time.Minute), model: "gemini-4-neon", genUsage: usage(strings.Replace(told.id, "1", "2", 1), 200, 0, 20)})
+			writeLines(t, agTranscriptPath(home, "conv-1"), append(told.lines, agPlannerLine(1, "2026-12-01T00:01:00Z", 200, 20))...)
+			if got := agEntryTotals(t, p); !agSameTotals(got, told.want...) {
+				t.Fatalf("totals = %v, want %v", got, told.want)
+			}
+		})
 	}
 }
 

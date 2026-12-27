@@ -207,6 +207,9 @@ type BreakdownItem struct {
 	Sessions int64      `json:"sessions"`
 }
 
+// AgentTypes are the kinds of agent ClassifyAgent tells apart.
+var AgentTypes = []string{"main", "subagent", "guardian", "memory"}
+
 func ClassifyAgent(parts ...string) string {
 	s := strings.ToLower(strings.Join(parts, " "))
 	switch {

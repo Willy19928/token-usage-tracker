@@ -1,8 +1,11 @@
 package usage
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"maps"
 
 	"tokenusage/internal/model"
@@ -63,8 +66,8 @@ func (f *fileScan) backfillProvider(ctx context.Context) (done bool, err error) 
 }
 
 // backfillHistory takes back what earlier versions counted of the history of a
-// file that goes on from another one: all of it, when its first token count
-// came without a request record.
+// file that goes on from another one, when its first token count came without a
+// request record: all of it or, of a request counted before, the request.
 func (f *fileScan) backfillHistory(ctx context.Context) (done bool, err error) {
 	meta, found, err := f.ownSessionMeta(ctx)
 	if err != nil || !found || !meta.historyElsewhere() {
@@ -84,14 +87,69 @@ func (f *fileScan) backfillHistory(ctx context.Context) (done bool, err error) {
 		var p eventPayload
 		_ = json.Unmarshal(env.Payload, &p) // follow has read it
 		info, _, _ := countedInfo(p.Info)
-		base, err := f.historyBefore(ctx, meta.ForkedFromID, info)
-		if err != nil {
-			return false, err
-		}
 		id := scopedEventID(f.cursor.SessionID, &state, state.Cumulative)
-		return true, f.store.CutCopiedEvent(ctx, id, f.cursor.SessionID, state.Cumulative, state.Cumulative.Sub(base))
+		last := info.Last.usage()
+		var own model.TokenUsage
+		if meta.ForkedFromID != "" {
+			base, err := f.historyBefore(ctx, meta.ForkedFromID, info)
+			if err != nil {
+				return false, err
+			}
+			own = state.Cumulative.Sub(base)
+		} else if base, request := requestOf(state.Cumulative, last); request {
+			// This file's own count is among the session's points by now.
+			if counted, err := f.countedInOtherFile(ctx, info, id); err != nil {
+				return false, err
+			} else if !counted {
+				own = state.Cumulative.Sub(base)
+			}
+		}
+		return true, cmp.Or(f.store.CutCopiedEvent(ctx, id, f.cursor.SessionID, state.Cumulative, own),
+			f.store.CutCopiedEvent(ctx, id, f.cursor.SessionID, last, own))
 	}
 	return true, records.Err
+}
+
+// countedInOtherFile reports whether a token count of the file, booked as the
+// event id, was booked as another one from an earlier file of its session.
+func (f *fileScan) countedInOtherFile(ctx context.Context, info tokenInfo, id string) (bool, error) {
+	files, err := f.store.SessionFileCursors(ctx, f.cursor.SessionID)
+	if err != nil {
+		return false, err
+	}
+	for _, file := range files {
+		if rolloutName(file.Path) >= rolloutName(f.path) {
+			continue
+		}
+		counted, err := f.countedIn(ctx, file, info, id)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) || counted {
+			return counted, err
+		}
+	}
+	return false, nil
+}
+
+func (f *fileScan) countedIn(ctx context.Context, file store.SessionFileCursor, info tokenInfo, id string) (bool, error) {
+	records, err := OpenRecords(ctx, file.Path, max(file.ReplayOffset, 0), file.Offset)
+	if err != nil {
+		return false, err
+	}
+	defer records.Close()
+	var state store.FileCursor
+	for records.Next() {
+		env, ok := records.envelope()
+		if !ok || !follow(&state, env, f.cursor.SessionID) {
+			continue
+		}
+		var p eventPayload
+		_ = json.Unmarshal(env.Payload, &p) // follow has read it
+		there, _, _ := countedInfo(p.Info)
+		if there.Total.usage().Equal(info.Total.usage()) && there.Last.usage().Equal(info.Last.usage()) &&
+			scopedEventID(f.cursor.SessionID, &state, state.Cumulative) != id {
+			return true, nil
+		}
+	}
+	return false, records.Err
 }
 
 // ownSessionMeta reads the session metadata that owns the file, within the part

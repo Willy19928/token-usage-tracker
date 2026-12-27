@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"hash"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -214,8 +216,8 @@ func writeField(h hash.Hash, value []byte) {
 	h.Write(value)
 }
 
-// Problems are what the latest scan could not read or count: why it failed,
-// and what it came across.
+// Problems are what could not be read or counted: why the latest scan failed,
+// what it came across, and what the sources hold that needs a look.
 func (p *Provider) Problems(ctx context.Context) []string {
 	var out []string
 	if failure := p.LastError(); failure != "" {
@@ -224,6 +226,12 @@ func (p *Provider) Problems(ctx context.Context) []string {
 	var scan scanInfo
 	if found, err := p.ledger.state(ctx, "scan", &scan); err == nil && found {
 		out = append(out, scan.Issues...)
+	}
+	var sources map[string][]string
+	if _, err := p.ledger.state(ctx, claudeIssues, &sources); err == nil {
+		issues := slices.Concat(slices.Collect(maps.Values(sources))...)
+		slices.Sort(issues)
+		out = append(out, slices.Compact(issues)...)
 	}
 	return out
 }

@@ -5,18 +5,22 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"tokenusage/internal/config"
 	"tokenusage/internal/fspath"
 	"tokenusage/internal/platform"
+	"tokenusage/internal/updater"
 )
 
 // Replaceable in tests.
 var (
 	installService   = platform.InstallService
 	uninstallService = platform.UninstallService
+	// serviceStartLimit is how long an installed service may take to answer.
+	serviceStartLimit = 30 * time.Second
 )
 
 func (c CLI) install(args []string) (err error) {
@@ -48,20 +52,23 @@ func (c CLI) install(args []string) (err error) {
 		return err
 	}
 	if fileExists(destination) {
-		// What is installed runs on when it cannot be replaced.
-		previous := destination + ".previous"
-		if err := copyExecutable(destination, previous); err != nil {
+		// What is installed runs on, with its data, when it cannot be replaced.
+		var earlier earlierInstall
+		if earlier, err = keepProgram(paths); err != nil {
 			return err
 		}
 		defer func() {
-			if err != nil {
-				c.bringBack(paths, previous)
+			if err == nil || c.bringBack(paths, earlier) {
+				_ = os.RemoveAll(earlier.directory)
 			}
-			_ = os.Remove(previous)
 		}()
 		if err := uninstallService(destination, paths.StateDir); err != nil {
 			return errors.New(c.tr("install.stopCurrent", err))
 		}
+		if earlier.data, err = updater.TakeBackup(earlier.directory, updateDataFiles(paths), copyUpdateFile); err != nil {
+			return err
+		}
+		earlier.replaced = true
 	}
 	if home := strings.TrimSpace(os.Getenv("CODEX_HOME")); home != "" {
 		cfg.ExtraCodexHomes = append(cfg.ExtraCodexHomes, home)
@@ -87,7 +94,7 @@ func (c CLI) install(args []string) (err error) {
 	}
 	var service platform.ServiceResult
 	started := false
-	if err := c.startService(paths, cfg.Port, 30*time.Second, "install.health", func() (err error) {
+	if err := c.startService(paths, cfg.Port, serviceStartLimit, "install.health", func() (err error) {
 		service, err = installService(destination, paths.StateDir)
 		started = err == nil
 		return err
@@ -111,24 +118,70 @@ func (c CLI) install(args []string) (err error) {
 	return nil
 }
 
-// bringBack puts the program that was installed back from its copy and has it
-// serve again, after the installation of another failed.
-func (c CLI) bringBack(paths config.Paths, previous string) {
-	if pid, err := platform.ReadPID(paths.StateDir); err == nil && platform.ProcessRunsExecutable(pid, paths.InstalledEXE) {
-		return // It could not be stopped.
+// earlierInstall is what an installation replaces, kept in a folder of its own
+// until the new version serves.
+type earlierInstall struct {
+	directory string
+	data      updater.Backup
+	replaced  bool // whether the installation went on to change anything
+}
+
+func (e earlierInstall) program() string { return filepath.Join(e.directory, "previous-program") }
+
+// keepProgram copies the installed program. Its data can only be copied once
+// it has stopped.
+func keepProgram(paths config.Paths) (earlierInstall, error) {
+	directory, err := os.MkdirTemp(paths.StateDir, ".token-usage-install-backup-")
+	if err != nil {
+		return earlierInstall{}, err
 	}
-	same, err := sameContent(previous, paths.InstalledEXE)
-	if err != nil || !same {
-		err = copyExecutable(previous, paths.InstalledEXE)
+	earlier := earlierInstall{directory: directory}
+	if err := copyExecutable(paths.InstalledEXE, earlier.program()); err != nil {
+		_ = os.RemoveAll(directory)
+		return earlierInstall{}, err
 	}
+	return earlier, nil
+}
+
+func (e earlierInstall) restore(paths config.Paths) error {
+	if err := copyExecutable(e.program(), paths.InstalledEXE); err != nil {
+		return err
+	}
+	return e.data.Restore()
+}
+
+// bringBack puts back the program that was installed, with its data, and has
+// it serve again, after the installation of another failed. It reports whether
+// the copies are of no more use.
+func (c CLI) bringBack(paths config.Paths, earlier earlierInstall) bool {
+	pid, err := platform.ReadPID(paths.StateDir)
+	running := err == nil && platform.ProcessRunsExecutable(pid, paths.InstalledEXE)
+	if earlier.replaced {
+		err = errors.New(c.tr("install.stillRuns"))
+		if !running {
+			err = earlier.restore(paths)
+		}
+		if err != nil {
+			fmt.Fprintln(c.Stderr, c.tr("install.notBroughtBack"), err)
+			fmt.Fprintln(c.Stderr, c.tr("install.backupKept"), earlier.directory)
+			return false
+		}
+	} else if running {
+		return true // It was never stopped.
+	}
+	cfg, err := config.Load(paths)
 	if err == nil {
-		_, err = installService(paths.InstalledEXE, paths.StateDir)
+		err = c.startService(paths, cfg.Port, serviceStartLimit, "install.health", func() error {
+			_, err := installService(paths.InstalledEXE, paths.StateDir)
+			return err
+		})
 	}
 	if err != nil {
 		fmt.Fprintln(c.Stderr, c.tr("install.notBroughtBack"), err)
-		return
+	} else {
+		fmt.Fprintln(c.Stderr, c.tr("install.broughtBack"))
 	}
-	fmt.Fprintln(c.Stderr, c.tr("install.broughtBack"))
+	return true
 }
 
 // firstScan makes the databases, and imports the Codex usage so far unless

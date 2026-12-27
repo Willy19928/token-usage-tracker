@@ -107,8 +107,7 @@ func stageDownload(source, destination, digest string) error {
 }
 
 // removeFinishedRuns deletes the working folders of earlier updates, with the
-// backups they kept, before a new update starts. A folder that still holds its
-// job file belongs to an update in progress and is left alone.
+// backups they kept. No update may be in progress.
 func removeFinishedRuns(root string) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -118,11 +117,7 @@ func removeFinishedRuns(root string) {
 		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "run-") {
 			continue
 		}
-		dir := filepath.Join(root, entry.Name())
-		if _, err := os.Stat(filepath.Join(dir, "job.json")); err == nil {
-			continue
-		}
-		removeTree(dir)
+		removeTree(filepath.Join(root, entry.Name()))
 	}
 }
 

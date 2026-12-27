@@ -4,32 +4,51 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"tokenusage/internal/cliui"
 	"tokenusage/internal/config"
 	"tokenusage/internal/platform"
+	"tokenusage/internal/updater"
 )
 
 // An installation that fails, wherever it does, leaves the program that was
-// installed as it was and serving.
+// installed and its data as they were and serving, and says so only when it is.
 func TestFailedInstallBringsThePreviousVersionBack(t *testing.T) {
-	defer func(install func(string, string) (platform.ServiceResult, error), uninstall func(string, string) error) {
-		installService, uninstallService = install, uninstall
-	}(installService, uninstallService)
-	failure := errors.New("refused")
+	defer func(install func(string, string) (platform.ServiceResult, error), uninstall func(string, string) error, limit time.Duration) {
+		installService, uninstallService, serviceStartLimit = install, uninstall, limit
+	}(installService, uninstallService, serviceStartLimit)
+	serviceStartLimit = 500 * time.Millisecond
+	const answers, silent, refuses = "answers", "silent", "refuses"
 	for _, tt := range []struct {
 		name     string
-		installs []error // what each start of a service answers
-		prepare  func(paths config.Paths) error
+		database func(path string) error
+		services []string // what each service started does
 		want     []string
+		back     bool
 	}{
-		{"database that cannot be opened", []error{nil}, func(paths config.Paths) error { return os.MkdirAll(paths.Database, 0o700) },
-			[]string{"stop earlier", "start earlier"}},
-		{"service that does not start", []error{failure, nil}, nil, []string{"stop earlier", "start new", "start earlier"}},
+		{"database that cannot be copied", func(path string) error { return os.Mkdir(path, 0o700) },
+			[]string{answers}, []string{"stop earlier", "start earlier"}, true},
+		{"database that cannot be opened", func(path string) error { return os.WriteFile(path, []byte("no database"), 0o600) },
+			[]string{answers}, []string{"stop earlier", "start earlier"}, true},
+		{"service that does not start", nil,
+			[]string{refuses, answers}, []string{"stop earlier", "start new", "start earlier"}, true},
+		{"service that does not answer", func(string) error {
+			opened, err := openState()
+			if err == nil {
+				opened.Close()
+			}
+			return err
+		},
+			[]string{silent, answers}, []string{"stop earlier", "start new", "stop new", "start earlier"}, true},
+		{"neither answers", nil,
+			[]string{silent, silent}, []string{"stop earlier", "start new", "stop new", "start earlier"}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			state := filepath.Join(t.TempDir(), "state")
@@ -41,14 +60,32 @@ func TestFailedInstallBringsThePreviousVersionBack(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := errors.Join(os.MkdirAll(paths.InstallDir, 0o700), os.WriteFile(paths.InstalledEXE, []byte("earlier"), 0o700)); err != nil {
+			listener, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
 				t.Fatal(err)
 			}
-			if tt.prepare != nil {
-				if err := tt.prepare(paths); err != nil {
+			address := listener.Addr().String()
+			_ = listener.Close()
+			cfg := config.Default()
+			cfg.Port = listener.Addr().(*net.TCPAddr).Port
+			if err := errors.Join(os.MkdirAll(filepath.Dir(paths.Database), 0o700), os.MkdirAll(paths.InstallDir, 0o700), os.WriteFile(paths.InstalledEXE, []byte("earlier"), 0o700),
+				config.Save(paths, cfg)); err != nil {
+				t.Fatal(err)
+			}
+			if tt.database != nil {
+				if err := tt.database(paths.Database); err != nil {
 					t.Fatal(err)
 				}
 			}
+			data := func() (kept [2]string) {
+				for i, path := range []string{paths.ConfigPath, paths.Database} {
+					content, _ := os.ReadFile(path)
+					kept[i] = string(content)
+				}
+				return kept
+			}
+			before := data()
+
 			var steps []string
 			which := func(executable string) string {
 				if data, _ := os.ReadFile(executable); string(data) == "earlier" {
@@ -60,24 +97,80 @@ func TestFailedInstallBringsThePreviousVersionBack(t *testing.T) {
 				steps = append(steps, "stop"+which(executable))
 				return nil
 			}
-			installs := tt.installs
+			services := tt.services
 			installService = func(executable, _ string) (platform.ServiceResult, error) {
+				does := services[0]
+				services = services[1:]
 				steps = append(steps, "start"+which(executable))
-				err := installs[0]
-				installs = installs[1:]
-				return platform.ServiceResult{}, err
+				if which(executable) == " new" {
+					if err := os.WriteFile(paths.Database, []byte("a later layout"), 0o600); err != nil {
+						t.Error(err)
+					}
+				} else if data() != before {
+					t.Error("the earlier version started with the data of the new one")
+				}
+				if does == refuses {
+					return platform.ServiceResult{}, errors.New("refused")
+				}
+				if does == answers {
+					listener, err := net.Listen("tcp4", address)
+					if err != nil {
+						return platform.ServiceResult{}, err
+					}
+					server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						_, _ = io.WriteString(w, `{"ok":true}`)
+					})}
+					go func() { _ = server.Serve(listener) }()
+					t.Cleanup(func() { _ = server.Close() })
+				}
+				return platform.ServiceResult{}, nil
 			}
 			var told bytes.Buffer
 			cli := CLI{Stdout: io.Discard, Stderr: &told, locale: cliui.English}
 			if err := cli.install([]string{"--skip-scan"}); err == nil {
 				t.Fatal("installed")
 			}
-			if !slices.Equal(steps, tt.want) || !bytes.Contains(told.Bytes(), []byte("runs again")) {
+			if !slices.Equal(steps, tt.want) || bytes.Contains(told.Bytes(), []byte("runs again")) != tt.back {
 				t.Fatalf("%q, told %q", steps, told.String())
 			}
 			if entries, err := os.ReadDir(paths.InstallDir); err != nil || len(entries) != 1 || which(paths.InstalledEXE) != " earlier" {
 				t.Fatalf("installed %v, %v", entries, err)
 			}
+			if left, _ := filepath.Glob(filepath.Join(state, ".token-usage-install-backup-*")); len(left) != 0 {
+				t.Fatalf("left %v", left)
+			}
 		})
+	}
+}
+
+// What cannot be put back is kept, and the user is told where.
+func TestFailedInstallKeepsWhatItCannotPutBack(t *testing.T) {
+	state := t.TempDir()
+	paths := config.Paths{StateDir: state, InstalledEXE: filepath.Join(state, "bin", "token-usage"), Database: filepath.Join(state, "usage.sqlite")}
+	if err := errors.Join(os.Mkdir(filepath.Dir(paths.InstalledEXE), 0o700), os.WriteFile(paths.InstalledEXE, []byte("earlier"), 0o700),
+		os.WriteFile(paths.Database, []byte("data"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	earlier, err := keepProgram(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := false
+	if earlier.data, err = updater.TakeBackup(earlier.directory, []string{paths.Database}, func(source, destination string) error {
+		if refused {
+			return errors.New("disk full")
+		}
+		return copyUpdateFile(source, destination)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	refused, earlier.replaced = true, true
+	var told bytes.Buffer
+	cli := CLI{Stdout: io.Discard, Stderr: &told, locale: cliui.English}
+	if cli.bringBack(paths, earlier) || !bytes.Contains(told.Bytes(), []byte("disk full")) || !bytes.Contains(told.Bytes(), []byte(earlier.directory)) {
+		t.Fatalf("told %q", told.String())
+	}
+	if kept, err := os.ReadFile(filepath.Join(earlier.directory, "backup-0")); err != nil || string(kept) != "data" {
+		t.Fatalf("kept %q, %v", kept, err)
 	}
 }

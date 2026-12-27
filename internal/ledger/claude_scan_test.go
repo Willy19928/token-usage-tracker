@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -51,8 +52,8 @@ func TestClaudeThinkingSplitReportedLaterReplacesEarlierCopy(t *testing.T) {
 	if !entries[0].Timestamp.Equal(time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)) {
 		t.Fatalf("timestamp = %v, want the first copy's", entries[0].Timestamp)
 	}
-	if scan := savedScan(t, p); len(scan.Issues) != 0 {
-		t.Fatalf("issues = %v", scan.Issues)
+	if issues := p.Problems(context.Background()); len(issues) != 0 {
+		t.Fatalf("issues = %v", issues)
 	}
 }
 
@@ -179,8 +180,8 @@ func TestClaudeCopyInChangedTranscriptMergesWithSavedRow(t *testing.T) {
 	writeLines(t, resumed, partial)
 	scanOK(t, p)
 	scan := savedScan(t, p)
-	if len(scan.Issues) != 0 || scan.Updated != 0 || scan.Inserted != 0 {
-		t.Fatalf("smaller copy scan = %+v", scan)
+	if issues := p.Problems(context.Background()); len(issues) != 0 || scan.Updated != 0 || scan.Inserted != 0 {
+		t.Fatalf("smaller copy scan = %+v, issues %v", scan, issues)
 	}
 	if e := p.Entries(); len(e) != 1 || e[0].Usage.Output != 50 {
 		t.Fatalf("entries after smaller copy = %+v", e)
@@ -188,12 +189,53 @@ func TestClaudeCopyInChangedTranscriptMergesWithSavedRow(t *testing.T) {
 	larger := claudeUsageLine("a", "2026-10-01T00:00:02Z", `{"input_tokens":10,"output_tokens":80}`)
 	writeLines(t, resumed, partial, larger)
 	scanOK(t, p)
-	if scan := savedScan(t, p); len(scan.Issues) != 0 || scan.Updated != 1 {
-		t.Fatalf("larger copy scan = %+v", scan)
+	if scan, issues := savedScan(t, p), p.Problems(context.Background()); len(issues) != 0 || scan.Updated != 1 {
+		t.Fatalf("larger copy scan = %+v, issues %v", scan, issues)
 	}
 	e := p.Entries()
 	if len(e) != 1 || e[0].Usage.Output != 80 || !e[0].Timestamp.Equal(time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)) {
 		t.Fatalf("entries after larger copy = %+v", e)
+	}
+}
+
+// What a transcript holds that needs a look is told as long as it holds it,
+// not just by the scan that read it.
+func TestClaudeIssuesStandUntilTheirTranscriptIsReadAgain(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	path, other := filepath.Join(home, "projects", "demo", "session-a.jsonl"), filepath.Join(home, "projects", "demo", "session-b.jsonl")
+	request := func(id string, output int) string {
+		return claudeUsageLine(id, "2026-10-01T00:00:00Z", fmt.Sprintf(`{"input_tokens":10,"output_tokens":%d}`, output))
+	}
+	p := openClaudeHome(t, home)
+	for _, step := range []struct {
+		name  string
+		lines []string
+		want  []string
+	}{
+		{"read", []string{request("a", 50)}, nil},
+		{"fewer than before", []string{request("a", 5)}, []string{claudeCountsFell}},
+		{"not read again", nil, []string{claudeCountsFell}},
+		{"whole again", []string{request("a", 50), request("b", 1)}, nil},
+		{"fewer once more", []string{request("a", 5)}, []string{claudeCountsFell}},
+		{"gone", []string{}, nil},
+	} {
+		switch {
+		case step.lines == nil:
+			writeLines(t, other, request("c", 1)) // another one is
+		case len(step.lines) == 0:
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			writeLines(t, path, step.lines...)
+		}
+		for range 2 {
+			scanOK(t, p)
+			if got := p.Problems(ctx); !slices.Equal(got, step.want) {
+				t.Fatalf("%s: %v, want %v", step.name, got, step.want)
+			}
+		}
 	}
 }
 

@@ -282,6 +282,18 @@ func TestClaudeRelayIsToldByEitherName(t *testing.T) {
 	}
 }
 
+// The model asked for counts by whatever name the provider has for it.
+func TestClaudeRequestedModelByAProvidersName(t *testing.T) {
+	at := func(id, requested, reported string) string {
+		return strings.Replace(claudeModelLine(id, reported), `,"message"`, `,"requestedModel":"`+requested+`","message"`, 1)
+	}
+	p := openClaudeFixture(t, at("1", "us.anthropic.claude-opus-4-5-20251101-v1:0", "gateway"), at("2", "claude-opus-4-5@20251101", "gateway"),
+		at("3", "relay-model", "claude-opus-4-5"))
+	if got := len(p.Select(model.Filter{Model: "claude-opus-4-5"}, time.UTC)); got != 3 {
+		t.Fatalf("%d requests: %+v", got, p.Entries())
+	}
+}
+
 func TestClaudeModelsWithoutARegionArePriced(t *testing.T) {
 	record := ClaudeRecord{Timestamp: "2025-12-01T00:00:00.000Z", Speed: "standard", Geo: "not_available", CacheDurationKnown: true, Cache1h: 100,
 		Totals: totals{Input: 1000, Cached: 1000, CacheCreation: 200, Output: 100, Total: 2300}}

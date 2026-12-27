@@ -175,7 +175,7 @@ func loadAntigravity(ctx context.Context, db *ledgerDB, loc *time.Location) ([]E
 	if err != nil {
 		return nil, err
 	}
-	saved = agCountedOnce(saved)
+	saved = agCountedOnce(agReadOnce(saved))
 	out := make([]Entry, 0, len(saved))
 	for _, s := range saved {
 		out = append(out, Entry{
@@ -186,6 +186,28 @@ func loadAntigravity(ctx context.Context, db *ledgerDB, loc *time.Location) ([]E
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Timestamp.Before(out[j].Timestamp) })
 	return out, nil
+}
+
+// agReadOnce drops what a transcript tells of a step that is saved as the
+// database told it too. The step index was reused before the transcript was
+// read, so either was kept as an earlier use, by its own time: the transcript
+// has whole seconds. Two uses the transcript tells are never one.
+func agReadOnce(saved []agSaved) []agSaved {
+	type step struct {
+		session string
+		index   int64
+	}
+	told := map[step][]AntigravityRecord{}
+	for _, s := range saved {
+		if s.StepIndex != nil && s.Source == agSourceDatabase {
+			at := step{s.Session, *s.StepIndex}
+			told[at] = append(told[at], s.AntigravityRecord)
+		}
+	}
+	return slices.DeleteFunc(saved, func(s agSaved) bool {
+		return s.StepIndex != nil && s.Source != agSourceDatabase && s.responseID() == "" &&
+			slices.ContainsFunc(told[step{s.Session, *s.StepIndex}], s.sameUse)
+	})
 }
 
 // agCountedOnce drops the repeats of a response. A conversation branched or

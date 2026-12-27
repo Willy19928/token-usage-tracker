@@ -2,6 +2,7 @@ package updater
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -118,13 +119,14 @@ func TestDefaultDownloadIsRemovedAndOldRunsArePruned(t *testing.T) {
 	m.status.DefaultDownloadDir, m.status.DownloadDir, m.status.CustomDownloadDir = temp, temp, ""
 	m.mu.Unlock()
 	root := filepath.Join(m.stateDir, ".token-usage-updates")
-	finished, running := filepath.Join(root, "run-old"), filepath.Join(root, "run-busy")
-	for _, dir := range []string{finished, running} {
+	finished, abandoned := filepath.Join(root, "run-old"), filepath.Join(root, "run-abandoned")
+	for _, dir := range []string{finished, abandoned} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(running, "job.json"), []byte("{}"), 0o600); err != nil {
+	// No helper took over that one.
+	if err := os.WriteFile(filepath.Join(abandoned, "job.json"), []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.Check(context.Background()); err != nil {
@@ -144,11 +146,30 @@ func TestDefaultDownloadIsRemovedAndOldRunsArePruned(t *testing.T) {
 	if m.Status().LastDownload != "" {
 		t.Fatal("last download points to a removed file", m.Status().LastDownload)
 	}
-	if _, err := os.Stat(finished); !os.IsNotExist(err) {
-		t.Fatal("finished update folder kept", err)
+	for _, dir := range []string{finished, abandoned} {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatal("folder of an earlier update kept", dir, err)
+		}
 	}
-	if _, err := os.Stat(running); err != nil {
-		t.Fatal("update in progress removed", err)
+}
+
+// An update whose helper does not start leaves no work folder.
+func TestFailedHandOffLeavesNoWorkFolder(t *testing.T) {
+	m, _ := testManager(t, false, func(path, version, digest string) error {
+		if err := os.WriteFile(filepath.Join(filepath.Dir(path), "job.json"), []byte("{}"), 0o600); err != nil {
+			t.Error(err)
+		}
+		return errors.New("refused")
+	})
+	if err := m.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Install("2.5.0"); err != nil {
+		t.Fatal(err)
+	}
+	until(t, func() bool { return m.Status().Phase == "failed" })
+	if left, err := os.ReadDir(WorkDir(m.stateDir)); err != nil || len(left) != 0 {
+		t.Fatalf("left %v, %v", left, err)
 	}
 }
 
@@ -232,21 +253,18 @@ func TestLegacyDownloadsAreRemoved(t *testing.T) {
 func TestFinishedUpdateRemovesWorkFolders(t *testing.T) {
 	m, _ := testManager(t, false, nil)
 	root := filepath.Join(m.stateDir, ".token-usage-updates")
-	setup := func() (done, running string) {
+	setup := func() (done string) {
 		t.Helper()
-		done, running = filepath.Join(root, "run-done"), filepath.Join(root, "run-busy")
-		for _, dir := range []string{done, running} {
-			if err := os.MkdirAll(dir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, "backup-0"), []byte("x"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := os.WriteFile(filepath.Join(running, "job.json"), []byte("{}"), 0o600); err != nil {
+		done = filepath.Join(root, "run-done")
+		if err := os.MkdirAll(done, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		return done, running
+		for _, name := range []string{"backup-0", "job.json"} {
+			if err := os.WriteFile(filepath.Join(done, name), []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return done
 	}
 	result := func(phase string, pid int) {
 		t.Helper()
@@ -256,11 +274,13 @@ func TestFinishedUpdateRemovesWorkFolders(t *testing.T) {
 	}
 	exists := func(path string) bool { _, err := os.Stat(path); return err == nil }
 
-	done, running := setup()
-	result("failed", 0)
-	m.removeFinishedUpdate()
-	if !exists(done) {
-		t.Fatal("failed update lost its backups")
+	done := setup()
+	for _, phase := range []string{"failed", "downloading", "installing"} {
+		result(phase, 0)
+		m.removeFinishedUpdate()
+		if !exists(done) {
+			t.Fatalf("an update that is %s lost its backups", phase)
+		}
 	}
 	result("updated", os.Getpid()) // the helper is still running
 	m.removeFinishedUpdate()
@@ -268,11 +288,11 @@ func TestFinishedUpdateRemovesWorkFolders(t *testing.T) {
 		t.Fatal("removed while the helper was running")
 	}
 	for _, phase := range []string{"updated", "rolled_back"} {
-		done, running = setup()
+		done = setup()
 		result(phase, 0)
 		m.removeFinishedUpdate()
-		if exists(done) || !exists(running) {
-			t.Fatalf("%s: done kept=%v, in progress kept=%v", phase, exists(done), exists(running))
+		if exists(done) {
+			t.Fatalf("%s: work folder kept", phase)
 		}
 	}
 }
