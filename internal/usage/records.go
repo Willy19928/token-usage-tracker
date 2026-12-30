@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"time"
 )
 
 const (
@@ -28,6 +29,10 @@ type Records struct {
 	// Partial is set when what is left is a last line still being written that
 	// can become one of these records.
 	Partial bool
+	// Timed asks for Latest, the latest time of the complete lines read, those
+	// not used included.
+	Timed  bool
+	Latest time.Time
 	// Err is why reading failed, if it did.
 	Err error
 
@@ -60,6 +65,11 @@ func (r *Records) Next() bool {
 		if r.Err = r.ctx.Err(); r.Err != nil {
 			break
 		}
+		var at time.Time
+		if r.Timed {
+			head, _ := r.buffered.Peek(compactedHeadSize)
+			at = lineTime(head)
+		}
 		line, consumed, complete, tooLarge, err := readSelectiveRecord(r.buffered, maxRelevantRecord)
 		if err != nil && !errors.Is(err, io.EOF) {
 			r.Err = err
@@ -73,6 +83,9 @@ func (r *Records) Next() bool {
 		}
 		r.Start, r.Offset = r.Offset, r.Offset+consumed
 		r.lines++
+		if at.After(r.Latest) {
+			r.Latest = at
+		}
 		if tooLarge || len(line) > 0 {
 			r.Line, r.TooLarge = line, tooLarge
 			return true
@@ -80,6 +93,19 @@ func (r *Records) Next() bool {
 	}
 	r.ended, r.Line, r.TooLarge = true, nil, false
 	return false
+}
+
+// lineTime is the time a line's start gives, or the zero time.
+func lineTime(head []byte) time.Time {
+	head, _, _ = bytes.Cut(head, []byte{'\n'})
+	fields := newCompactedFields()
+	fields.feed(head)
+	var value string
+	if json.Unmarshal(fields.fields["timestamp"], &value) != nil {
+		return time.Time{}
+	}
+	at, _ := parseTimestamp(value)
+	return at
 }
 
 // envelope is the record read last; ok is false when it is too large or

@@ -95,7 +95,7 @@ const antigravityParserVersion = 8
 // fingerprint stats the conversation's files; ok is false when one could not
 // be checked.
 func (s agSource) fingerprint() (agFingerprint, bool) {
-	missing, ok := [2]int64{-1, 0}, true
+	missing, unchecked, ok := [2]int64{-1, 0}, [2]int64{}, true
 	stat := func(path string) [2]int64 {
 		if path == "" {
 			return missing
@@ -104,14 +104,14 @@ func (s agSource) fingerprint() (agFingerprint, bool) {
 		if errors.Is(err, fs.ErrNotExist) {
 			return missing
 		}
-		if err != nil {
+		if err != nil || st.IsDir() {
 			ok = false
-			return [2]int64{}
+			return unchecked
 		}
 		return [2]int64{st.Size(), st.ModTime().UnixNano()}
 	}
 	fp := agFingerprint{Parser: antigravityParserVersion, Transcript: stat(s.Transcript), DB: stat(s.DB), WAL: stat(s.DB + "-wal")}
-	if fp.WAL[0] == 0 {
+	if fp.WAL[0] == 0 && fp.WAL != unchecked {
 		// An empty log is as good as none: reading a database can leave one.
 		fp.WAL = missing
 	}

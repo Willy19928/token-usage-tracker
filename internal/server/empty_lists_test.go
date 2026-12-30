@@ -16,6 +16,7 @@ func TestEmptyListsAreNotNull(t *testing.T) {
 		"timeseries?bucket=day", "timeseries?bucket=hour", "timeseries?bucket=day&provider=claude",
 		"breakdown?dimension=model", "breakdown?dimension=model&provider=claude", "breakdown?dimension=model&provider=antigravity",
 		"breakdown?dimension=project&provider=claude", "breakdown?dimension=thread&provider=antigravity",
+		"breakdown?dimension=thread", "breakdown?dimension=thread&provider=codex",
 		"sessions", "sessions?provider=antigravity", "session-estimates", "session-estimates?provider=antigravity", "session-tree",
 		"limits?provider=codex", "limits?provider=claude&current_only=1", "limits/series",
 	} {

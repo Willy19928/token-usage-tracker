@@ -67,7 +67,10 @@ var (
 	// file repeats of the one it goes on from. Versions 1 to 3 corrected single
 	// requests instead. A file whose conversation is yet to be counted again has
 	// no mark, also when this version found that out (usage/recount.go).
-	BackfillHistories = Backfill{"history_backfills", "history_backfill_version", "4"}
+	//   5: opens a file on another session's history whatever its own session
+	//      counted, tells what a turn began with when its request records come
+	//      first, and finds the forks that repeat a request in a later file.
+	BackfillHistories = Backfill{"history_backfills", "history_backfill_version", "5"}
 
 	backfills = []Backfill{BackfillRelationships, BackfillProviders, BackfillPlans, BackfillModes, BackfillHistories}
 )

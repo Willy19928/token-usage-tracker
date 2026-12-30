@@ -40,6 +40,10 @@ func (f *fileScan) reconcileSessionSnapshot(ctx context.Context, snap tokenSnaps
 	}
 	detached := cursor.InheritedBaseline || snap.previous.IsZero() || !snap.state.MonotonicFrom(snap.previous)
 	known, err := f.store.SessionSnapshotKnown(ctx, cursor.SessionID, snap.total, snap.last)
+	if err == nil && !known && detached {
+		// A fork can go back to before it was one.
+		known, _, err = f.requestCounted(ctx, cursor.SessionID, snap.total, snap.last)
+	}
 	if err != nil || !known && !detached {
 		return false, err
 	}
@@ -48,10 +52,13 @@ func (f *fileScan) reconcileSessionSnapshot(ctx context.Context, snap tokenSnaps
 	// still be new.
 	gap := !detached && !snap.previous.Equal(snap.base) && snap.base.MonotonicFrom(snap.previous)
 	if known && !gap {
+		if detached {
+			f.beganAt(snap, snap.state)
+		}
 		f.result.Duplicates++
 		return true, f.followSnapshot(ctx, snap.state)
 	}
-	baseKnown, err := f.store.SessionStateKnown(ctx, cursor.SessionID, snap.base)
+	baseKnown, _, err := f.stateCounted(ctx, snap.base)
 	if err != nil {
 		return false, err
 	}
@@ -73,6 +80,7 @@ func (f *fileScan) reconcileSessionSnapshot(ctx context.Context, snap tokenSnaps
 		if _, err := f.insertCount(ctx, snap, id, snap.last, model.ConfidenceExact); err != nil {
 			return false, err
 		}
+		f.beganAt(snap, snap.base)
 		if err := f.store.RecordSessionPoint(ctx, cursor.SessionID, snap.total, snap.last); err != nil {
 			return false, err
 		}

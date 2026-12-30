@@ -470,6 +470,11 @@ func TestUsageIsToldUnderTheNameOfItsConversation(t *testing.T) {
 	}); err != nil || !reflect.DeepEqual(names, want) {
 		t.Errorf("events are named %v, %v", names, err)
 	}
+	// Only what counts gives a name.
+	if _, err := st.InsertEvent(ctx, model.UsageEvent{ID: "other", SessionID: "gone", ThreadTitle: "zzz", Timestamp: time.Date(2026, 8, 10, 10, 0, 0, 0, time.UTC),
+		Usage: model.TokenUsage{Input: 10, Total: 10}, Provenance: "other", Confidence: model.ConfidenceExact}, "other.jsonl"); err != nil {
+		t.Fatal(err)
+	}
 	items, err := st.Breakdown(ctx, model.Filter{}, "thread")
 	if err != nil || len(items) != 2 || items[0].Key != "now" || items[0].Usage.Total != 20 || items[1].Key != "then" || items[1].Usage.Total != 20 {
 		t.Errorf("breakdown = %+v, %v", items, err)

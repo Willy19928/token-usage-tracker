@@ -32,7 +32,7 @@ type Status struct {
 	Phase              string    `json:"phase"`
 	Error              string    `json:"error,omitempty"`
 	Target             string    `json:"target_version,omitempty"`
-	Backup             bool      `json:"backup"` // of an update that failed
+	Backup             bool      `json:"backup"` // whether an update that failed left one
 }
 type Result struct {
 	PID     int       `json:"pid"`
@@ -109,6 +109,10 @@ func readResult(stateDir string) (result Result, ok bool) {
 	return result, err == nil && json.Unmarshal(data, &result) == nil
 }
 
+// finished reports whether an update left the program working, the new version
+// or the one before.
+func (r Result) finished() bool { return r.Phase == "updated" || r.Phase == "rolled_back" }
+
 // WriteResult records r as written by this process now.
 func WriteResult(dir string, r Result) error {
 	r.PID = os.Getpid()
@@ -122,7 +126,8 @@ func (m *Manager) Status() Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := m.status
-	if result, ok := readResult(m.stateDir); ok && result.Target != "" {
+	result, ok := readResult(m.stateDir)
+	if ok && result.Target != "" {
 		if m.current(result) {
 			s.Phase, s.Target = result.Phase, result.Target
 			if result.Error != "" {
@@ -138,7 +143,14 @@ func (m *Manager) Status() Status {
 		}
 	}
 	m.status.Phase = s.Phase
-	s.Backup = s.Phase == "failed" && slices.ContainsFunc(foldersIn(WorkDir(m.stateDir), ""), hasBackup)
+	s.Backup = false
+	if s.Phase == "failed" || s.Phase == "rolled_back" || s.Phase == "idle" {
+		left := "" // the folders whose backups stay
+		if result.finished() {
+			left = "kept-"
+		}
+		s.Backup = slices.ContainsFunc(foldersIn(WorkDir(m.stateDir), left), hasBackup)
+	}
 	return s
 }
 func busy(phase string) bool { return phase == "downloading" || phase == "installing" }
@@ -215,11 +227,14 @@ func (m *Manager) checkDue(now time.Time) bool {
 	return s.AutoCheck && !s.Checking && !busy(s.Phase) && now.Sub(s.CheckedAt) >= checkInterval && !now.Before(m.retryAt)
 }
 
+// tidyEvery is how often Run looks for something to do.
+var tidyEvery = time.Minute
+
 func (m *Manager) Run(ctx context.Context) {
-	m.removeOldDownloads()
-	ticker := time.NewTicker(time.Minute)
+	ticker := time.NewTicker(tidyEvery)
 	defer ticker.Stop()
 	for {
+		m.removeOldDownloads()
 		m.removeFinishedUpdate()
 		if m.checkDue(time.Now()) {
 			_ = m.Check(ctx)
@@ -312,7 +327,9 @@ func (m *Manager) prepare(ctx context.Context, r Release) (err error) {
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return err
 	}
-	keepBackups(root)
+	if err := keepBackups(root); err != nil {
+		return fmt.Errorf("保留先前更新的備份: %w", err)
+	}
 	removeRuns(root, "run-")
 	dir, err := os.MkdirTemp(root, "run-")
 	if err != nil {

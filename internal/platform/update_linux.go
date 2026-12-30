@@ -41,7 +41,7 @@ func StopForUpdate(executable, stateDir string, managed bool) error {
 	pid, _ := ReadPID(stateDir)
 	if managed {
 		if output, err := exec.Command("systemctl", "--user", "stop", "token-usage.service").CombinedOutput(); err != nil {
-			return fmt.Errorf("停止服務: %w: %s", err, output)
+			return fmt.Errorf("systemctl stop: %w: %s", err, strings.TrimSpace(string(output)))
 		}
 	}
 	running, live := runningExecutable(pid)
@@ -60,7 +60,7 @@ func StartAfterUpdate(executable string, managed bool) error {
 	}
 	output, err := exec.Command("systemctl", "--user", "start", "token-usage.service").CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("啟動服務: %w: %s", err, output)
+		return fmt.Errorf("systemctl start: %w: %s", err, strings.TrimSpace(string(output)))
 	}
 	return nil
 }

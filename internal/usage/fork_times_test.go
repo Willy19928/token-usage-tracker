@@ -89,6 +89,31 @@ func TestForkWithOwnTimesKeepsThem(t *testing.T) {
 	checkForkTimes(t, "read again", readAgain(t, st, home, dbPath), want)
 }
 
+// A fork that tells its own only by going on does so with a line that is not
+// read or has no time as well.
+func TestForkGoesOnInAnyLine(t *testing.T) {
+	count := func(at string) string {
+		return tokenLine("2026-11-20T02:00:0"+at+"Z", state(3000).json(), state(600).json())
+	}
+	for name, c := range map[string]struct {
+		lines []string
+		want  int64
+	}{
+		"in a count":             {[]string{count("7")}, 600},
+		"in one without a time":  {[]string{count("7"), `{"type":"turn_context","payload":{"model":"m"}}`}, 600},
+		"in one that is earlier": {[]string{count("7"), `{"timestamp":"2026-11-20T01:00:00Z","type":"turn_context","payload":{"model":"m"}}`}, 600},
+		"in an answer":           {[]string{count("0.800"), `{"timestamp":"2026-11-20T02:00:05Z","type":"response_item","payload":{"type":"message","content":"x"}}`}, 600},
+		"not yet":                {[]string{count("0.800")}, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newHistoryLedger(t, 1)
+			l.write(t, 0, "02", historyChild, append([]string{historyMeta("2026-11-20T02:00:00Z", historyChild, historyParent, "")}, c.lines...)...)
+			l.check(t, "read", false, c.want)
+			l.check(t, "rebuilt", true, c.want)
+		})
+	}
+}
+
 // A fork's own turns need not have a UUIDv7: the first that starts once the
 // fork is open ends the parent's replay. A ledger that skipped them as the
 // parent's counts them once, even where it noted them as counted.

@@ -441,6 +441,30 @@ func TestAntigravityReportsAnUnreadableConversation(t *testing.T) {
 	}
 }
 
+// Only an empty log is as good as none, not one that could not be checked.
+func TestAntigravityLogThatCannotBeChecked(t *testing.T) {
+	db := func(name string) string { return filepath.Join(t.TempDir(), name) }
+	none, empty, folder, bad := db("a.db"), db("b.db"), db("c.db"), db("d\x00.db")
+	if err := os.WriteFile(empty+"-wal", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(folder+"-wal", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	missing, checked := agSource{DB: none}.fingerprint()
+	if !checked || missing.WAL != missing.DB {
+		t.Fatalf("without a log: %+v, %v", missing, checked)
+	}
+	if fp, checked := (agSource{DB: empty}).fingerprint(); !checked || fp != missing {
+		t.Errorf("empty: %+v, %v", fp, checked)
+	}
+	for _, path := range []string{folder, bad} {
+		if fp, checked := (agSource{DB: path}).fingerprint(); checked || fp.WAL == missing.WAL {
+			t.Errorf("%q: %+v, %v", path, fp, checked)
+		}
+	}
+}
+
 // A conversation with a database that cannot be read and an unfinished last line
 // is left alone too, and one whose empty database goes away has nothing wrong.
 func TestAntigravityEmptyDatabaseBesideAnUnfinishedTranscript(t *testing.T) {

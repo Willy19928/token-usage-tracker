@@ -263,14 +263,18 @@ function renderCatalog(catalog) {
 // The rates of a Codex model, and what the dialog calls them.
 const CODEX_RATES = [["input", "Input"], ["cached_input", "Cached"], ["cache_write_input", "Cache Write"], ["output", "Output"]];
 
-// A model without an override only shows that it has no price. Its card is
-// saved once the user chose something.
+// A model without an override only shows that it has no price. That is saved
+// only once the user asks for it, by adding the model.
 function appendOverrideCard(name, override = null, observedTokens = null) {
   const model = modelKey(name);
   const list = $("#pricingOverrideList");
   if ($('.empty-state', list)) list.innerHTML = "";
-  if ($$("[data-pricing-model]", list).some((card) => card.dataset.pricingModel === model)) {
-    toast(t("pricing.duplicate"), true);
+  const there = $$("[data-pricing-model]", list).find((card) => card.dataset.pricingModel === model);
+  if (there) {
+    const mode = $("[data-rate-mode]", there);
+    if ("chosen" in there.dataset || mode.value !== "unpriced") toast(t("pricing.duplicate"), true);
+    else there.dataset.chosen = "";
+    mode.focus();
     return;
   }
   const mode = override?.unpriced ? "unpriced" : override?.alias_of ? "alias" : override ? "custom" : "unpriced";
@@ -296,7 +300,7 @@ function appendOverrideCard(name, override = null, observedTokens = null) {
     $('.custom-rate-grid', card).classList.toggle("hidden", value !== "custom");
     $('.override-hint', card).classList.toggle("hidden", value === "unpriced");
   };
-  $('[data-rate-mode]', card).addEventListener("change", () => { card.dataset.chosen = ""; updateMode(); });
+  $('[data-rate-mode]', card).addEventListener("change", updateMode);
   $('.remove-override', card).addEventListener("click", () => { card.remove(); renderAutoMap(); });
   updateMode();
 }

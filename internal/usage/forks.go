@@ -45,8 +45,8 @@ type rolloutInspection struct {
 	// and copied holds every turn named before the fork's own records.
 	replayed bool
 	copied   map[string]bool
-	// lastAt is the time of the record read last, and rewritten is set for a
-	// file whose records may all have the time it was written anew.
+	// lastAt is the latest time of a line, and rewritten is set for a file
+	// whose records may all have the time it was written anew.
 	lastAt    time.Time
 	rewritten bool
 }
@@ -91,6 +91,7 @@ func inspectRollout(ctx context.Context, path string) (*rolloutInspection, error
 		return in, err
 	}
 	defer records.Close()
+	records.Timed = true
 	for records.Next() {
 		env, ok := records.envelope()
 		if !ok {
@@ -99,8 +100,8 @@ func inspectRollout(ctx context.Context, path string) (*rolloutInspection, error
 		if in.read(env, records.Start, records.Offset) {
 			return in, nil
 		}
-		in.lastAt, _ = parseTimestamp(env.Timestamp)
 	}
+	in.lastAt = records.Latest
 	in.HeaderPending = records.Offset == 0
 	if records.Err == nil && !records.Partial {
 		in.finalize()

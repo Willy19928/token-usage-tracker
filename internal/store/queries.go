@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -161,17 +162,32 @@ func (s *Store) Breakdown(ctx context.Context, filter model.Filter, dimension st
 // conversation has now, or had when it was counted if it has none.
 func (s *Store) byName(ctx context.Context, sessions []model.BreakdownItem) ([]model.BreakdownItem, error) {
 	names := map[string]string{}
-	if err := sqlitedb.Each(ctx, s.reader(), func(rows *sql.Rows) error {
+	read := func(rows *sql.Rows) error {
 		var id, name string
 		err := rows.Scan(&id, &name)
 		names[id] = name
 		return err
-	}, `SELECT session_id,title FROM sessions WHERE title<>'' UNION ALL
-		SELECT session_id,MAX(thread_title) FROM usage_events
-		WHERE session_id NOT IN (SELECT session_id FROM sessions WHERE title<>'') GROUP BY session_id`); err != nil {
+	}
+	if err := sqlitedb.Each(ctx, s.reader(), read, `SELECT session_id,title FROM sessions WHERE title<>''`); err != nil {
 		return nil, err
 	}
-	var items []model.BreakdownItem
+	var unnamed []string
+	for _, session := range sessions {
+		if names[session.Key] == "" {
+			unnamed = append(unnamed, session.Key)
+		}
+	}
+	if len(unnamed) > 0 {
+		ids, err := json.Marshal(unnamed)
+		if err != nil {
+			return nil, err
+		}
+		if err := sqlitedb.Each(ctx, s.reader(), read, `SELECT session_id,MAX(thread_title) FROM usage_events
+			WHERE provenance=? AND session_id IN (SELECT value FROM json_each(?)) GROUP BY session_id`, model.ProvenanceSessionJSONL, string(ids)); err != nil {
+			return nil, err
+		}
+	}
+	items := []model.BreakdownItem{}
 	place := map[string]int{}
 	for _, session := range sessions {
 		name := cmp.Or(names[session.Key], model.Unknown)

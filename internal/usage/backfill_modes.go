@@ -278,7 +278,16 @@ func (b *modeBackfill) tokenCount(info tokenInfo, turn, at string) {
 		}
 		return
 	}
+	turn = state.Accounting.LastTurnID
 	followCount(state, info)
+	if accounting := &state.Accounting; accounting.LastTurnID != turn {
+		// The counter a turn began with shows when its first token count goes
+		// on from it. The state cannot tell where other files left it.
+		base, request := requestOf(total, info.Last.usage())
+		if began := *accounting.Opened; !total.Equal(began) && !(request && base.Equal(began)) {
+			accounting.Opened = nil
+		}
+	}
 	if state.TurnID != "" {
 		b.count(total, info.Last.usage())
 	}
@@ -361,6 +370,9 @@ func (b *modeBackfill) save(ctx context.Context) error {
 	cursor.ServiceTier, cursor.SettingsModel, cursor.ContextTurn = state.ServiceTier, state.SettingsModel, state.ContextTurn
 	cursor.TurnID = firstNonEmpty(state.TurnID, cursor.TurnID)
 	if last := state.Accounting; last.LastTurnID != "" {
+		if last.LastTurnID != cursor.Accounting.LastTurnID || cursor.Accounting.Opened == nil {
+			cursor.Accounting.Opened = last.Opened
+		}
 		cursor.Accounting.LastTurnID, cursor.Accounting.OneRequest = last.LastTurnID, last.OneRequest
 	}
 	cursor.Rewrite.MetaAt, cursor.Rewrite.Flat, cursor.Rewrite.TurnStarts = state.Rewrite.MetaAt, state.Rewrite.Flat, state.Rewrite.TurnStarts

@@ -263,6 +263,33 @@ func TestClaudeIssuesOfAnUnfinishedTranscriptEnd(t *testing.T) {
 	}
 }
 
+// What a transcript held that could be read but not checked ends with it too.
+func TestClaudeIssuesOfAnUncheckedTranscriptEnd(t *testing.T) {
+	defer func() { statTranscript = os.Stat }()
+	statTranscript = func(string) (os.FileInfo, error) { return nil, os.ErrPermission }
+	ctx := context.Background()
+	home := t.TempDir()
+	path := filepath.Join(home, "projects", "demo", "session-a.jsonl")
+	request := func(usage string) string { return claudeUsageLine("a", "2026-10-01T00:00:00Z", usage) }
+	writeLines(t, path, request(`{"input_tokens":100,"output_tokens":10}`), request(`{"input_tokens":50,"output_tokens":90}`))
+	p := openClaudeHome(t, home)
+	for range 2 {
+		scanOK(t, p)
+		if got := p.Problems(ctx); !slices.Equal(got, []string{claudeCopiesConflict}) {
+			t.Fatalf("while it is there: %v", got)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		scanOK(t, p)
+		if got := p.Problems(ctx); len(got) != 0 {
+			t.Errorf("once it is gone: %v", got)
+		}
+	}
+}
+
 // A conversation continued in another transcript repeats the requests before
 // it. They stay the first conversation's however often the other one grows,
 // also when its copy tells more about them.

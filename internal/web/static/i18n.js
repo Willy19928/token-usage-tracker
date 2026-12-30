@@ -1340,6 +1340,8 @@
     [/threads schema 缺少 id\/rollout_path/, "The threads schema is missing id/rollout_path"],
     [/讀取更新檔: /, "Reading the update file: "],
     [/讀取目前的程式: /, "Reading the current program: "],
+    [/複製更新檔: /, "Copying the update file: "],
+    [/保留先前更新的備份: /, "Keeping the backup of an earlier update: "],
     [/複製更新程式: /, "Copying the updater: "],
     [/備份目前的程式: /, "Backing up the current program: "],
     [/備份資料: /, "Backing up the data: "],
@@ -1393,7 +1395,6 @@
     [/；還原執行檔失敗/, "; restoring the executable failed"],
     [/；還原資料失敗/, "; restoring data failed"],
     [/停止服務/, "Stopping the service"],
-    [/啟動服務/, "Starting the service"],
     [/啟動更新程式/, "Starting the updater"],
     [/啟動新版: /, "Starting the new version: "]
   ].map(([pattern, replacement]) => [new RegExp(pattern.source, "g"), replacement]);

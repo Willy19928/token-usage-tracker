@@ -14,7 +14,7 @@
     if (!answers) return t(busy() ? "update.reconnecting" : "update.unavailable");
     if (!status) return "";
     const phase = status.checking ? "checking" : busy() || ["rolled_back", "failed"].includes(status.phase) ? status.phase : status.available ? "available" : status.error ? "checkFailed" : status.phase === "updated" ? "updated" : status.latest_version ? "latestAlready" : "unchecked";
-    return t(`update.${phase}`, { version: status.latest_version }) + (phase === "failed" && status.backup ? ` ${t("update.backup")}` : "");
+    return t(`update.${phase}`, { version: status.latest_version }) + (status.backup ? ` ${t("update.backup")}` : "");
   }
 
   function render() {
@@ -27,10 +27,13 @@
     $("#openUpdateDirectory").disabled = Boolean(pending) || directoryDirty || !status?.can_open_download_dir;
     $("#copyUpdateDirectory").disabled = directoryDirty || !status?.download_dir;
     $("#updateStatus").textContent = statusText();
+    // What was wrong before the service stopped answering says nothing now.
+    $("#updateError").classList.toggle("hidden", !answers || !status?.error);
+    // A change of it that was not saved is taken back.
+    $("#autoCheckUpdates").checked = Boolean(status?.auto_check);
     if (!status) return;
     $("#updateCurrent").textContent = `v${status.current_version}`;
     $("#updateLatest").textContent = status.latest_version ? `v${status.latest_version}` : "—";
-    $("#autoCheckUpdates").checked = status.auto_check;
     if (!directoryDirty) $("#updateDownloadDir").value = status.download_dir || "";
     $("#updateLastDownload").classList.toggle("hidden", !status.last_download);
     $("#updateLastDownload").textContent = status.last_download ? t("update.lastDownload", {path: status.last_download}) : "";
@@ -39,7 +42,6 @@
     // "latest already" it would contradict the status line.
     $("#updatePortable").classList.toggle("hidden", status.can_install || !status.available);
     $("#updateError").textContent = serverText(status.error) || "";
-    $("#updateError").classList.toggle("hidden", !status.error);
     if (/^https:\/\/github\.com\/Willy19928\/token-usage-tracker\/releases(?:\/tag\/v\d+\.\d+\.\d+)?$/.test(status.release_url)) $("#updateReleaseLink").href = status.release_url;
     const dismissed = readStorage("token-usage-update-dismissed") === status.latest_version;
     $("#updateBanner").classList.toggle("hidden", !status.available || dismissed || busy());

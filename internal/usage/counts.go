@@ -22,12 +22,13 @@ type tokenSnapshot struct {
 	last, base model.TokenUsage
 	request    bool
 	previous   model.TokenUsage // the file's counter before
+	enters     bool             // whether it is the first one of its turn
 	at         string           // when the record was written
 	offset     int64            // where it is in the file
 }
 
-func (f *fileScan) snapshot(info tokenInfo, at string, offset int64) tokenSnapshot {
-	snap := tokenSnapshot{total: info.Total.usage(), last: info.Last.usage(), previous: f.cursor.Cumulative, at: at, offset: offset}
+func (f *fileScan) snapshot(info tokenInfo, enters bool, at string, offset int64) tokenSnapshot {
+	snap := tokenSnapshot{total: info.Total.usage(), last: info.Last.usage(), previous: f.cursor.Cumulative, enters: enters, at: at, offset: offset}
 	snap.state = info.Total.withMissingSubsets(snap.previous)
 	snap.base, snap.request = requestOf(snap.total, snap.last)
 	return snap
@@ -78,31 +79,21 @@ func (f *fileScan) tokenCount(ctx context.Context, payload eventPayload, at stri
 			return err
 		}
 	}
-	if err := f.followSession(ctx, info); err != nil {
+	if err := f.openCounter(ctx, info); err != nil {
 		return err
 	}
 	cursor.Accounting.OneRequest = info.oneRequest()
-	opens := cursor.Cumulative.IsZero()
+	enters := cursor.TurnID != cursor.Accounting.LastTurnID
 	unverified := selectCounterScope(cursor, info)
 	if detailed, err := f.store.ResponseTurn(ctx, cursor.SessionID, cursor.TurnID); err != nil {
 		return err
 	} else if detailed {
-		return f.countedByRequests(ctx, f.snapshot(info, at, offset))
-	}
-	if opens {
-		if err := f.resumeRestartedCounter(ctx, info); err != nil {
-			return err
-		}
-	}
-	if opens && cursor.Cumulative.IsZero() {
-		if err := f.openOnHistory(ctx, info); err != nil {
-			return err
-		}
+		return f.countedByRequests(ctx, f.snapshot(info, enters, at, offset))
 	}
 	if err := f.inheritTurnProgress(ctx); err != nil {
 		return err
 	}
-	snap := f.snapshot(info, at, offset)
+	snap := f.snapshot(info, enters, at, offset)
 	switch {
 	case snap.state.Equal(snap.previous):
 		return f.repeated(ctx, snap)
@@ -115,9 +106,45 @@ func (f *fileScan) tokenCount(ctx context.Context, payload eventPayload, at stri
 	return f.count(ctx, snap, unverified, trimmed, trimmedID)
 }
 
+// openCounter starts the counter of a file at its first token count from where
+// the one it goes on with was: another session's, for a fork that names its
+// history, or else that of the session's files before it.
+func (f *fileScan) openCounter(ctx context.Context, info tokenInfo) error {
+	cursor := &f.cursor
+	opens := cursor.Cumulative.IsZero()
+	if opens {
+		if another, err := f.opensOnAnother(ctx); err != nil {
+			return err
+		} else if another {
+			return f.openOnHistory(ctx, info)
+		}
+	}
+	if err := f.followSession(ctx, info); err != nil || !opens {
+		return err
+	}
+	if last := cursor.Accounting.LastTurnID; last != "" && last != cursor.TurnID {
+		return nil // The counter restarted.
+	}
+	if err := f.resumeRestartedCounter(ctx, info); err != nil || !cursor.Cumulative.IsZero() {
+		return err
+	}
+	return f.openOnHistory(ctx, info)
+}
+
+// opensOnAnother reports whether the file goes on from another session's,
+// whatever the session's own files before it counted.
+func (f *fileScan) opensOnAnother(ctx context.Context) (bool, error) {
+	if f.cursor.ForkedFromID == "" {
+		return false, nil
+	}
+	in, err := f.inspect(ctx)
+	return err == nil && in.Owner.historyOfAnother(), err
+}
+
 // followSession gives a file's first token count what the session's files before
 // it told of its turn: when that began, or that it is a new one, whose counter
-// can have restarted. It has not when they counted the same request.
+// can have restarted. It has not when they, or those of a session it was forked
+// from, counted the same request.
 func (f *fileScan) followSession(ctx context.Context, info tokenInfo) error {
 	cursor := &f.cursor
 	if cursor.TurnID == "" || cursor.Accounting.LastTurnID != "" {
@@ -131,16 +158,21 @@ func (f *fileScan) followSession(ctx context.Context, info tokenInfo) error {
 		cursor.Accounting.LastTurnID, cursor.Accounting.Opened = session.LastTurnID, session.Opened
 		return nil
 	}
-	if !cursor.InheritedBaseline || !info.oneRequest() {
+	if !cursor.InheritedBaseline && cursor.Accounting.Scope != "turn" || !info.oneRequest() {
 		return nil
 	}
-	if err := f.ensureSessionPoints(ctx, cursor.SessionID); err != nil {
+	known, _, err := f.requestCounted(ctx, cursor.SessionID, info.Total.usage(), info.Last.usage())
+	if err != nil || known {
 		return err
 	}
-	known, err := f.store.SessionSnapshotKnown(ctx, cursor.SessionID, info.Total.usage(), info.Last.usage())
-	if err == nil && !known {
-		cursor.Accounting.LastTurnID = session.LastTurnID
-	}
+	cursor.Accounting.LastTurnID = session.LastTurnID
+	return f.inheritSegment(ctx)
+}
+
+// inheritSegment moves the file on to the segment the session is in.
+func (f *fileScan) inheritSegment(ctx context.Context) error {
+	_, segment, _, err := f.store.GetSessionProgress(ctx, f.cursor.SessionID)
+	f.cursor.Segment = max(f.cursor.Segment, segment)
 	return err
 }
 
@@ -221,9 +253,16 @@ func (f *fileScan) openOnHistory(ctx context.Context, info tokenInfo) error {
 	if err != nil || !in.Owner.historyElsewhere() {
 		return err
 	}
-	base, err := f.historyBefore(ctx, firstNonEmpty(in.ForkedFromID, f.cursor.SessionID), info.Total.usage(), info.Last.usage())
+	session := f.cursor.SessionID
+	if in.Owner.historyOfAnother() {
+		session = in.ForkedFromID
+	}
+	base, err := f.historyBefore(ctx, session, info.Total.usage(), info.Last.usage())
+	if err != nil {
+		return err
+	}
 	f.cursor.Cumulative, f.cursor.InheritedBaseline = base, !base.IsZero()
-	return err
+	return f.inheritSegment(ctx)
 }
 
 // historyBefore is the state of the counter that the first token count of a
@@ -238,14 +277,7 @@ func (f *fileScan) historyBefore(ctx context.Context, session string, total, las
 	if f.putsOff {
 		return base, &putOffError{f.cursor.SessionID, session}
 	}
-	known := false
-	err := eachOrigin(ctx, f.store, session, func(origin string) (more bool, err error) {
-		if err := f.ensureSessionPoints(ctx, origin); err != nil {
-			return false, err
-		}
-		known, err = f.store.SessionSnapshotKnown(ctx, origin, total, last)
-		return !known, err
-	})
+	known, _, err := f.requestCounted(ctx, session, total, last)
 	if known {
 		base = total
 	}
@@ -302,6 +334,12 @@ func (f *fileScan) inheritSessionProgress(ctx context.Context) error {
 	if cursor.SessionID == "" {
 		return nil
 	}
+	if cursor.Cumulative.IsZero() {
+		// Its first token count tells where another session's counter was.
+		if another, err := f.opensOnAnother(ctx); err != nil || another {
+			return err
+		}
+	}
 	accounting, err := f.store.SessionAccounting(ctx, cursor.SessionID)
 	if err != nil {
 		return err
@@ -348,30 +386,26 @@ func (f *fileScan) saveProgress(ctx context.Context) error {
 // them may resume the same session-wide cumulative counter.
 func (f *fileScan) countedByRequests(ctx context.Context, snap tokenSnapshot) error {
 	cursor, inserted := &f.cursor, f.result.EventsInserted
-	known, err := f.requestKnown(ctx, snap)
-	if err != nil {
-		return err
-	}
 	cursor.LastEventID = ""
-	if !known {
+	if !snap.state.Equal(snap.previous) {
+		known := false
+		if snap.namesRequest() {
+			var err error
+			if known, err = f.requestKnown(ctx, snap); err != nil {
+				return err
+			}
+		}
 		turn, err := f.store.TurnUsage(ctx, cursor.SessionID, cursor.TurnID)
 		if err != nil {
 			return err
 		}
-		opened, left := cursor.Accounting.Opened, snap.state.Sub(turn)
-		if opened != nil {
-			// What the turn used beyond what was counted of it.
-			left = left.Sub(*opened)
-		}
-		switch {
-		case opened != nil && left.Input == 0 && left.Output == 0: // It is several requests.
-		case opened != nil && left.Input == snap.last.Input && left.Output == snap.last.Output:
-			if _, err := f.insertCount(ctx, snap, scopedEventID(f.sessionID(), cursor, snap.state), snap.last, model.ConfidenceExact); err != nil {
+		if snap.enters {
+			if err := f.settleOpening(ctx, snap, turn, known); err != nil {
 				return err
 			}
-		default:
-			if err := f.warn(ctx, "response_usage_unmatched",
-				"turn=%s：舊通知含未比對的請求用量；保留獨立請求累計，可能缺少尾部明細", cursor.TurnID); err != nil {
+		}
+		if !known {
+			if err := f.matchRequests(ctx, snap, turn); err != nil {
 				return err
 			}
 		}
@@ -386,19 +420,108 @@ func (f *fileScan) countedByRequests(ctx context.Context, snap tokenSnapshot) er
 			return err
 		}
 	}
-	cursor.Cumulative = snap.state
+	cursor.Cumulative, cursor.InheritedBaseline = snap.state, false
 	if f.result.EventsInserted == inserted {
 		f.result.Duplicates++
 	}
 	return f.saveProgress(ctx)
 }
 
-// requestKnown reports whether a request a token count ends with was counted
+// matchRequests compares a token count whose last request has no record with
+// what was counted of the turn: it counts the one request missing there, and
+// notes any other usage.
+func (f *fileScan) matchRequests(ctx context.Context, snap tokenSnapshot, turn model.TokenUsage) error {
+	cursor := &f.cursor
+	opened, left := cursor.Accounting.Opened, snap.state.Sub(turn)
+	if opened != nil {
+		left = left.Sub(*opened)
+	}
+	switch {
+	case opened != nil && sameTokens(left, model.TokenUsage{}):
+		return nil // It is several requests.
+	case !snap.namesRequest() && (opened == nil || left.Total <= 0):
+		return nil // It tells of none.
+	case opened != nil && snap.namesRequest() && sameTokens(left, snap.last):
+		_, err := f.insertCount(ctx, snap, scopedEventID(f.sessionID(), cursor, snap.state), snap.last, model.ConfidenceExact)
+		return err
+	}
+	return f.warn(ctx, unmatchedUsage,
+		"turn=%s：舊通知含未比對的請求用量；保留獨立請求累計，可能缺少尾部明細", cursor.TurnID)
+}
+
+// unmatchedUsage warns of usage that matches no request record.
+const unmatchedUsage = "response_usage_unmatched"
+
+// settleOpening corrects the counter that a turn began with, once its first
+// token count comes after request records of it: that one tells only of the last
+// request. turn is what was counted of the turn, the last request with it when
+// that is known. The counter began at a state known otherwise, so none is made
+// up when requests are missing.
+func (f *fileScan) settleOpening(ctx context.Context, snap tokenSnapshot, turn model.TokenUsage, known bool) error {
+	cursor := &f.cursor
+	before := snap.state.Sub(turn)
+	possible := []model.TokenUsage{before}
+	if snap.request && !known {
+		possible = append(possible, before.Sub(snap.last))
+	}
+	for _, opened := range possible {
+		if sameTokens(opened, *cursor.Accounting.Opened) {
+			return nil
+		}
+		if sameTokens(opened, model.TokenUsage{}) {
+			// The counter restarted with the turn.
+			cursor.Accounting.Scope, cursor.Accounting.Opened = "turn", &model.TokenUsage{}
+			cursor.Segment++
+			return nil
+		}
+		if counted, _, err := f.stateCounted(ctx, opened); err != nil {
+			return err
+		} else if counted {
+			cursor.Accounting.Opened = &opened
+			return nil
+		}
+	}
+	if !snap.request || !known || !before.Consistent() {
+		return nil
+	}
+	// Nothing is known of what came before when the files that tell are gone.
+	_, points, err := f.stateCounted(ctx, before)
+	if err == nil && !points {
+		cursor.Accounting.Opened = &before
+	}
+	return err
+}
+
+// stateCounted reports whether the session, or one it was forked from, counted
+// its usage up to state, and whether any state is known of them.
+func (f *fileScan) stateCounted(ctx context.Context, state model.TokenUsage) (counted, any bool, err error) {
+	err = eachOrigin(ctx, f.store, f.cursor.SessionID, func(origin string) (more bool, err error) {
+		if err := f.ensureSessionPoints(ctx, origin); err != nil {
+			return false, err
+		}
+		if counted, err = f.store.SessionStateKnown(ctx, origin, state); err != nil || counted {
+			any = any || counted
+			return false, err
+		}
+		has, err := f.store.HasSessionPoints(ctx, origin)
+		any = any || has
+		return err == nil, err
+	})
+	return counted, any, err
+}
+
+// sameTokens compares usage without the parts of its categories, which a token
+// count can leave out.
+func sameTokens(a, b model.TokenUsage) bool {
+	return a.Input == b.Input && a.Output == b.Output && a.Total == b.Total
+}
+
+// namesRequest reports whether a token count tells the usage of a last request.
+func (s tokenSnapshot) namesRequest() bool { return !s.last.IsZero() && s.last.Consistent() }
+
+// requestKnown reports whether the request a token count ends with was counted
 // already, by its own record or by a token count.
 func (f *fileScan) requestKnown(ctx context.Context, snap tokenSnapshot) (bool, error) {
-	if snap.last.IsZero() || !snap.last.Consistent() {
-		return true, nil // It tells of none.
-	}
 	known, err := f.store.ResponseUsageKnown(ctx, f.cursor.SessionID, f.cursor.TurnID, snap.last)
 	if err != nil || known || !snap.request {
 		return known, err
@@ -482,6 +605,7 @@ func (f *fileScan) count(ctx context.Context, snap tokenSnapshot, unverified boo
 		if snap.total.Equal(snap.last) {
 			state = snap.total
 		}
+		f.beganAt(snap, state.Sub(delta))
 	}
 	event, err := f.insertCount(ctx, snap, scopedEventID(f.sessionID(), cursor, state), delta, confidence)
 	if err != nil {
@@ -504,6 +628,14 @@ func (f *fileScan) count(ctx context.Context, snap tokenSnapshot, unverified boo
 		}
 	}
 	return f.saveProgress(ctx)
+}
+
+// beganAt keeps the state that a turn's counter began at, once its first token
+// count shows that it did not go on from the file's.
+func (f *fileScan) beganAt(snap tokenSnapshot, state model.TokenUsage) {
+	if snap.enters {
+		f.cursor.Accounting.Opened = &state
+	}
 }
 
 // restarted moves the cursor to the segment of a snapshot below the file's

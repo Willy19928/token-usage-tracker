@@ -226,23 +226,34 @@ func TestPagePricingCards(t *testing.T) {
 	`)
 }
 
-// A model without a price is saved as such only when the user chose so.
+// A model without a price is saved as such only when the user asked for it, by
+// adding it, not by looking at the other ways to price it.
 func TestPageSavesTheUnpricedModelsChosen(t *testing.T) {
 	runPage(t, pageSource(t, "modelKey", "autoTargetOf", "appendOverrideCard", "collectPricingOverrides", "CODEX_RATES")+`
 	const node = () => ({ nodes: {}, on: {}, children: [], dataset: {}, value: "", classList: { toggle() {} },
-		addEventListener(type, handler) { this.on[type] = handler; }, appendChild(child) { this.children.push(child); } });
-	const page = node(), document = { createElement: node };
+		addEventListener(type, handler) { this.on[type] = handler; }, appendChild(child) { this.children.push(child); }, focus() { focused.push(this); } });
+	const page = node(), document = { createElement: node }, focused = [], said = [], toast = (text) => said.push(text);
 	const $ = (id, root = page) => id === ".empty-state" ? null : root.nodes[id] ||= node(), $$ = (_, list) => list.children;
 	const t = (key) => key, escapeHTML = String, fullToken = String, renderAutoMap = () => {}, state = { pricing: {} };
-	appendOverrideCard("seen", undefined, 5);
-	appendOverrideCard("relay/Added", { unpriced: true });
-	appendOverrideCard("had", { unpriced: true }, 5);
-	appendOverrideCard("changed", undefined, 5);
-	appendOverrideCard("codex-auto-review", { unpriced: true });
-	const mode = $("[data-rate-mode]", $("#pricingOverrideList").children[3]);
-	for (const card of $("#pricingOverrideList").children) $("[data-rate-mode]", card).value = "unpriced";
-	mode.on.change();
-	check("saved", collectPricingOverrides(), { "relay/added": { unpriced: true }, had: { unpriced: true }, changed: { unpriced: true } });
+	const cards = $("#pricingOverrideList").children, mode = (i) => $("[data-rate-mode]", cards[i]);
+	const choose = (i, value) => { mode(i).value = value; mode(i).on.change(); };
+	const add = (...card) => { appendOverrideCard(...card); mode(cards.length - 1).value = "unpriced"; };
+	add("seen", undefined, 5);
+	add("relay/Added", { unpriced: true });
+	add("had", { unpriced: true }, 5);
+	add("looked", undefined, 5);
+	add("codex-auto-review", { unpriced: true });
+	choose(3, "alias");
+	appendOverrideCard("looked", { unpriced: true }); // as adding it does
+	choose(3, "unpriced");
+	const saved = { "relay/added": { unpriced: true }, had: { unpriced: true } };
+	check("saved", [collectPricingOverrides(), said.splice(0), focused.splice(0).length], [saved, ["pricing.duplicate"], 1]);
+	appendOverrideCard("Seen", { unpriced: true });
+	check("added", [collectPricingOverrides(), said.length, focused.pop() === mode(0), cards.length], [{ seen: { unpriced: true }, ...saved }, 0, true, 5]);
+	choose(0, "custom");
+	choose(0, "unpriced");
+	appendOverrideCard("seen", { unpriced: true });
+	check("added twice", [collectPricingOverrides(), said], [{ seen: { unpriced: true }, ...saved }, ["pricing.duplicate"]]);
 	`)
 }
 
@@ -417,6 +428,7 @@ func TestPageTranslatesServerMessages(t *testing.T) {
 	const { translateServer } = globalThis.TokenUsageI18n;
 	check("a rate", translateServer('模型 "m" 的 cached input 單價: 必須是非負十進位字串'), 'cached input rate for model "m": must be a non-negative decimal string');
 	check("a range", translateServer("until: 結束時間必須晚於開始時間"), "until: End time must be after start time");
+	check("a step of an update", translateServer("保留先前更新的備份: 複製更新檔: x"), "Keeping the backup of an earlier update: Copying the update file: x");
 	check("too many places", translateServer("m 的單價必須是 0 到 1,000,000 之間、最多四位小數的數字"), "Rates for m must be numbers from 0 to 1,000,000 with at most four decimal places");
 	check("a time", translateServer('since: 計量時區 Europe/Berlin 中不存在該時間 "2026-03-29T02:30"'), 'since: Time "2026-03-29T02:30" does not exist in accounting timezone Europe/Berlin');
 	`)
@@ -429,7 +441,7 @@ func TestPageUpdateCheckThatFailed(t *testing.T) {
 		t.Fatal(err)
 	}
 	runPage(t, `
-	const nodes = {}, $ = (id) => nodes[id] ||= { on: {}, addEventListener(type, handler) { this.on[type] = handler; }, classList: { toggle() {} } };
+	const nodes = {}, $ = (id) => nodes[id] ||= { on: {}, addEventListener(type, handler) { this.on[type] = handler; }, classList: { toggle(name, on) { nodes[id][name] = on; } } };
 	const document = { hidden: true, addEventListener() {} }, handlers = {}, window = { addEventListener: (type, handler) => { handlers[type] = handler; } };
 	const t = (key) => key, toast = t, openDialog = t, serverText = t, readStorage = () => "", writeStorage = t;
 	let answer = { current_version: "1.0.0", latest_version: "1.0.0" };
@@ -443,11 +455,18 @@ func TestPageUpdateCheckThatFailed(t *testing.T) {
 		check("failed the first time", await says({ error: "offline" }), "update.checkFailed");
 		check("failed after an update", await says({ phase: "updated", error: "offline" }), "update.checkFailed");
 		check("known to be there", await says({ latest_version: "2.0.0", available: true, error: "offline" }), "update.available");
+		check("what was wrong", [$("#updateError").textContent, $("#updateError").hidden], ["offline", false]);
+		for (const phase of ["failed", "rolled_back"]) {
+			check("with a backup", await says({ phase, backup: true }), "update." + phase + " update.backup");
+			check("without one", await says({ phase }), "update." + phase);
+		}
+		check("a new version with a backup", await says({ phase: "idle", latest_version: "2.0.0", available: true, backup: true, error: "offline" }), "update.available update.backup");
 		answer = null; // The service stopped.
 		$("#updateButton").on.click();
 		await new Promise((done) => wait(done, 5));
 		handlers["token-usage-locale-change"]();
 		check("in another language", nodes["#updateStatus"].textContent, "update.unavailable");
+		check("once it stopped", $("#updateError").hidden, true);
 	}, 5);
 	`)
 }
@@ -536,9 +555,12 @@ func TestPageUpdatesBeforeTheFirstAnswer(t *testing.T) {
 		$("#autoCheckUpdates").on.change({ target: { checked: true } });
 		const locked = () => ["autoCheckUpdates", "checkUpdates", "updateDownloadDir", "saveUpdateDirectory", "resetUpdateDirectory", "openUpdateDirectory"].map((id) => $("#" + id).disabled);
 		check("while asked", locked(), Array(6).fill(true));
+		check("not changed yet", $("#autoCheckUpdates").checked, false);
+		$("#autoCheckUpdates").checked = true; // as the click left it
 		$("#checkUpdates").on.click();
 		await new Promise((done) => wait(done, 5));
 		check("one at a time", [posted.length, locked()], [1, [false, false, false, true, false, true]]);
+		check("not saved", $("#autoCheckUpdates").checked, false);
 		$("#updateDownloadDir").on.input();
 		check("a folder typed in", $("#saveUpdateDirectory").disabled, false);
 		for (const id of ["checkUpdates", "saveUpdateDirectory", "resetUpdateDirectory", "openUpdateDirectory", "copyUpdateDirectory", "dismissUpdate", "installUpdate"]) {

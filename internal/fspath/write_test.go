@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"tokenusage/internal/fspath/heldtest"
 )
 
 func onlyFile(t *testing.T, path, want string) {
@@ -144,5 +146,79 @@ func TestHeldFilesAreWaitedFor(t *testing.T) {
 	heldWait = time.Minute
 	if _, err := OpenHeld(filepath.Join(t.TempDir(), "missing")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing file: %v", err)
+	}
+}
+
+// A copy is written once, however long the source, what is there or the new
+// file is held, and leaves nothing beside it.
+func TestCopyWaitsForHeldFilesAndIsWrittenOnce(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("only Windows refuses a file in use")
+	}
+	previous := heldWait
+	defer func() { heldWait = previous }()
+	heldWait = 50 * time.Millisecond
+	const scan = 10 // as long as the usual wait, times
+	for _, c := range []struct {
+		label  string
+		wait   time.Duration
+		copied bool
+	}{
+		{"long enough", time.Minute, true},
+		{"too short", heldWait, false},
+	} {
+		t.Run(c.label, func(t *testing.T) {
+			source, path := filepath.Join(t.TempDir(), "source"), filepath.Join(t.TempDir(), "program")
+			if err := os.WriteFile(source, []byte("new"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if c.copied {
+				release := heldtest.Hold(t, source)
+				time.AfterFunc(scan*heldWait, release)
+			}
+			// Another program looks through every new file.
+			stop, looked := make(chan bool), make(chan int)
+			go func() {
+				seen := map[string]bool{}
+				for {
+					select {
+					case <-stop:
+						looked <- len(seen)
+						return
+					default:
+					}
+					temps, _ := filepath.Glob(filepath.Join(filepath.Dir(path), ".token-usage-*"))
+					for _, temp := range temps {
+						if seen[temp] {
+							continue
+						}
+						if file, err := os.Open(temp); err == nil {
+							seen[temp] = true
+							hold := scan * heldWait
+							if !c.copied {
+								hold = heldWait * 3 / 2 // past the wait, but not much
+							}
+							time.AfterFunc(hold, func() { file.Close() })
+						}
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}()
+			err := CopyFile(source, path, 0o700, c.wait)
+			close(stop)
+			if n := <-looked; n != 1 {
+				t.Errorf("%d new files were written", n)
+			}
+			if c.copied {
+				if err != nil {
+					t.Fatal(err)
+				}
+				onlyFile(t, path, "new")
+				return
+			}
+			if entries, _ := os.ReadDir(filepath.Dir(path)); err == nil || len(entries) != 0 {
+				t.Errorf("%v, left %v", err, entries)
+			}
+		})
 	}
 }

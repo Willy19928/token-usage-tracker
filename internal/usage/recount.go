@@ -1,7 +1,6 @@
 package usage
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,15 +25,19 @@ import (
 // file of the conversation is missing for now.
 
 // backfillHistory asks for the conversation of a file that an earlier version
-// read to be counted again, when it is in several files or this one goes on from
-// another one.
+// read to be counted again, when it is in several files, this one goes on from
+// another one, or some of its usage matched no request record.
 func (f *fileScan) backfillHistory(ctx context.Context) (done bool, err error) {
 	files, err := f.store.SessionFileCursors(ctx, f.cursor.SessionID)
 	if err != nil {
 		return false, err
 	}
 	if len(files) < 2 {
-		if meta, found, err := f.ownSessionMeta(ctx); err != nil || !found || !meta.historyElsewhere() {
+		unmatched, err := f.store.Warned(ctx, unmatchedUsage, f.path)
+		if err != nil {
+			return false, err
+		}
+		if meta, found, err := f.ownSessionMeta(ctx); err != nil || !found || !unmatched && !meta.historyElsewhere() {
 			return found, err
 		}
 	}
@@ -202,14 +205,6 @@ func namedTime(path string) time.Time {
 // each after those it was forked from, and then its forks when they have what
 // it was found to have only now.
 func (p *scanPass) recountAll(ctx context.Context) error {
-	for session, grown := range p.grown {
-		if !grown {
-			continue
-		}
-		if err := p.askForks(ctx, session, map[string]bool{}); err != nil {
-			return err
-		}
-	}
 	counted := map[string]bool{}
 	for {
 		var waiting []string
@@ -237,78 +232,153 @@ func (p *scanPass) recountAll(ctx context.Context) error {
 			}
 		}
 		counted[next] = true
-		if done, err := p.recount(ctx, next); err != nil {
+		if err := p.recount(ctx, next); err != nil {
 			return err
-		} else if done {
-			if err := p.askForks(ctx, next, map[string]bool{}); err != nil {
-				return err
-			}
 		}
+	}
+}
+
+func (p *scanPass) askedFor(sessions []string) {
+	for _, session := range sessions {
+		p.recounts[session] = true
 	}
 }
 
 // askForks asks for the forks of a session to be counted again, and theirs,
 // that counted as their own what it or one it was forked from has as well: it
-// was read after them, or had not got that far.
-func (p *scanPass) askForks(ctx context.Context, session string, seen map[string]bool) error {
+// was read after them, or had not got that far. It is asked in the transaction
+// that adds to the session, and the forks' files lose their marks in it, so
+// that a scan cut short or a fork that has to wait forgets nothing.
+func (f *fileScan) askForks(ctx context.Context, session string, seen map[string]bool) error {
 	seen[session] = true
-	forks, err := p.Store.Forks(ctx, session)
+	forks, err := f.store.Forks(ctx, session)
 	if err != nil {
 		return err
 	}
 	for _, fork := range forks {
-		if seen[fork] || p.recounts[fork] {
-			continue // It asks its own once it was counted.
+		if seen[fork] {
+			continue
 		}
-		if repeats, err := p.repeatsOrigin(ctx, session, fork); err != nil {
+		files, err := f.store.SessionFileCursors(ctx, fork)
+		if err != nil {
+			return err
+		}
+		if repeats, err := f.repeatsOrigin(ctx, session, fork, files); err != nil {
 			return err
 		} else if repeats {
-			p.recounts[fork] = true
-		} else if err := p.askForks(ctx, fork, seen); err != nil {
+			f.forks = append(f.forks, fork)
+			for _, file := range files {
+				if err := f.store.UnmarkBackfilled(ctx, file.Path, store.BackfillHistories); err != nil {
+					return err
+				}
+			}
+		}
+		// Its own can repeat the session's whether it did or not.
+		if err := f.askForks(ctx, fork, seen); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// repeatsOrigin reports whether a fork of session counted a first request that
-// is one of session's, or of one that was forked from.
-func (p *scanPass) repeatsOrigin(ctx context.Context, session, fork string) (bool, error) {
-	files, err := p.Store.SessionFileCursors(ctx, fork)
+// repeatsOrigin reports whether a fork of session, in files, counted a first
+// request that is one of session's, or of one that was forked from. So it does
+// while that cannot be told, as a file is missing.
+func (f *fileScan) repeatsOrigin(ctx context.Context, session, fork string, files []store.SessionFileCursor) (repeats bool, err error) {
+	segment, err := f.store.LastSegment(ctx, fork)
 	if err != nil {
 		return false, err
 	}
+	unsure := false
 	for _, file := range files {
-		if _, found := p.found[fspath.Key(file.Path)]; !found {
-			continue
-		}
-		event, total, last, err := firstOwnRequest(ctx, file.Path, fork)
-		if errors.Is(err, fs.ErrNotExist) || err == nil && event == "" {
-			continue
+		first, err := firstOwnRequest(ctx, file.Path, fork, segment)
+		if ctx.Err() != nil {
+			return false, ctx.Err()
 		}
 		if err != nil {
-			return false, ctx.Err() // Reading the file on tells what is wrong.
+			unsure = true
+			continue
 		}
-		if counted, err := p.Store.EventExists(ctx, event); err != nil || !counted {
-			return false, err
+		own := false
+		for _, id := range first.events {
+			if own, err = f.store.EventExists(ctx, id); err != nil {
+				return false, err
+			} else if own {
+				break
+			}
 		}
-		repeats := false
-		err = eachOrigin(ctx, p.Store, session, func(origin string) (more bool, err error) {
-			repeats, err = p.Store.SessionSnapshotKnown(ctx, origin, total, last)
-			return !repeats, err
-		})
-		return repeats, err
+		if !own {
+			continue
+		}
+		known, whole, err := f.requestCounted(ctx, session, first.total, first.last)
+		if err != nil || known {
+			return known, err
+		}
+		unsure = unsure || !whole
 	}
-	return false, nil
+	return unsure, nil
 }
 
-// firstOwnRequest reads the first request of a fork whose file goes on from another
-// session's, and the event it is counted as when it is the fork's own. event is
-// "" for any other file, and while there is no such request.
-func firstOwnRequest(ctx context.Context, path, fork string) (event string, total, last model.TokenUsage, err error) {
+// requestCounted reports whether a session, or one it was forked from, counted
+// the request last that ended at total. whole is unset when files of them that
+// could tell are missing.
+func (f *fileScan) requestCounted(ctx context.Context, session string, total, last model.TokenUsage) (known, whole bool, err error) {
+	whole = true
+	err = eachOrigin(ctx, f.store, session, func(origin string) (more bool, err error) {
+		if err := f.ensureSessionPoints(ctx, origin); err != nil {
+			return false, err
+		}
+		whole = whole && len(f.pointsUnreadable[origin]) == 0
+		known, err = f.store.SessionSnapshotKnown(ctx, origin, total, last)
+		return !known, err
+	})
+	return known, whole, err
+}
+
+// toldRequest is what a token count of a file tells: the state it ends at, its
+// last request, and the events that a version can have counted it as.
+type toldRequest struct {
+	total, last model.TokenUsage
+	events      []string
+}
+
+// tell reads the token count that state was just moved to. turns are those
+// that a version can have counted it in, and segment the last one of thread.
+func tell(env envelope, state *store.FileCursor, thread string, turns []string, segment int64) (told toldRequest) {
+	var count eventPayload
+	var info tokenInfo
+	if json.Unmarshal(env.Payload, &count) != nil || json.Unmarshal(count.Info, &info) != nil {
+		return told
+	}
+	told.total, told.last = info.Total.usage(), info.Last.usage()
+	states := []model.TokenUsage{told.total, state.Cumulative}
+	named := []string{stableJSONLEventID(thread+"\x00branch", 0, told.total)}
+	if base, request := requestOf(told.total, told.last); request {
+		// It can leave out categories that the request it follows had.
+		states = append(states, info.Total.withMissingSubsets(base))
+		named = append(named, stableJSONLEventID(thread+"\x00gap", 0, base))
+	}
+	for i, usage := range states {
+		if slices.Contains(states[:i], usage) {
+			continue
+		}
+		for _, turn := range turns {
+			told.events = append(told.events, scopedEventID(thread, &store.FileCursor{TurnID: turn}, usage))
+		}
+		for at := (store.FileCursor{}); at.Segment <= segment; at.Segment++ {
+			told.events = append(told.events, scopedEventID(thread, &at, usage))
+		}
+	}
+	told.events = append(told.events, named...)
+	return told
+}
+
+// firstOwnRequest reads the first request of a fork's file that goes on from
+// another one, of its parent or its own. There is none in any other file.
+func firstOwnRequest(ctx context.Context, path, fork string, segment int64) (first toldRequest, err error) {
 	records, err := OpenRecords(ctx, path, 0, -1)
 	if err != nil {
-		return "", total, last, err
+		return first, err
 	}
 	defer records.Close()
 	var state store.FileCursor
@@ -319,43 +389,44 @@ func firstOwnRequest(ctx context.Context, path, fork string) (event string, tota
 		}
 		if !opened {
 			var meta sessionMetaPayload
-			if env.Type != "session_meta" || json.Unmarshal(env.Payload, &meta) != nil || !meta.historyElsewhere() || meta.ForkedFromID == "" {
-				return "", total, last, nil
+			if env.Type != "session_meta" || json.Unmarshal(env.Payload, &meta) != nil || !meta.historyElsewhere() {
+				return first, nil
 			}
 			opened = true
 			continue
 		}
-		if !follow(&state, env, fork) {
-			continue
+		if follow(&state, env, fork) {
+			first = tell(env, &state, fork, turnsNamed(state.TurnID), segment)
+			if _, request := requestOf(first.total, first.last); !request {
+				first.events = nil
+			}
+			return first, nil
 		}
-		var count eventPayload
-		var info tokenInfo
-		if err := json.Unmarshal(env.Payload, &count); err != nil {
-			return "", total, last, err
-		}
-		if err := json.Unmarshal(count.Info, &info); err != nil {
-			return "", total, last, err
-		}
-		total, last = info.Total.usage(), info.Last.usage()
-		if base, request := requestOf(total, last); request {
-			event = scopedEventID(fork, &state, info.Total.withMissingSubsets(base))
-		}
-		return event, total, last, nil
 	}
-	return "", total, last, records.Err
+	return first, records.Err
+}
+
+// turnsNamed leaves out the turns that are not told.
+func turnsNamed(turns ...string) (named []string) {
+	for _, turn := range turns {
+		if turn != "" && !slices.Contains(named, turn) {
+			named = append(named, turn)
+		}
+	}
+	return named
 }
 
 // errUsageGone says that the files of a conversation no longer hold all that
 // was counted of it.
 var errUsageGone = errors.New("the conversation's files no longer hold what was counted")
 
-// recount counts a conversation again from its files and reports whether it did.
-// It waits while one of them, or of those it was forked from, is missing or
-// refused, and leaves a conversation as it is that its files no longer tell
-// whole. Only an end of ctx is an error.
-func (p *scanPass) recount(ctx context.Context, session string) (done bool, err error) {
+// recount counts a conversation again from its files. It waits while one of
+// them, or of those it was forked from, is missing or refused, and leaves a
+// conversation as it is that its files no longer tell whole. Only an end of ctx
+// is an error.
+func (p *scanPass) recount(ctx context.Context, session string) error {
 	path := session
-	err = func() error {
+	err := func() error {
 		files, err := p.Store.SessionFileCursors(ctx, session)
 		if err != nil || !p.readable(files) {
 			return err
@@ -374,23 +445,24 @@ func (p *scanPass) recount(ctx context.Context, session string) (done bool, err 
 		if told, err := p.originsTold(ctx, session); err != nil || !told {
 			return err
 		}
-		results := map[string]fileScanResult{}
-		err = p.Store.Ingest(ctx, func(tx *store.Store) error { return p.readAgain(ctx, tx, session, files, results, &path) })
+		again := recounting{scanPass: p, session: session, files: files, results: map[string]fileScanResult{}, reading: &path}
+		err = p.Store.Ingest(ctx, func(tx *store.Store) error { again.tx = tx; return again.read(ctx) })
 		if errors.Is(err, errUsageGone) {
 			return p.Store.Ingest(ctx, func(tx *store.Store) error { return p.keepCounted(ctx, tx, files, &path) })
 		}
-		if done = err == nil; done {
-			maps.Copy(p.results, results)
+		if err == nil {
+			maps.Copy(p.results, again.results)
+			p.askedFor(again.forks)
 		}
 		return err
 	}()
 	if ctx.Err() != nil {
-		return false, ctx.Err()
+		return ctx.Err()
 	}
 	if err != nil {
 		p.fail(ctx, path, err)
 	}
-	return done, nil
+	return nil
 }
 
 // readable reports whether all of files are there and none is refused.
@@ -421,125 +493,192 @@ func (p *scanPass) originsTold(ctx context.Context, session string) (told bool, 
 	return told, err
 }
 
-// readAgain forgets what was counted of a conversation and reads its files as
-// new ones. reading is the one it is at. It fails when something that was
-// counted is no longer there: a sum that falls does not tell, as what was
-// counted twice goes rightly.
-func (p *scanPass) readAgain(ctx context.Context, tx *store.Store, session string, files []store.SessionFileCursor, results map[string]fileScanResult, reading *string) error {
-	had, err := tx.SessionEvidence(ctx, session)
+// recounting is a conversation that is counted again within one transaction.
+type recounting struct {
+	*scanPass
+	tx      *store.Store
+	session string
+	files   []store.SessionFileCursor // in the order they were written
+	results map[string]fileScanResult
+	reading *string // the file it is at
+	// from is where what a file tells of the conversation begins, and segment
+	// the last one it was counted in.
+	from    map[string]int64
+	segment int64
+	last    *fileScan
+	forks   []string
+}
+
+// read forgets what was counted of the conversation and reads its files as new
+// ones. It fails when something that was counted is no longer there: a sum that
+// falls does not tell, as what was counted twice goes rightly.
+func (r *recounting) read(ctx context.Context) error {
+	had, err := r.tx.SessionEvidence(ctx, r.session)
 	if err != nil {
 		return err
 	}
-	before, err := tx.SessionUsage(ctx, session)
+	before, err := r.tx.SessionUsage(ctx, r.session)
 	if err != nil {
 		return err
 	}
-	events, err := tx.EventCount(ctx, session)
+	events, err := r.tx.EventCount(ctx, r.session)
 	if err != nil {
+		return err
+	}
+	if r.segment, err = r.tx.LastSegment(ctx, r.session); err != nil {
 		return err
 	}
 	var paths []string
 	was, reanchored := map[string]store.RolloutRewrite{}, false
-	for _, file := range files {
-		cursor, _, err := tx.GetCursor(ctx, file.Path)
+	for _, file := range r.files {
+		cursor, _, err := r.tx.GetCursor(ctx, file.Path)
 		if err != nil {
 			return err
 		}
 		paths, was[file.Path] = append(paths, file.Path), cursor.Rewrite
 		reanchored = reanchored || cursor.Rewrite.Reanchored
 	}
-	if err := tx.ForgetSession(ctx, session, paths); err != nil {
+	if err := r.tx.ForgetSession(ctx, r.session, paths); err != nil {
 		return err
 	}
-	for _, path := range paths {
-		*reading = path
-		key := fspath.Key(path)
-		f := p.newFileScan(p.found[key])
-		f.store, f.recounting = tx, true
-		if f.info, err = StatRollout(path); err != nil {
+	r.from = map[string]int64{}
+	inserted := -events
+	for _, file := range r.files {
+		*r.reading = file.Path
+		key := fspath.Key(file.Path)
+		f := r.newFileScan(r.found[key])
+		f.store, f.recounting, r.last = r.tx, true, f
+		if f.info, err = StatRollout(file.Path); err != nil {
 			return err
 		}
 		if err := f.scan(ctx); err != nil {
 			return err
 		}
-		if now := f.cursor.Rewrite; f.pending || now.Rewritten && !was[path].Rewritten || was[path].Window > 0 && now.Window > was[path].Window {
+		if now := f.cursor.Rewrite; f.pending || now.Rewritten && !was[file.Path].Rewritten || was[file.Path].Window > 0 && now.Window > was[file.Path].Window {
 			return errUsageGone
 		}
-		// The scan added what it read first, and the events there are more.
-		f.result.Records, f.result.EventsInserted = p.results[key].Records, p.results[key].EventsInserted
-		results[key] = f.result
+		// The file told only what follows where its own records were taken to
+		// begin, by an earlier version or now.
+		if file.ReplayOffset > 0 && f.cursor.ReplayOffset > 0 {
+			r.from[file.Path] = min(file.ReplayOffset, f.cursor.ReplayOffset)
+		}
+		inserted += r.scanPass.results[key].EventsInserted
+		f.result.Records, f.result.EventsInserted = r.scanPass.results[key].Records, 0
+		r.results[key] = f.result
 	}
-	now, err := tx.EventCount(ctx, session)
+	if r.last == nil {
+		return nil
+	}
+	now, err := r.tx.EventCount(ctx, r.session)
 	if err != nil {
 		return err
 	}
-	if len(paths) > 0 {
-		key := fspath.Key(paths[0])
-		first := results[key]
-		first.EventsInserted += now - events
-		results[key] = first
+	// What the scan added is what the conversation has more than before it.
+	// Counting again can leave fewer.
+	key := fspath.Key(paths[0])
+	first := r.results[key]
+	first.EventsInserted = max(0, inserted+now)
+	r.results[key] = first
+	after, err := r.tx.SessionUsage(ctx, r.session)
+	if err != nil {
+		return err
 	}
+	lost := int64(0)
 	if reanchored {
 		// Not all that was cut away need have left a trace.
-		if after, err := tx.SessionUsage(ctx, session); err != nil || after.Total < before.Total {
-			return cmp.Or(err, errUsageGone)
-		}
+		lost = before.Total - after.Total
 	}
-	return p.stillTold(ctx, tx, session, paths, had)
+	if err := r.stillTold(ctx, had, lost); err != nil {
+		return err
+	}
+	err = r.last.askForks(ctx, r.session, map[string]bool{})
+	r.forks = r.last.forks
+	return err
 }
 
-// stillTold fails with errUsageGone unless all that the ledger had of a session
-// is in it still or, but for its request records, at least in the files: one
-// that only repeats another has no request of its own.
-func (p *scanPass) stillTold(ctx context.Context, tx *store.Store, session string, paths, had []string) error {
-	now, err := tx.SessionEvidence(ctx, session)
+// stillTold fails with errUsageGone unless all that the ledger had of the
+// conversation is in it still or, but for its request records, at least in the
+// files: one that only repeats another has no request of its own. No more than
+// what one it was forked from has may be lost.
+func (r *recounting) stillTold(ctx context.Context, had map[string]int64, lost int64) error {
+	now, err := r.tx.SessionEvidence(ctx, r.session)
 	if err != nil {
 		return err
 	}
-	gone := map[string]bool{}
-	for _, evidence := range had {
-		gone[evidence] = true
+	maps.DeleteFunc(had, func(evidence string, _ int64) bool { _, still := now[evidence]; return still })
+	origin, err := r.tx.ForkedFrom(ctx, r.session)
+	if err != nil {
+		return err
 	}
-	for _, evidence := range now {
-		delete(gone, evidence)
-	}
-	for _, path := range paths {
-		if len(gone) == 0 {
-			return nil
+	for _, file := range r.files {
+		if len(had) == 0 {
+			break
 		}
-		if err := eachEvidence(ctx, path, func(evidence string) { delete(gone, evidence) }); err != nil {
+		err := eachEvidence(ctx, file.Path, r.session, r.from[file.Path], r.segment, func(turns []string, told toldRequest) error {
+			for _, turn := range turns {
+				delete(had, store.TurnEvidence(turn))
+			}
+			delete(had, store.RequestEvidence(told.total, told.last))
+			for _, id := range told.events {
+				tokens, gone := had[store.EventEvidence(id)]
+				if !gone {
+					continue
+				}
+				delete(had, store.EventEvidence(id))
+				if lost > 0 && origin != "" {
+					known, _, err := r.last.requestCounted(ctx, origin, told.total, told.last)
+					if err != nil {
+						return err
+					}
+					if known {
+						lost -= tokens
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
 			return err
 		}
 	}
-	if len(gone) > 0 {
+	if len(had) > 0 || lost > 0 {
 		return errUsageGone
 	}
 	return nil
 }
 
-// eachEvidence visits the turns and token counts that a file tells of.
-func eachEvidence(ctx context.Context, path string, visit func(evidence string)) error {
-	records, err := OpenRecords(ctx, path, 0, -1)
+// eachEvidence visits what the records of a file from an offset on tell of a
+// session: the turns they name, and a token count.
+func eachEvidence(ctx context.Context, path, session string, from, segment int64, visit func(turns []string, told toldRequest) error) error {
+	records, err := OpenRecords(ctx, path, from, -1)
 	if err != nil {
 		return err
 	}
 	defer records.Close()
+	var state store.FileCursor
+	var turns []string // the last ones named, which versions took for the file's
 	for records.Next() {
 		env, ok := records.envelope()
 		if !ok {
 			continue
 		}
+		var named struct {
+			TurnID string `json:"turn_id"`
+		}
+		_ = json.Unmarshal(env.Payload, &named)
 		if request := env.request(); request != nil {
-			visit(store.TurnEvidence(request.TurnID))
+			named.TurnID = request.TurnID
 		}
-		var payload eventPayload
-		if json.Unmarshal(env.Payload, &payload) != nil {
-			continue
+		if named.TurnID != "" {
+			turns = turnsNamed(append([]string{named.TurnID}, turns...)...)
+			turns = turns[:min(len(turns), 3)]
 		}
-		visit(store.TurnEvidence(payload.TurnID))
-		var info tokenInfo
-		if payload.Type == "token_count" && json.Unmarshal(payload.Info, &info) == nil {
-			visit(store.RequestEvidence(info.Total.usage(), info.Last.usage()))
+		var told toldRequest
+		if follow(&state, env, session) {
+			told = tell(env, &state, session, turnsNamed(append(turns, state.TurnID)...), segment)
+		}
+		if err := visit(turns, told); err != nil {
+			return err
 		}
 	}
 	return records.Err

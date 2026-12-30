@@ -227,7 +227,6 @@ func TestFilesThatGoOnFromARestartedCounter(t *testing.T) {
 // Files are read after those they go on from, in whatever home they are and
 // however they are named, and the later files of one after it.
 func TestFilesAreReadAfterTheOnesTheyGoOnFrom(t *testing.T) {
-	const third = "01a0b400-0000-7000-8000-000000000005"
 	parent := []string{historyMeta("2026-11-20T01:00:00Z", historyParent, "", ""), historyCount("01:01", 1000, 1000), historyCount("01:02", 1150, 150)}
 	fork := func(id, forked, turn string, counts ...string) []string {
 		return append([]string{historyMeta("2026-11-20T02:00:00Z", id, forked, forked), taskStarted("2026-11-20T02:00:01Z", turn)}, counts...)
@@ -251,7 +250,7 @@ func TestFilesAreReadAfterTheOnesTheyGoOnFrom(t *testing.T) {
 			l.write(t, 1, "03", historyParent+"_"+historySecond, historyMeta("2026-11-20T03:00:00Z", historyParent, "", historyParent), parent[2])
 		}, 1250},
 		"forked again": {func(t *testing.T, l *historyLedger) {
-			l.write(t, 0, "00", third, fork(third, historyChild, third, historyCount("04:01", 1250, 100), historyCount("04:02", 1300, 50))...)
+			l.write(t, 0, "00", historyThird, fork(historyThird, historyChild, historyThird, historyCount("04:01", 1250, 100), historyCount("04:02", 1300, 50))...)
 			l.write(t, 0, "02", historyChild, child...)
 			l.write(t, 1, "01", historyParent, parent...)
 		}, 1300},
@@ -276,7 +275,7 @@ func TestFilesAreReadAfterTheOnesTheyGoOnFrom(t *testing.T) {
 				// What it repeats is only told now.
 				l.write(t, 1, "01", historyParent, parent...)
 				l.check(t, "with the parent back", false, 1250)
-				l.write(t, 0, "05", third, fork(third, historyParent, third, historyCount("05:01", 1150, 150))...)
+				l.write(t, 0, "05", historyThird, fork(historyThird, historyParent, historyThird, historyCount("05:01", 1150, 150))...)
 				l.check(t, "forked once more", false, 1250)
 			}
 		})

@@ -96,13 +96,8 @@ func (m *Manager) OpenDownloadDirectory() error {
 // The public download folder contains only the release binary. Stage a verified
 // private copy so that backup/helper files never enter a user-selected folder.
 func stageDownload(source, destination, digest string) error {
-	in, err := fspath.OpenHeld(source)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	if err := fspath.WriteFrom(destination, in, 0o700); err != nil {
-		return err
+	if err := CopyFile(source, destination, 0o700); err != nil {
+		return fmt.Errorf("複製更新檔: %w", err)
 	}
 	return Verify(destination, digest)
 }
@@ -134,12 +129,22 @@ func hasBackup(run string) bool {
 
 // keepBackups sets the folders of failed updates with a backup apart: it can be
 // the only whole copy until a later update succeeds.
-func keepBackups(root string) {
-	for _, run := range foldersIn(root, "run-") {
-		if hasBackup(run) {
-			_ = os.Rename(run, filepath.Join(root, "kept-"+strings.TrimPrefix(filepath.Base(run), "run-")))
+func keepBackups(root string) error {
+	return WhileHeld(func() error {
+		for _, run := range foldersIn(root, "run-") {
+			if !hasBackup(run) {
+				continue
+			}
+			kept := filepath.Join(root, "kept-"+strings.TrimPrefix(filepath.Base(run), "run-"))
+			for _, err := os.Lstat(kept); err == nil; _, err = os.Lstat(kept) {
+				kept += "-1"
+			}
+			if err := os.Rename(run, kept); err != nil {
+				return err
+			}
 		}
-	}
+		return nil
+	})
 }
 
 // removeOldDownloads deletes what updates that were cut off, and earlier
@@ -246,7 +251,7 @@ func removeLegacyDownloadDir(dir, name string) {
 // one has succeeded.
 func (m *Manager) removeFinishedUpdate() {
 	result, ok := readResult(m.stateDir)
-	if !ok || (result.Phase != "updated" && result.Phase != "rolled_back") || processAlive(result.PID) {
+	if !ok || !result.finished() || processAlive(result.PID) {
 		return
 	}
 	root := WorkDir(m.stateDir)

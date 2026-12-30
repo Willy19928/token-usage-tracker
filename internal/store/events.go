@@ -66,6 +66,12 @@ func (s *Store) EventCount(ctx context.Context, session string) (n int64, err er
 	return n, err
 }
 
+// LastSegment is the last segment that a session's events are in.
+func (s *Store) LastSegment(ctx context.Context, session string) (segment int64, err error) {
+	err = s.reader().QueryRowContext(ctx, `SELECT COALESCE(MAX(segment),0) FROM usage_events WHERE provenance='session_jsonl' AND session_id=?`, session).Scan(&segment)
+	return segment, err
+}
+
 // DeleteEvent removes an event counted from path when it holds exactly usage.
 func (s *Store) DeleteEvent(ctx context.Context, id, path string, usage model.TokenUsage) error {
 	_, err := s.writer().ExecContext(ctx, `DELETE FROM usage_events WHERE id=? AND origin_path=? AND `+strings.Join(tokenColumns, "=? AND ")+`=?`,

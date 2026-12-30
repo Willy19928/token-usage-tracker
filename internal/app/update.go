@@ -33,7 +33,7 @@ func newUpdater(paths config.Paths) *updater.Manager {
 		apply = func(candidate, version, digest string) error {
 			dir := filepath.Dir(candidate)
 			helper := filepath.Join(dir, programName("update-helper"))
-			if err := updater.WhileHeld(func() error { return copyExecutable(executable, helper) }); err != nil {
+			if err := copyExecutable(executable, helper); err != nil {
 				return fmt.Errorf("複製更新程式: %w", err)
 			}
 			job := updateJob{Version: version, Digest: digest, Managed: platform.ManagedUpdateService(), Executable: paths.InstalledEXE}
@@ -284,7 +284,7 @@ func copyUpdateFile(source, destination string) error {
 	if err != nil {
 		return err
 	}
-	return updater.WhileHeld(func() error { return copyFile(source, destination, info.Mode().Perm()) })
+	return updater.CopyFile(source, destination, info.Mode().Perm())
 }
 
 func waitUpdateHealth(url, version string) error {

@@ -24,6 +24,11 @@ func (s *Store) AddWarning(ctx context.Context, kind, path, detail string) error
 	})
 }
 
+// Warned reports whether a file has a warning of a kind.
+func (s *Store) Warned(ctx context.Context, kind, path string) (bool, error) {
+	return sqlitedb.Exists(ctx, s.reader(), `SELECT 1 FROM warnings WHERE kind=? AND path=?`, kind, path)
+}
+
 // moveRevision tells the pages that what they show changed, for what
 // revisionTriggers do not cover.
 func moveRevision(ctx context.Context, db sqlitedb.Querier) error {

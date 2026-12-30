@@ -25,10 +25,13 @@ type claudeFingerprint struct {
 // different records, so every transcript is read again once.
 const claudeParserVersion = 3
 
+// statTranscript is replaced by tests.
+var statTranscript = os.Stat
+
 // claudeFingerprintOf stats a transcript; ok is false when it could not be
 // checked.
 func claudeFingerprintOf(file string) (claudeFingerprint, bool) {
-	st, err := os.Stat(file)
+	st, err := statTranscript(file)
 	if err != nil {
 		return claudeFingerprint{}, false
 	}
@@ -127,9 +130,9 @@ func readClaudeHomes(homes []string, known map[string]claudeFingerprint) claudeR
 			continue
 		}
 		r.reread[hash] = true
-		if checked {
-			r.fingerprints[hash] = fingerprint
-		}
+		// One that could not be checked has an empty fingerprint, which nothing
+		// matches: it is read again, and missed once it is gone.
+		r.fingerprints[hash] = fingerprint
 		r.scan.FilesProcessed++
 		r.scan.InvalidLines += invalid
 		r.scan.Observations += len(records)

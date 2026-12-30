@@ -78,7 +78,7 @@ func (s *Scanner) Scan(ctx context.Context, homes []string, rebuild bool) (ScanR
 		s.pointsUnreadable, s.refused, s.pending = nil, nil, nil
 	}
 	pass := scanPass{Scanner: s, result: ScanResult{Homes: len(homes)}, homeOf: map[string]string{}, waiting: map[string]bool{},
-		found: map[string]foundRollout{}, order: rolloutOrder{}, recounts: map[string]bool{}, grown: map[string]bool{}, results: map[string]fileScanResult{}}
+		found: map[string]foundRollout{}, order: rolloutOrder{}, recounts: map[string]bool{}, results: map[string]fileScanResult{}}
 	var err error
 	for _, home := range homes {
 		if err = pass.scanHome(ctx, home); err != nil {
@@ -100,7 +100,6 @@ func (s *Scanner) Scan(ctx context.Context, homes []string, rebuild bool) (ScanR
 	for _, file := range pass.results {
 		pass.result.add(file)
 	}
-	pass.result.EventsInserted = max(0, pass.result.EventsInserted) // Counting again can leave fewer.
 	pass.result.ElapsedMillis = time.Since(started).Milliseconds()
 	return pass.result, err
 }
@@ -119,7 +118,6 @@ type scanPass struct {
 	found    map[string]foundRollout // the files there are
 	order    rolloutOrder
 	recounts map[string]bool // the sessions to count again
-	grown    map[string]bool // those with a file something was added to
 	results  map[string]fileScanResult
 }
 

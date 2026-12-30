@@ -58,8 +58,9 @@ type fileScan struct {
 	putsOff bool
 	waiting map[string]bool
 	// recount asks for the file's conversation to be counted again, and
-	// recounting is set while it is.
+	// recounting is set while it is. forks are those to be counted again too.
 	recount, recounting bool
+	forks               []string
 	// keeps is set when what was counted stays although the file's rules or
 	// the file itself changed since.
 	keeps    bool
@@ -121,7 +122,10 @@ func (p *scanPass) scanFile(ctx context.Context, rollout foundRollout, putsOff b
 			return err
 		}
 		f.refused, f.pending = p.refused[key] == versionOf(f.info), p.pending[key] == versionOf(f.info)
-		return f.scan(ctx)
+		if err := f.scan(ctx); err != nil || f.result.Records == 0 || f.cursor.SessionID == "" {
+			return err
+		}
+		return f.askForks(ctx, f.cursor.SessionID, map[string]bool{})
 	})
 	_, asked := isRebuildRequired(err)
 	note(&p.refused, key, f.info, asked)
@@ -133,8 +137,8 @@ func (p *scanPass) scanFile(ctx context.Context, rollout foundRollout, putsOff b
 	p.pointsUnreadable = f.pointsUnreadable
 	if session := f.cursor.SessionID; session != "" {
 		p.recounts[session] = p.recounts[session] || f.recount
-		p.grown[session] = p.grown[session] || f.result.Records > 0
 	}
+	p.askedFor(f.forks)
 	p.results[key] = f.result
 	return nil
 }

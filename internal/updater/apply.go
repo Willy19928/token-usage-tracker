@@ -21,9 +21,17 @@ type Transaction struct {
 	Copy                                     func(string, string) error
 }
 
-// WhileHeld is fspath.WhileHeld for the files an update cannot do without: a
-// program can be held for longer than a moment while it is looked through.
-func WhileHeld(action func() error) error { return fspath.WhileHeldFor(time.Minute, action) }
+// held is how long an update waits for a file it cannot do without: a program
+// can be held for longer than a moment while it is looked through.
+var held = time.Minute
+
+// WhileHeld is fspath.WhileHeld for the files of an update.
+func WhileHeld(action func() error) error { return fspath.WhileHeldFor(held, action) }
+
+// CopyFile is fspath.CopyFile for the files of an update.
+func CopyFile(source, destination string, mode os.FileMode) error {
+	return fspath.CopyFile(source, destination, mode, held)
+}
 
 // Digest is the SHA256 of a file.
 func Digest(path string) (string, error) {
@@ -83,7 +91,7 @@ func TakeBackup(directory string, files []string, copy func(string, string) erro
 // remove deletes a backup that has nothing to put back.
 func (b Backup) remove() {
 	for i := range b.files {
-		_ = os.Remove(b.path(i))
+		_ = WhileHeld(func() error { return os.Remove(b.path(i)) })
 	}
 }
 
@@ -106,7 +114,7 @@ func (b Backup) Restore() error {
 }
 
 // previousProgram is the name of the replaced program in the folder of an
-// update: it is there from when the program is replaced.
+// update. It is there once the backup is whole.
 const previousProgram = "previous-program"
 
 func (t Transaction) Run() (string, error) {
@@ -117,22 +125,22 @@ func (t Transaction) Run() (string, error) {
 		return "failed", fmt.Errorf("停止服務: %w", err)
 	}
 	backupExe := filepath.Join(t.Directory, previousProgram)
-	var data Backup
-	restart := func(err error) (string, error) { // Nothing was replaced yet.
+	data, err := TakeBackup(t.Directory, t.DataFiles, t.Copy)
+	if err != nil {
+		err = fmt.Errorf("備份資料: %w", err)
+	} else if err = t.Copy(t.Executable, backupExe); err != nil {
+		err = fmt.Errorf("備份目前的程式: %w", err)
+	}
+	if err != nil {
+		// Nothing was replaced. The program serves again before what there is of
+		// the backup goes, which can take a while.
+		startErr := t.Start()
+		_ = WhileHeld(func() error { return os.Remove(backupExe) })
 		data.remove()
-		_ = os.Remove(backupExe)
-		if startErr := t.Start(); startErr != nil {
+		if startErr != nil {
 			return "failed", fmt.Errorf("%v；重新啟動舊版失敗: %w", err, startErr)
 		}
 		return "failed", err
-	}
-	if err := t.Copy(t.Executable, backupExe); err != nil {
-		return restart(fmt.Errorf("備份目前的程式: %w", err))
-	}
-	var err error
-	data, err = TakeBackup(t.Directory, t.DataFiles, t.Copy)
-	if err != nil {
-		return restart(fmt.Errorf("備份資料: %w", err))
 	}
 	if err = t.Copy(t.Candidate, t.Executable); err != nil {
 		err = fmt.Errorf("替換程式: %w", err)

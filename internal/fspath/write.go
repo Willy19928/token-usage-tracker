@@ -30,6 +30,23 @@ func WriteFile(path string, data []byte, mode os.FileMode) error {
 
 // WriteFrom is WriteFile for content that is read as it is written.
 func WriteFrom(path string, source io.Reader, mode os.FileMode) error {
+	return writeFrom(path, source, mode, time.Now().Add(heldWait))
+}
+
+// CopyFile replaces destination with source in one step, and waits altogether
+// so long for the files that other programs hold. What is written is written
+// once: a new file would only be looked through anew.
+func CopyFile(source, destination string, mode os.FileMode, wait time.Duration) error {
+	deadline := time.Now().Add(wait)
+	in, err := openHeld(deadline, source)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	return writeFrom(destination, in, mode, deadline)
+}
+
+func writeFrom(path string, source io.Reader, mode os.FileMode, deadline time.Time) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -38,19 +55,29 @@ func WriteFrom(path string, source io.Reader, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(temp.Name())
+	// What held it until the deadline can be done with it a moment later.
+	defer func() {
+		_ = whileHeld(later(deadline, time.Now().Add(heldWait)), func() error { return os.Remove(temp.Name()) })
+	}()
 	_, err = io.Copy(temp, source)
 	err = errors.Join(err, temp.Chmod(mode), temp.Sync(), temp.Close())
 	if err != nil {
 		return err
 	}
-	return replace(temp.Name(), path)
+	return replace(temp.Name(), path, deadline)
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }
 
 // replace renames temp over path, also over a read-only file, which Windows
 // refuses.
-func replace(temp, path string) error {
-	return WhileHeld(func() error {
+func replace(temp, path string, deadline time.Time) error {
+	return whileHeld(deadline, func() error {
 		err := os.Rename(temp, path)
 		if held(err) {
 			if info, statErr := os.Stat(path); statErr == nil && info.Mode().Perm()&0o200 == 0 {
@@ -71,7 +98,10 @@ func WhileHeld(action func() error) error { return WhileHeldFor(heldWait, action
 
 // WhileHeldFor is WhileHeld with a wait of its own.
 func WhileHeldFor(wait time.Duration, action func() error) error {
-	deadline := time.Now().Add(wait)
+	return whileHeld(time.Now().Add(wait), action)
+}
+
+func whileHeld(deadline time.Time, action func() error) error {
 	for {
 		err := action()
 		if !held(err) || time.Now().After(deadline) {
@@ -89,7 +119,7 @@ func held(err error) bool {
 }
 
 // OpenHeld opens a file for reading, one another program holds once it can.
-func OpenHeld(path string) (*os.File, error) { return openHeld(heldWait, path) }
+func OpenHeld(path string) (*os.File, error) { return openHeld(time.Now().Add(heldWait), path) }
 
 // briefWait is how long is waited for one of many files, which are looked at
 // again later anyway.
@@ -97,10 +127,10 @@ const briefWait = 500 * time.Millisecond
 
 // OpenBriefly is OpenHeld for one of many files that are read again and again:
 // it does not wait long for each.
-func OpenBriefly(path string) (*os.File, error) { return openHeld(briefWait, path) }
+func OpenBriefly(path string) (*os.File, error) { return openHeld(time.Now().Add(briefWait), path) }
 
-func openHeld(wait time.Duration, path string) (file *os.File, err error) {
-	err = WhileHeldFor(wait, func() error {
+func openHeld(deadline time.Time, path string) (file *os.File, err error) {
+	err = whileHeld(deadline, func() error {
 		file, err = os.Open(path)
 		return err
 	})

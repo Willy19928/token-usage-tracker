@@ -11,10 +11,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"tokenusage/internal/fspath/heldtest"
 )
 
 type transportFunc func(*http.Request) (*http.Response, error)
@@ -303,8 +306,9 @@ func TestTransactionPreservesOrRestoresAllData(t *testing.T) {
 	}
 }
 
-// Nothing was replaced when the backup cannot be made, so none is left. One that
-// was made stays when it cannot be put back.
+// Nothing was replaced when the backup cannot be made, so none is left, also of
+// a file that something looks through meanwhile. One that was made stays when it
+// cannot be put back.
 func TestOnlyBackupsWithSomethingToPutBackAreKept(t *testing.T) {
 	for _, c := range []struct {
 		label, failing, step string
@@ -327,7 +331,13 @@ func TestOnlyBackupsWithSomethingToPutBackAreKept(t *testing.T) {
 				t.Fatal(err)
 			}
 			nothing := func() error { return nil }
-			tx := Transaction{Directory: run, Candidate: candidate, Executable: exe, Digest: digest, DataFiles: []string{config, db}, Stop: nothing, Start: nothing, Healthy: nothing,
+			start := func() error {
+				if runtime.GOOS == "windows" && !c.kept {
+					time.AfterFunc(200*time.Millisecond, heldtest.Hold(t, filepath.Join(run, "backup-0")))
+				}
+				return nil
+			}
+			tx := Transaction{Directory: run, Candidate: candidate, Executable: exe, Digest: digest, DataFiles: []string{config, db}, Stop: nothing, Start: start, Healthy: nothing,
 				Copy: func(from, to string) error {
 					if filepath.Base(to) == c.failing {
 						return errors.New("disk error")

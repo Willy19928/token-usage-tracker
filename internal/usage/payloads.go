@@ -56,6 +56,16 @@ type sessionMetaPayload struct {
 // earlier point.
 func (p sessionMetaPayload) historyElsewhere() bool { return !isNull(p.HistoryBase) }
 
+// historyOfAnother reports whether the file it goes on from is of the thread
+// this one was forked from, and not one of its own.
+func (p sessionMetaPayload) historyOfAnother() bool {
+	var base struct {
+		ThreadID string `json:"thread_id"`
+	}
+	_ = json.Unmarshal(p.HistoryBase, &base)
+	return p.historyElsewhere() && p.ForkedFromID != "" && base.ThreadID != p.thread()
+}
+
 // thread is the thread the metadata is of.
 func (p sessionMetaPayload) thread() string { return firstNonEmpty(p.ID, p.SessionID) }
 
