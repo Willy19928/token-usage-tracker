@@ -318,9 +318,9 @@ func (b *modeBackfill) count(total, last model.TokenUsage) {
 			}
 		}
 	}
-	named := []string{stableJSONLEventID(session+"\x00branch", 0, total)}
+	named := []string{branchEventID(session, total)}
 	if base, ok := requestOf(total, last); ok {
-		named = append(named, stableJSONLEventID(session+"\x00gap", 0, base))
+		named = append(named, gapEventID(session, base))
 	}
 	for _, id := range named {
 		for _, old := range b.turnsBefore() {

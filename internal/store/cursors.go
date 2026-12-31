@@ -89,6 +89,20 @@ type RolloutRewrite struct {
 	// Inherited is the thread counter of another thread whose compacted
 	// context this file opened on: the thread's own counter starts from it.
 	Inherited *model.TokenUsage `json:"inherited,omitempty"`
+	// Opens is how the counter of a file that is a fork's or goes on from
+	// another one began, empty until its first token count.
+	Opens *CounterOpening `json:"opens,omitempty"`
+}
+
+// CounterOpening is a file's first token count, and how much of it was taken to
+// be counted elsewhere before.
+type CounterOpening struct {
+	Total  model.TokenUsage `json:"total"`
+	Last   model.TokenUsage `json:"last"`
+	Before model.TokenUsage `json:"before"`
+	// ForkedAt is when the thread was forked, for a fork that tells nothing of
+	// what it goes on from: its counter began at its parent's at that time.
+	ForkedAt time.Time `json:"forked_at,omitzero"`
 }
 
 // GetCursor returns how far a rollout was read, and whether it was.

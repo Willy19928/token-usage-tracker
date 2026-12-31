@@ -20,7 +20,8 @@ import (
 
 // An installation that fails, wherever it does, leaves the program that was
 // installed and its data as they were and serving, and says so only when it is.
-func TestFailedInstallBringsThePreviousVersionBack(t *testing.T) {
+// Only one that succeeds removes what an earlier one could not put back.
+func TestInstallOverAnEarlierVersion(t *testing.T) {
 	defer func(install func(string, string) (platform.ServiceResult, error), uninstall, register func(string, string) error, listed func(string) string, limit time.Duration) {
 		installService, uninstallService, registerUninstallEntry, listedVersion, serviceStartLimit = install, uninstall, register, listed, limit
 	}(installService, uninstallService, registerUninstallEntry, listedVersion, serviceStartLimit)
@@ -47,6 +48,8 @@ func TestFailedInstallBringsThePreviousVersionBack(t *testing.T) {
 			return err
 		},
 			[]string{silent, answers}, []string{"stop earlier", "start new", "stop new", "list earlier 1.0.0", "start earlier"}, true},
+		{"service that answers", nil,
+			[]string{answers}, []string{"stop earlier", "start new", "list new " + Version}, false},
 		{"neither answers", nil,
 			[]string{silent, silent}, []string{"stop earlier", "start new", "stop new", "list earlier 1.0.0", "start earlier"}, false},
 	} {
@@ -85,6 +88,10 @@ func TestFailedInstallBringsThePreviousVersionBack(t *testing.T) {
 				return kept
 			}
 			before := data()
+			kept := filepath.Join(state, installBackup+"kept")
+			if err := os.Mkdir(kept, 0o700); err != nil {
+				t.Fatal(err)
+			}
 
 			var steps []string
 			which := func(executable string) string {
@@ -132,17 +139,21 @@ func TestFailedInstallBringsThePreviousVersionBack(t *testing.T) {
 			}
 			var told bytes.Buffer
 			cli := CLI{Stdout: io.Discard, Stderr: &told, locale: cliui.English}
-			if err := cli.install([]string{"--skip-scan"}); err == nil {
-				t.Fatal("installed")
+			installs, program, left := slices.Contains(tt.want, "list new "+Version), " earlier", []string{kept}
+			if installs {
+				program, left = " new", nil
+			}
+			if err := cli.install([]string{"--skip-scan"}); (err == nil) != installs {
+				t.Fatal(err)
 			}
 			if !slices.Equal(steps, tt.want) || bytes.Contains(told.Bytes(), []byte("runs again")) != tt.back {
 				t.Fatalf("%q, told %q", steps, told.String())
 			}
-			if entries, err := os.ReadDir(paths.InstallDir); err != nil || len(entries) != 1 || which(paths.InstalledEXE) != " earlier" {
+			if entries, err := os.ReadDir(paths.InstallDir); err != nil || len(entries) != 1 || which(paths.InstalledEXE) != program {
 				t.Fatalf("installed %v, %v", entries, err)
 			}
-			if left, _ := filepath.Glob(filepath.Join(state, ".token-usage-install-backup-*")); len(left) != 0 {
-				t.Fatalf("left %v", left)
+			if backups, _ := filepath.Glob(filepath.Join(state, installBackup+"*")); !slices.Equal(backups, left) {
+				t.Fatalf("left %v", backups)
 			}
 		})
 	}

@@ -75,17 +75,25 @@ func later(a, b time.Time) time.Time {
 }
 
 // replace renames temp over path, also over a read-only file, which Windows
-// refuses.
+// refuses. One that cannot be replaced stays read-only.
 func replace(temp, path string, deadline time.Time) error {
-	return whileHeld(deadline, func() error {
+	var readOnly os.FileInfo
+	err := whileHeld(deadline, func() error {
 		err := os.Rename(temp, path)
-		if held(err) {
-			if info, statErr := os.Stat(path); statErr == nil && info.Mode().Perm()&0o200 == 0 {
-				_ = os.Chmod(path, 0o600)
-			}
+		if !held(err) || readOnly != nil {
+			return err
 		}
-		return err
+		info, statErr := os.Stat(path)
+		if statErr != nil || info.Mode().Perm()&0o200 != 0 || os.Chmod(path, 0o600) != nil {
+			return err
+		}
+		readOnly = info
+		return os.Rename(temp, path)
 	})
+	if err != nil && readOnly != nil {
+		_ = os.Chmod(path, readOnly.Mode().Perm())
+	}
+	return err
 }
 
 // heldWait is how long a file another program holds is waited for.

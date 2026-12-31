@@ -236,6 +236,9 @@ func (f *fileScan) insertEvent(ctx context.Context, event model.UsageEvent) erro
 		return err
 	}
 	if inserted {
+		if f.result.EventsInserted == 0 || event.Timestamp.Before(f.earliest) {
+			f.earliest = event.Timestamp
+		}
 		f.result.EventsInserted++
 	} else {
 		f.result.Duplicates++
@@ -397,19 +400,19 @@ func (f *fileScan) compacted(ctx context.Context, env envelope) error {
 		f.result.Duplicates++
 		return nil
 	}
-	if opening && cursor.Rewrite.Rewritten && record.ThreadID == cursor.SessionID &&
-		cursor.Cumulative.IsZero() && !cursor.InheritedBaseline {
+	if opening && cursor.Rewrite.Rewritten && record.ThreadID == cursor.SessionID {
 		// The thread total before this compaction includes the compaction of
 		// the window that was cut off, which no token count of this file has.
+		// Another file can tell part of it by now that the ledger had from here.
 		accounted, err := f.store.SessionUsage(ctx, cursor.SessionID)
 		if err != nil {
 			return err
 		}
-		thread, u := record.ThreadUsage.usage(), record.Usage.usage()
-		if accounted.IsZero() && thread.Consistent() && thread.MonotonicFrom(u) {
-			if before := thread.Sub(u); !before.IsZero() {
-				cursor.Rewrite.Trimmed, cursor.Rewrite.TrimmedID = &before, record.ResponseID
-			}
+		_, had := f.had[store.EventEvidence(trimmedEventID(cursor.SessionID, record.ResponseID))]
+		thread, before := record.ThreadUsage.usage(), accounted.Add(record.Usage.usage())
+		if (accounted.IsZero() || had) && thread.Consistent() && thread.MonotonicFrom(before) && !thread.Equal(before) {
+			trimmed := thread.Sub(before)
+			cursor.Rewrite.Trimmed, cursor.Rewrite.TrimmedID = &trimmed, record.ResponseID
 		}
 	}
 	// The record belongs to the turn it names, but the file's turn and token

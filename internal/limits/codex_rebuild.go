@@ -18,7 +18,7 @@ import (
 // codexReadingsRebuilt marks rebuildReadings done, by the version of its rules.
 const (
 	codexReadingsRebuilt = "codex_readings_rebuilt"
-	codexReadingsRules   = "5"
+	codexReadingsRules   = "6"
 	// codexReadingsRetries counts the passes in a row that could not read
 	// some rollout again; after the last one, what it told stays.
 	codexReadingsRetries = "codex_readings_retries"
@@ -62,8 +62,9 @@ type homeTimes struct {
 // that also stayed once a turn did end, and the token count copied with another
 // thread's compaction was a reading, which until 1.2.2 it still was when a pass
 // ended between the two. Until 1.2.3 what a turn that told no start had used
-// stayed at the rollout's opening once it ended. Each rollout already read is
-// read again up to where it was, its times are recorded afresh by the current
+// stayed at the rollout's opening once it ended, and until 1.3.5 a fork whose
+// first turn told no start was read from a later one. Each rollout already read
+// is read again up to where it was, its times are recorded afresh by the current
 // rules, and what only those readings told is removed; what follows is read with
 // the current rules anyway. What rollouts that are gone told stays; one that
 // comes back is read from its start. While one that is there cannot be read, for example

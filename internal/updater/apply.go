@@ -3,6 +3,7 @@ package updater
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -97,13 +98,19 @@ func (b Backup) remove() {
 
 func (b Backup) path(i int) string { return filepath.Join(b.directory, fmt.Sprintf("backup-%d", i)) }
 
-// Restore puts the files back, and removes those that did not exist. The
-// program must be stopped again: a database and its WAL belong together.
+// Restore removes the files that did not exist, and puts the others back, each
+// in one step: one that cannot be is left as it is. The program must be stopped
+// again: a database and its WAL belong together.
 func (b Backup) Restore() error {
 	for i, path := range b.files {
+		if b.present[i] {
+			continue
+		}
 		if err := WhileHeld(func() error { return os.Remove(path) }); err != nil && !os.IsNotExist(err) {
 			return err
 		}
+	}
+	for i, path := range b.files {
 		if b.present[i] {
 			if err := b.copy(b.path(i), path); err != nil {
 				return err
@@ -111,6 +118,19 @@ func (b Backup) Restore() error {
 		}
 	}
 	return nil
+}
+
+// goOn has the old version serve again after an update that replaced nothing, as
+// of err. It does so before what there is of the backup goes, which can take a
+// while.
+func (t Transaction) goOn(data Backup, backupExe string, err error) (string, error) {
+	startErr := t.Start()
+	_ = WhileHeld(func() error { return os.Remove(backupExe) })
+	data.remove()
+	if startErr != nil {
+		return "failed", fmt.Errorf("%v；重新啟動舊版失敗: %w", err, startErr)
+	}
+	return "failed", err
 }
 
 // previousProgram is the name of the replaced program in the folder of an
@@ -132,19 +152,20 @@ func (t Transaction) Run() (string, error) {
 		err = fmt.Errorf("備份目前的程式: %w", err)
 	}
 	if err != nil {
-		// Nothing was replaced. The program serves again before what there is of
-		// the backup goes, which can take a while.
-		startErr := t.Start()
-		_ = WhileHeld(func() error { return os.Remove(backupExe) })
-		data.remove()
-		if startErr != nil {
-			return "failed", fmt.Errorf("%v；重新啟動舊版失敗: %w", err, startErr)
-		}
-		return "failed", err
+		return t.goOn(data, backupExe, err)
 	}
 	if err = t.Copy(t.Candidate, t.Executable); err != nil {
 		err = fmt.Errorf("替換程式: %w", err)
-	} else if err = t.Start(); err != nil {
+		// The new version never ran, so the data is as it was, and most likely the
+		// program is too.
+		if digest, digestErr := Digest(backupExe); digestErr != nil || Verify(t.Executable, digest) != nil {
+			if restoreErr := t.Copy(backupExe, t.Executable); restoreErr != nil {
+				return "failed", errors.Join(fmt.Errorf("%v；還原執行檔失敗: %w", err, restoreErr), t.Start())
+			}
+		}
+		return t.goOn(data, backupExe, err)
+	}
+	if err = t.Start(); err != nil {
 		err = fmt.Errorf("啟動新版: %w", err)
 	} else {
 		err = t.Healthy()

@@ -500,6 +500,18 @@ func TestFinishedUpdateRemovesWorkFolders(t *testing.T) {
 			t.Fatalf("%s: work folder kept", phase)
 		}
 	}
+
+	// Another update can only begin once it is done with, not in between.
+	done = setup()
+	m.mu.Lock()
+	removed := make(chan bool)
+	go func() { m.removeFinishedUpdate(); close(removed) }()
+	time.Sleep(20 * time.Millisecond)
+	result("downloading", 0)
+	m.mu.Unlock()
+	if <-removed; !exists(done) {
+		t.Fatal("the folder of an update that began was removed")
+	}
 }
 
 // Synced folders can be read-only; emptied folders and finished work folders

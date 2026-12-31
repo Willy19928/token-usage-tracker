@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 
@@ -54,7 +55,14 @@ func (s *Store) ResponseTurn(ctx context.Context, session, turn string) (bool, e
 	return sqlitedb.Exists(ctx, s.reader(), `SELECT 1 FROM response_records WHERE session_id=? AND turn_id=?`, session, turn)
 }
 
-// ResponseUsageKnown reports whether a request of the turn has this usage.
-func (s *Store) ResponseUsageKnown(ctx context.Context, session, turn string, usage model.TokenUsage) (bool, error) {
-	return sqlitedb.Exists(ctx, s.reader(), `SELECT 1 FROM response_records WHERE session_id=? AND turn_id=? AND usage_json=?`, session, turn, usageJSON(usage))
+// TurnResponses lists what the requests of a turn that have records used, the
+// latest first.
+func (s *Store) TurnResponses(ctx context.Context, session, turn string) ([]model.TokenUsage, error) {
+	return sqlitedb.Collect(ctx, s.reader(), func(rows *sql.Rows, usage *model.TokenUsage) error {
+		var data []byte
+		if err := rows.Scan(&data); err != nil {
+			return err
+		}
+		return json.Unmarshal(data, usage)
+	}, `SELECT usage_json FROM response_records WHERE session_id=? AND turn_id=? ORDER BY rowid DESC`, session, turn)
 }

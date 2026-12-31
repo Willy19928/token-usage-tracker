@@ -70,7 +70,10 @@ var (
 	//   5: opens a file on another session's history whatever its own session
 	//      counted, tells what a turn began with when its request records come
 	//      first, and finds the forks that repeat a request in a later file.
-	BackfillHistories = Backfill{"history_backfills", "history_backfill_version", "5"}
+	//   6: opens a fork that tells nothing of its parent's history on what that
+	//      had counted when it was forked, finds a fork's start in a turn without
+	//      one, and keeps what a fork used before a later Codex went on with it.
+	BackfillHistories = Backfill{"history_backfills", "history_backfill_version", "6"}
 
 	backfills = []Backfill{BackfillRelationships, BackfillProviders, BackfillPlans, BackfillModes, BackfillHistories}
 )

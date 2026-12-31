@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"time"
@@ -52,6 +53,22 @@ func (s *Store) InsertEvent(ctx context.Context, event model.UsageEvent, originP
 // EventExists reports whether an event with this identity is recorded.
 func (s *Store) EventExists(ctx context.Context, id string) (bool, error) {
 	return sqlitedb.Exists(ctx, s.reader(), `SELECT 1 FROM usage_events WHERE id=?`, id)
+}
+
+// CountedEvent is an event counted from a rollout.
+type CountedEvent struct {
+	ID, Turn string
+	Segment  int64
+	Usage    model.TokenUsage
+}
+
+// EventsBefore lists the last events of a session that were before the second
+// at, the latest first, up to limit of them.
+func (s *Store) EventsBefore(ctx context.Context, session string, at time.Time, limit int) ([]CountedEvent, error) {
+	return sqlitedb.Collect(ctx, s.reader(), func(rows *sql.Rows, e *CountedEvent) error {
+		return rows.Scan(row(&e.ID, &e.Turn, &e.Segment, tokenDest(&e.Usage))...)
+	}, `SELECT e.id,e.turn_id,e.segment,`+tokenSQL+` FROM usage_events e WHERE e.provenance='session_jsonl' AND e.session_id=?
+		AND e.usage_at>0 AND e.usage_at<? ORDER BY e.usage_at DESC,e.rowid DESC LIMIT ?`, session, at.Unix(), limit)
 }
 
 // EventPaths lists the files that a session's events were counted from.

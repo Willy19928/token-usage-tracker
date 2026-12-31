@@ -23,8 +23,28 @@ func pointKey(usage model.TokenUsage) string {
 	if usage.IsZero() {
 		return ""
 	}
-	return fmt.Sprintf("%d,%d,%d,%d,%d,%d", usage.Input, usage.CachedInput, usage.CacheWriteInput,
-		usage.Output, usage.ReasoningOutput, usage.Total)
+	return fmt.Sprintf(pointFormat, tokenValues(usage)...)
+}
+
+const pointFormat = "%d,%d,%d,%d,%d,%d"
+
+// CountedRequest is a request that was counted, by the state it ended at.
+type CountedRequest struct{ State, Last model.TokenUsage }
+
+// CountedRequests lists the requests of a session whose token counts were
+// counted.
+func (s *Store) CountedRequests(ctx context.Context, session string) ([]CountedRequest, error) {
+	return sqlitedb.Collect(ctx, s.reader(), func(rows *sql.Rows, c *CountedRequest) error {
+		var state, last string
+		if err := rows.Scan(&state, &last); err != nil {
+			return err
+		}
+		_, err := fmt.Sscanf(state, pointFormat, tokenDest(&c.State)...)
+		if err == nil {
+			_, err = fmt.Sscanf(last, pointFormat, tokenDest(&c.Last)...)
+		}
+		return err
+	}, `SELECT point,last FROM session_points WHERE session_id=? AND last<>''`, session)
 }
 
 // TurnEvidence, EventEvidence and RequestEvidence spell a turn, an event and a
@@ -39,7 +59,8 @@ func RequestEvidence(state, last model.TokenUsage) string {
 
 // SessionEvidence is what the ledger has of a session that its files tell too:
 // the requests counted, by their token counts and their records, the turns they
-// were made in, and the events of the token counts with the tokens of each.
+// were made in, and with the tokens of each the events of the token counts and
+// of what a cut-off window left out.
 func (s *Store) SessionEvidence(ctx context.Context, session string) (map[string]int64, error) {
 	out := map[string]int64{}
 	err := sqlitedb.Each(ctx, s.reader(), func(rows *sql.Rows) error {
@@ -51,7 +72,7 @@ func (s *Store) SessionEvidence(ctx context.Context, session string) (map[string
 	}, `SELECT 'request '||point||' '||last,0 FROM session_points WHERE session_id=?1 AND last<>''
 		UNION ALL SELECT 'response '||response_id,0 FROM response_records WHERE session_id=?1
 		UNION ALL SELECT DISTINCT 'turn '||turn_id,0 FROM usage_events WHERE provenance='session_jsonl' AND session_id=?1 AND turn_id<>''
-		UNION ALL SELECT 'event '||id,total_tokens FROM usage_events WHERE provenance='session_jsonl' AND session_id=?1 AND id LIKE 'jsonl:%'`, session)
+		UNION ALL SELECT 'event '||id,total_tokens FROM usage_events WHERE provenance='session_jsonl' AND session_id=?1 AND (id LIKE 'jsonl:%' OR id LIKE 'jsonl-trimmed:%')`, session)
 	return out, err
 }
 
@@ -69,6 +90,9 @@ func (s *Store) RecordSessionPoint(ctx context.Context, sessionID string, state,
 // SessionSnapshotKnown reports whether the request last ending at state was
 // counted already.
 func (s *Store) SessionSnapshotKnown(ctx context.Context, sessionID string, state, last model.TokenUsage) (bool, error) {
+	if state.IsZero() || last.IsZero() {
+		return false, nil // That is a state, or nothing at all.
+	}
 	return sqlitedb.Exists(ctx, s.reader(), `SELECT 1 FROM session_points WHERE session_id=? AND point=? AND last=?`,
 		sessionID, pointKey(state), pointKey(last))
 }

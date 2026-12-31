@@ -872,7 +872,7 @@ func TestImplicitForkWaitsForApprovalIfExplicitParentBoundaryArrivesLater(t *tes
 		t.Fatal(err)
 	}
 	provisional, _ := st.Summary(context.Background(), model.Filter{})
-	if provisional.GrandTotal != 300 {
+	if provisional.GrandTotal != 150 { // The fork's request is its parent's, which is read after it.
 		t.Fatalf("staged prefix was not represented by the provisional implicit interpretation: %+v", provisional)
 	}
 
@@ -902,7 +902,7 @@ func TestImplicitForkWaitsForApprovalIfExplicitParentBoundaryArrivesLater(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if preserved.GrandTotal != 300 || result.Warnings == 0 {
+	if preserved.GrandTotal != 150 || result.Warnings == 0 {
 		t.Fatalf("history changed before rebuild approval: scan=%+v summary=%+v", result, preserved)
 	}
 	warnings, err := st.Warnings(context.Background(), 10)

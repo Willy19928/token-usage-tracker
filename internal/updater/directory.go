@@ -248,8 +248,10 @@ func removeLegacyDownloadDir(dir, name string) {
 // was restored ("rolled_back"), and the helper that wrote the result has
 // exited. The automatic rollback has happened by then, so the backups have no
 // further use. A failed update keeps them for manual recovery, until a later
-// one has succeeded.
+// one has succeeded. None can begin meanwhile.
 func (m *Manager) removeFinishedUpdate() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	result, ok := readResult(m.stateDir)
 	if !ok || !result.finished() || processAlive(result.PID) {
 		return

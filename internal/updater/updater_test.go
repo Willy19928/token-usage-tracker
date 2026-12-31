@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -306,17 +307,21 @@ func TestTransactionPreservesOrRestoresAllData(t *testing.T) {
 	}
 }
 
-// Nothing was replaced when the backup cannot be made, so none is left, also of
-// a file that something looks through meanwhile. One that was made stays when it
-// cannot be put back.
-func TestOnlyBackupsWithSomethingToPutBackAreKept(t *testing.T) {
+// An update that replaces nothing has the program serve again at once, with its
+// data untouched, and leaves no backup, also of a file that something looks
+// through meanwhile. A program that is no longer whole is put back from the
+// backup, which stays when that cannot be done.
+func TestUpdateThatReplacesNothing(t *testing.T) {
 	for _, c := range []struct {
 		label, failing, step string
+		breaks               int // how many times the program is broken instead
 		kept                 bool
 	}{
-		{"the program cannot be backed up", "previous-program", "備份目前的程式", false},
-		{"the data cannot be backed up", "backup-1", "備份資料", false},
-		{"nothing can be put back", "installed", "替換程式", true},
+		{"the program cannot be backed up", "previous-program", "備份目前的程式", 0, false},
+		{"the data cannot be backed up", "backup-1", "備份資料", 0, false},
+		{"the program cannot be replaced", "installed", "替換程式", 0, false},
+		{"the program is put back", "installed", "替換程式", 1, false},
+		{"the program cannot be put back", "installed", "還原執行檔失敗", 2, true},
 	} {
 		t.Run(c.label, func(t *testing.T) {
 			dir, run := t.TempDir(), t.TempDir()
@@ -330,21 +335,32 @@ func TestOnlyBackupsWithSomethingToPutBackAreKept(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			nothing := func() error { return nil }
-			start := func() error {
-				if runtime.GOOS == "windows" && !c.kept {
-					time.AfterFunc(200*time.Millisecond, heldtest.Hold(t, filepath.Join(run, "backup-0")))
-				}
-				return nil
-			}
-			tx := Transaction{Directory: run, Candidate: candidate, Executable: exe, Digest: digest, DataFiles: []string{config, db}, Stop: nothing, Start: start, Healthy: nothing,
-				Copy: func(from, to string) error {
-					if filepath.Base(to) == c.failing {
-						return errors.New("disk error")
+			var steps []string
+			step := func(name string) func() error {
+				return func() error {
+					steps = append(steps, name)
+					if runtime.GOOS == "windows" && name == "start" && !c.kept {
+						time.AfterFunc(200*time.Millisecond, heldtest.Hold(t, filepath.Join(run, "backup-0")))
 					}
+					return nil
+				}
+			}
+			breaks := c.breaks
+			tx := Transaction{Directory: run, Candidate: candidate, Executable: exe, Digest: digest, DataFiles: []string{config, db},
+				Stop: step("stop"), Start: step("start"), Healthy: step("healthy"),
+				Copy: func(from, to string) error {
 					data, err := os.ReadFile(from)
 					if err != nil {
 						return err
+					}
+					if filepath.Base(to) == c.failing && (c.breaks == 0 || breaks > 0) {
+						if breaks--; c.breaks > 0 {
+							err = os.WriteFile(to, nil, 0o600)
+						}
+						return errors.Join(err, errors.New("disk error"))
+					}
+					if to == config || to == db {
+						t.Errorf("%s was written", to)
 					}
 					return os.WriteFile(to, data, 0o600)
 				}}
@@ -352,10 +368,41 @@ func TestOnlyBackupsWithSomethingToPutBackAreKept(t *testing.T) {
 			if phase != "failed" || err == nil || !strings.Contains(err.Error(), c.step) {
 				t.Fatalf("%s, %v", phase, err)
 			}
+			if !slices.Equal(steps, []string{"stop", "start"}) {
+				t.Errorf("steps %v", steps)
+			}
+			if data, err := os.ReadFile(exe); !c.kept && string(data) != exe {
+				t.Errorf("the program is %q, %v", data, err)
+			}
 			left, err := filepath.Glob(filepath.Join(run, "*"))
 			if err != nil || hasBackup(run) != c.kept || !c.kept && len(left) != 1 {
 				t.Fatalf("left %v, %v", left, err)
 			}
 		})
+	}
+}
+
+// A file that cannot be put back stays as it is.
+func TestRestoreLeavesWhatItCannotPutBack(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(config, []byte("settings"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refused := false
+	backup, err := TakeBackup(t.TempDir(), []string{config}, func(from, to string) error {
+		if refused {
+			return errors.New("disk full")
+		}
+		return CopyFile(from, to, 0o600)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused = true
+	if err := backup.Restore(); err == nil {
+		t.Fatal("no error")
+	}
+	if data, err := os.ReadFile(config); string(data) != "settings" {
+		t.Errorf("it is %q, %v", data, err)
 	}
 }

@@ -20,7 +20,8 @@ import (
 // session-wide high-water mark cannot tell these apart, so the ledger keeps
 // the cumulative states it has counted (store.RecordSessionPoint) and checks
 // each snapshot against them. Counters that restart every turn identify their
-// requests by turn instead and are left to that logic.
+// requests by turn instead and are left to that logic, but for a file's first
+// snapshot, which can go back to an earlier state of the same counter.
 
 func sessionScoped(cursor *store.FileCursor) bool {
 	return cursor.SessionID != "" && cursor.Accounting.Scope != "turn"
@@ -32,7 +33,7 @@ func sessionScoped(cursor *store.FileCursor) bool {
 // ordinary cumulative logic runs.
 func (f *fileScan) reconcileSessionSnapshot(ctx context.Context, snap tokenSnapshot) (bool, error) {
 	cursor := &f.cursor
-	if !sessionScoped(cursor) || !snap.request {
+	if !snap.request || !sessionScoped(cursor) && (!snap.opens || cursor.SessionID == "") {
 		return false, nil
 	}
 	if err := f.ensureSessionPoints(ctx, cursor.SessionID); err != nil {
@@ -58,7 +59,7 @@ func (f *fileScan) reconcileSessionSnapshot(ctx context.Context, snap tokenSnaps
 		f.result.Duplicates++
 		return true, f.followSnapshot(ctx, snap.state)
 	}
-	baseKnown, _, err := f.stateCounted(ctx, snap.base)
+	baseKnown, _, err := f.stateCounted(ctx, cursor.SessionID, snap.base)
 	if err != nil {
 		return false, err
 	}
@@ -66,8 +67,7 @@ func (f *fileScan) reconcileSessionSnapshot(ctx context.Context, snap tokenSnaps
 	case known && baseKnown:
 		f.result.Duplicates++
 	case known:
-		id := stableJSONLEventID(cursor.SessionID+"\x00gap", 0, snap.base)
-		if _, err := f.insertCount(ctx, snap, id, snap.base.Sub(snap.previous), model.ConfidenceExact); err != nil {
+		if _, err := f.insertCount(ctx, snap, gapEventID(cursor.SessionID, snap.base), snap.base.Sub(snap.previous), model.ConfidenceExact); err != nil {
 			return false, err
 		}
 		if err := f.store.RecordSessionPoint(ctx, cursor.SessionID, snap.base, model.TokenUsage{}); err != nil {
@@ -76,8 +76,7 @@ func (f *fileScan) reconcileSessionSnapshot(ctx context.Context, snap tokenSnaps
 	case baseKnown:
 		// A new request sent from a state already counted: an undone action
 		// re-sent, or a conversation continued from a restored checkpoint.
-		id := stableJSONLEventID(cursor.SessionID+"\x00branch", 0, snap.total)
-		if _, err := f.insertCount(ctx, snap, id, snap.last, model.ConfidenceExact); err != nil {
+		if _, err := f.insertCount(ctx, snap, branchEventID(cursor.SessionID, snap.total), snap.last, model.ConfidenceExact); err != nil {
 			return false, err
 		}
 		f.beganAt(snap, snap.base)
@@ -94,6 +93,7 @@ func (f *fileScan) reconcileSessionSnapshot(ctx context.Context, snap tokenSnaps
 // session-wide high-water mark only rises.
 func (f *fileScan) followSnapshot(ctx context.Context, state model.TokenUsage) error {
 	cursor := &f.cursor
+	cursor.Accounting.Scope = "session"
 	cursor.Cumulative = state
 	cursor.InheritedBaseline = false
 	progress, segment, ok, err := f.store.GetSessionProgress(ctx, cursor.SessionID)

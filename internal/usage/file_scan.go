@@ -61,6 +61,10 @@ type fileScan struct {
 	// recounting is set while it is. forks are those to be counted again too.
 	recount, recounting bool
 	forks               []string
+	// had is what the ledger had of the conversation before it is counted
+	// again, and earliest when the first of the events added now was.
+	had      map[string]int64
+	earliest time.Time
 	// keeps is set when what was counted stays although the file's rules or
 	// the file itself changed since.
 	keeps    bool
@@ -303,6 +307,9 @@ func (f *fileScan) open(ctx context.Context) (pending bool, err error) {
 		cursor.Offset = in.ReplayOffset
 		cursor.ReplayOffset = in.persistedReplayOffset()
 		cursor.Cumulative, cursor.Rewrite.MetaAt = own.Cumulative, own.Rewrite.MetaAt
+		cursor.Rewrite.Opens = &store.CounterOpening{}
+		// Its first request can still be one copied from its parent.
+		cursor.InheritedBaseline = in.Implicit
 		cursor.ServiceTier, cursor.SettingsModel = own.ServiceTier, own.SettingsModel
 		// Reading starts past the fork's own session_meta, which alone
 		// names the session's fork origin and model provider.

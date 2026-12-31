@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"tokenusage/internal/config"
+	"tokenusage/internal/fspath"
 	"tokenusage/internal/platform"
 	"tokenusage/internal/updater"
 )
@@ -49,6 +50,11 @@ func (c CLI) install(args []string) (err error) {
 	if err := platform.LockDown(paths.StateDir); err != nil {
 		fmt.Fprintln(c.Stderr, c.tr("install.permissions"), err)
 	}
+	defer func() {
+		if err == nil {
+			removeInstallBackups(paths.StateDir)
+		}
+	}()
 	if err := config.EnsurePrivateDir(paths.InstallDir); err != nil {
 		return err
 	}
@@ -59,8 +65,8 @@ func (c CLI) install(args []string) (err error) {
 			return err
 		}
 		defer func() {
-			if err == nil || c.bringBack(paths, earlier) {
-				_ = os.RemoveAll(earlier.directory)
+			if err != nil && c.bringBack(paths, earlier) {
+				removeHeld(earlier.directory)
 			}
 		}()
 		if err := uninstallService(destination, paths.StateDir); err != nil {
@@ -133,16 +139,35 @@ func (e earlierInstall) program() string { return filepath.Join(e.directory, "pr
 // keepProgram copies the installed program. Its data can only be copied once
 // it has stopped.
 func keepProgram(paths config.Paths) (earlierInstall, error) {
-	directory, err := os.MkdirTemp(paths.StateDir, ".token-usage-install-backup-")
+	directory, err := os.MkdirTemp(paths.StateDir, installBackup)
 	if err != nil {
 		return earlierInstall{}, err
 	}
 	earlier := earlierInstall{directory: directory, listed: listedVersion(paths.InstalledEXE)}
 	if err := copyExecutable(paths.InstalledEXE, earlier.program()); err != nil {
-		_ = os.RemoveAll(directory)
+		removeHeld(directory)
 		return earlierInstall{}, err
 	}
 	return earlier, nil
+}
+
+// installBackup starts the names of the folders that installations keep what
+// they replace in.
+const installBackup = ".token-usage-install-backup-"
+
+// removeInstallBackups removes, once an installation has succeeded, what it
+// replaced, and what earlier ones that failed or were cut off left.
+func removeInstallBackups(stateDir string) {
+	entries, _ := os.ReadDir(stateDir)
+	for _, entry := range entries {
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), installBackup) {
+			removeHeld(filepath.Join(stateDir, entry.Name()))
+		}
+	}
+}
+
+func removeHeld(directory string) {
+	_ = fspath.WhileHeld(func() error { return os.RemoveAll(directory) })
 }
 
 func (e earlierInstall) restore(paths config.Paths) error {

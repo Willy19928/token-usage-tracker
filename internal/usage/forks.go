@@ -3,6 +3,7 @@ package usage
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 
@@ -79,7 +80,8 @@ func (in *rolloutInspection) persistedReplayOffset() int64 {
 // the replayed token prefix. Newer multi-agent writers put it before a complete
 // parent transcript snapshot; the child's first task_started record then
 // terminates that replay: one with a UUIDv7 no older than the child's, or, as
-// some turns have other IDs, one that started once the fork was open. Some
+// some turns have other IDs, one that started once the fork was open. Its first
+// turn_context or request does in a file whose first turn lost its start. Some
 // writers omit both explicit boundaries; for those files, the first total-last
 // snapshot establishes an implicit inherited baseline and the first
 // last_token_usage remains child usage, once anything follows the history a fork
@@ -115,25 +117,31 @@ func (in *rolloutInspection) read(env envelope, start, end int64) (settled bool)
 	switch env.Type {
 	case "turn_context":
 		var payload turnContextPayload
-		if json.Unmarshal(env.Payload, &payload) == nil {
-			in.contextTurn, in.contextOffset = payload.TurnID, start
-			in.copiedTurn(payload.TurnID)
-		}
-	case "token_usage_record":
-		var payload responseUsageRecord
-		if json.Unmarshal(env.Payload, &payload) != nil || in.ForkedFromID == "" ||
-			payload.ThreadID != in.OwnerID || payload.TurnID == "" || payload.ResponseID == "" {
+		if json.Unmarshal(env.Payload, &payload) != nil {
 			return false
 		}
-		if usage := payload.Usage.usage(); !usage.Consistent() || usage.IsZero() {
+		if in.ForkedFromID != "" && uuidV7AtOrAfter(payload.TurnID, in.OwnerID) {
+			// A rewrite can cut off how the fork's first turn started.
+			in.ownFrom(start, payload.TurnID)
+			return true
+		}
+		in.contextTurn, in.contextOffset = payload.TurnID, start
+		in.copiedTurn(payload.TurnID)
+	case "token_usage_record", "compacted":
+		request := env.request()
+		if request == nil || in.ForkedFromID == "" ||
+			request.ThreadID != in.OwnerID || request.TurnID == "" || request.ResponseID == "" {
+			return false
+		}
+		if usage := request.Usage.usage(); !usage.Consistent() || usage.IsZero() {
 			return false
 		}
 		// Explicit request ownership proves a child continuation even
 		// when there is no legacy token_count/task_started boundary.
-		if in.contextTurn == payload.TurnID {
+		if in.contextTurn == request.TurnID {
 			start = in.contextOffset
 		}
-		in.ownFrom(start, payload.TurnID)
+		in.ownFrom(start, request.TurnID)
 		return true
 	case "session_meta":
 		var payload sessionMetaPayload
@@ -179,9 +187,27 @@ func (in *rolloutInspection) read(env envelope, start, end int64) (settled bool)
 			return in.turnStarted(payload, start)
 		case "token_count":
 			in.tokenCount(payload.Info, start)
+			return in.countsOn(env.Timestamp)
 		}
 	}
 	return false
+}
+
+// forkedUntold is when a thread was forked whose file tells nothing of what its
+// parent had counted by then: neither a counter copied with the history before
+// the fork's own records nor, instead of that, what it goes on from. It is zero
+// for any other file.
+func (in *rolloutInspection) forkedUntold() time.Time {
+	if in.ForkedFromID == "" || in.Owner.historyElsewhere() || in.ReplayOffset == 0 || in.Implicit || !in.Baseline.IsZero() {
+		return time.Time{}
+	}
+	at, err := parseTimestamp(in.Owner.Timestamp)
+	if err != nil {
+		if at = uuidV7Time(in.OwnerID); at.IsZero() {
+			at, _ = parseTimestamp(in.MetaAt)
+		}
+	}
+	return at
 }
 
 // ownFrom sets where the owner's own records begin, with those of turn.
@@ -223,6 +249,20 @@ func (in *rolloutInspection) tokenCount(raw json.RawMessage, start int64) {
 	in.Baseline = current
 }
 
+// countsOn settles the boundary of a fork without an explicit one by a token
+// count written long after the fork opened, which is no copy. A turn of a later
+// Codex that goes on in the file would else look like the first of its own.
+func (in *rolloutInspection) countsOn(at string) (settled bool) {
+	opened, err := parseTimestamp(in.MetaAt)
+	written, writtenErr := parseTimestamp(at)
+	if in.modernPrefix || err != nil || writtenErr != nil || written.Sub(opened) <= time.Minute {
+		return false
+	}
+	in.lastAt = written
+	in.finalize()
+	return in.ReplayOffset > 0
+}
+
 // finalize settles the boundary of a file read to its end.
 func (in *rolloutInspection) finalize() {
 	switch {
@@ -260,6 +300,18 @@ func (in *rolloutInspection) copiedTurn(turn string) {
 // by their time, and candidate is no older.
 func uuidV7AtOrAfter(candidate, owner string) bool {
 	return isUUIDv7(candidate) && isUUIDv7(owner) && strings.ToLower(candidate) >= strings.ToLower(owner)
+}
+
+// uuidV7Time is when a UUIDv7 was made, zero for any other ID.
+func uuidV7Time(id string) time.Time {
+	if !isUUIDv7(id) {
+		return time.Time{}
+	}
+	millis, err := strconv.ParseInt(id[:8]+id[9:13], 16, 64)
+	if err != nil {
+		return time.Time{}
+	}
+	return time.UnixMilli(millis).UTC()
 }
 
 func isUUIDv7(id string) bool {

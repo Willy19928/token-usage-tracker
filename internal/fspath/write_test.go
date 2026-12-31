@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -157,68 +159,84 @@ func TestCopyWaitsForHeldFilesAndIsWrittenOnce(t *testing.T) {
 	}
 	previous := heldWait
 	defer func() { heldWait = previous }()
-	heldWait = 50 * time.Millisecond
-	const scan = 10 // as long as the usual wait, times
-	for _, c := range []struct {
-		label  string
-		wait   time.Duration
-		copied bool
-	}{
-		{"long enough", time.Minute, true},
-		{"too short", heldWait, false},
-	} {
-		t.Run(c.label, func(t *testing.T) {
-			source, path := filepath.Join(t.TempDir(), "source"), filepath.Join(t.TempDir(), "program")
-			if err := os.WriteFile(source, []byte("new"), 0o600); err != nil {
-				t.Fatal(err)
+	files := func(t *testing.T) (source, path string) {
+		source, path = filepath.Join(t.TempDir(), "source"), filepath.Join(t.TempDir(), "program")
+		if err := errors.Join(os.WriteFile(source, []byte("new"), 0o600), os.WriteFile(path, []byte("old"), 0o600)); err != nil {
+			t.Fatal(err)
+		}
+		return source, path
+	}
+	// written waits for the new file to be there, and returns all there are.
+	written := func(path string, done <-chan error) (temps []string) {
+		for len(temps) == 0 && len(done) == 0 {
+			temps, _ = filepath.Glob(filepath.Join(filepath.Dir(path), ".token-usage-*"))
+			time.Sleep(time.Millisecond)
+		}
+		return temps
+	}
+	copying := func(source, path string, wait time.Duration) <-chan error {
+		done := make(chan error, 1)
+		go func() { done <- CopyFile(source, path, 0o700, wait) }()
+		return done
+	}
+
+	t.Run("long enough", func(t *testing.T) {
+		heldWait = time.Millisecond // Only the wait asked for is long enough.
+		source, path := files(t)
+		releaseSource, releasePath := heldtest.Hold(t, source), heldtest.Hold(t, path)
+		done := copying(source, path, time.Minute)
+		time.Sleep(50 * time.Millisecond)
+		if entries, err := os.ReadDir(filepath.Dir(path)); err != nil || len(entries) != 1 || len(done) != 0 {
+			t.Errorf("it did not wait for the source: %v, %v", entries, err)
+		}
+		releaseSource()
+		first := written(path, done)
+		time.Sleep(50 * time.Millisecond)
+		if again := written(path, done); len(first) != 1 || !slices.Equal(first, again) {
+			t.Errorf("the new file was %v, then %v", first, again)
+		}
+		releasePath()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		onlyFile(t, path, "new")
+	})
+	t.Run("too short", func(t *testing.T) {
+		heldWait = time.Minute // What holds the new file past the wait is waited for to remove it.
+		source, path := files(t)
+		release := heldtest.Hold(t, path)
+		const wait = 200 * time.Millisecond
+		done := copying(source, path, wait)
+		if temps := written(path, done); len(temps) == 1 {
+			if file, err := os.Open(temps[0]); err == nil {
+				time.AfterFunc(2*wait, func() { file.Close() })
 			}
-			if c.copied {
-				release := heldtest.Hold(t, source)
-				time.AfterFunc(scan*heldWait, release)
-			}
-			// Another program looks through every new file.
-			stop, looked := make(chan bool), make(chan int)
-			go func() {
-				seen := map[string]bool{}
-				for {
-					select {
-					case <-stop:
-						looked <- len(seen)
-						return
-					default:
-					}
-					temps, _ := filepath.Glob(filepath.Join(filepath.Dir(path), ".token-usage-*"))
-					for _, temp := range temps {
-						if seen[temp] {
-							continue
-						}
-						if file, err := os.Open(temp); err == nil {
-							seen[temp] = true
-							hold := scan * heldWait
-							if !c.copied {
-								hold = heldWait * 3 / 2 // past the wait, but not much
-							}
-							time.AfterFunc(hold, func() { file.Close() })
-						}
-					}
-					time.Sleep(time.Millisecond)
-				}
-			}()
-			err := CopyFile(source, path, 0o700, c.wait)
-			close(stop)
-			if n := <-looked; n != 1 {
-				t.Errorf("%d new files were written", n)
-			}
-			if c.copied {
-				if err != nil {
-					t.Fatal(err)
-				}
-				onlyFile(t, path, "new")
-				return
-			}
-			if entries, _ := os.ReadDir(filepath.Dir(path)); err == nil || len(entries) != 0 {
-				t.Errorf("%v, left %v", err, entries)
-			}
-		})
+		}
+		if err := <-done; err == nil {
+			t.Error("it replaced a file that is held")
+		}
+		release()
+		onlyFile(t, path, "old")
+	})
+}
+
+// A read-only file that cannot be replaced stays read-only.
+func TestReadOnlyFileThatStays(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("only Windows refuses to replace one")
+	}
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte("old"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	release := heldtest.Hold(t, path)
+	err := writeFrom(path, strings.NewReader("new"), 0o600, time.Now())
+	release()
+	if err == nil {
+		t.Error("it replaced a file that is held")
+	}
+	onlyFile(t, path, "old")
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm()&0o200 != 0 {
+		t.Errorf("mode = %v, %v", info.Mode(), err)
 	}
 }

@@ -150,20 +150,27 @@ func (f *fileScan) retimeTurns(ctx context.Context, clock *TurnClock, flat time.
 	return open, nil
 }
 
-// bookTrimmedWindow counts what the cut-off window's compaction used: the
-// thread total before the rewrite's first compaction less the first token
-// count, which leaves compactions out. When it happened is not known.
-func (f *fileScan) bookTrimmedWindow(ctx context.Context, first model.UsageEvent, trimmed model.TokenUsage, responseID string, counted model.TokenUsage) error {
-	gap := trimmed.Sub(counted)
-	if !gap.NonNegative() || gap.Total == 0 {
+// bookTrimmedWindow counts what a file's first token count, written at, does not
+// tell of the usage before the compaction with the response ID that the file now
+// starts with: counters leave out what compactions used. When that happened is
+// not known.
+func (f *fileScan) bookTrimmedWindow(ctx context.Context, untold model.TokenUsage, responseID, at string) error {
+	if !untold.NonNegative() || untold.Total == 0 {
 		return nil
 	}
-	event := first
-	event.ID = "jsonl-trimmed:" + hashBytes([]byte(first.SessionID+"\x00"+responseID))
-	event.TurnID = ""
-	event.Usage = gap
-	event.Confidence = model.ConfidenceGapFallback
+	event := f.fileEvent()
+	event.Usage = untold
+	if when, err := parseTimestamp(at); err == nil {
+		event.Timestamp = recordTime(&f.cursor, f.cursor.TurnID, when)
+	}
+	event.ID, event.TurnID = trimmedEventID(event.SessionID, responseID), ""
+	event.Segment, event.Confidence = f.cursor.Segment, model.ConfidenceGapFallback
 	return f.insertEvent(ctx, event)
+}
+
+// trimmedEventID is the identity of what was cut off before a compaction.
+func trimmedEventID(sessionID, responseID string) string {
+	return "jsonl-trimmed:" + hashBytes([]byte(sessionID+"\x00"+responseID))
 }
 
 // TurnClock follows the turns of a rollout's records, so a record of a
